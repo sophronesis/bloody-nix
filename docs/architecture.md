@@ -370,7 +370,8 @@ bloody-nix/
 |---|---|---|
 | Parse | `source`, `lexer`, `parser` | One pass over the text writes 16-byte nodes with names in them |
 | Bind | `scope` | Once for each file: every name becomes a slot some environments up, a constant or a `with` lookup. Unknown names are errors here, as in Nix |
-| Evaluate | `eval`, `prims`, `lists`, `strings`, `regex`, `convert`, `files`, `derivation`, `flakeref`, `registry` | `eval` runs a node, `force` evaluates a cell of the heap and stores the value there |
+| Evaluate | `eval`, `prims`, `lists`, `strings`, `regex`, `convert`, `files`, `derivation` | `eval` runs a node, `force` evaluates a cell of the heap and stores the value there |
+| Fetch | `flakeref`, `registry`, `inputs`, `downloads`, `far_repos`, `mounts`, `flake`, `lockfile`, `command` | [Flakes](#flakes-and-downloads), `fetchTree` and the like |
 | Show | `print`, `unparse`, `session`, `value` | Values, expressions and errors in the words of Nix |
 
 - **Values** are 64-bit words in one growing array (`heap`). Small integers, closures and unevaluated expressions fit in the word, so a binding, an argument or a list element costs 8 bytes. Nothing is freed before the evaluation ends. For a package or a NixOS system that still takes less memory than Nix with its collector ([benchmarks](benchmarks.md)).
@@ -378,11 +379,30 @@ bloody-nix/
 - **Laziness.** `<CODE>` and `«thunk»` show what has not been evaluated. Functions, `{ }` and constants such as `builtins.true` could be made at once, but Nix does it when something needs them, so they are unevaluated cells too (`LATE` in `code`).
 - **Order.** The attributes of a set are in the order in which their names were first seen, not in alphabetical order. A program can notice that through `builtins.deepSeq` and which error comes first, so `symbols` has the names that Nix makes at the start.
 - **Errors.** A value that failed keeps its error, as since Nix 2.34. The text is only made when something needs it.
-- **Files and the store.** Nothing is written, like in `nix-instantiate --eval`: `store`, `derivation` and `files` compute what the paths would be, and reading one that is not there is an error, not `false` from `pathExists`. `paths` resolves symbolic links itself, because the messages of Nix depend on it.
-- **Settings.** The evaluator itself reads neither `nix.conf` nor the environment: `crates/bloody-nix-eval/options.blood` does, and sets what matters here (`Vm.set_search_path`, `set_store_dir`, `set_system`, `override_flake` and some fields).
+- **Files and the store.** Nothing is written to the store, like in `nix-instantiate --eval`: `store`, `derivation` and `files` compute what the paths would be, and reading one that is not there is an error, not `false` from `pathExists`. `paths` resolves symbolic links itself, because the messages of Nix depend on it.
+- **Settings.** The evaluator itself reads neither `nix.conf` nor the environment: `crates/bloody-nix-eval/options.blood` does, and sets what matters here (`Vm.set_search_path`, `set_store_dir`, `set_system`, `override_flake`, `Vm.fetch` and some other fields).
 - **Limits.** Function calls can nest 10,000 deep, as in Nix, or as `--max-call-depth` says. `bloody-nix-eval` evaluates on a thread of its own with a stack of 1 GiB, of which only the used part takes memory.
 
 What differs from Nix 2.35.6 on purpose is in [spec/syntax.md](../spec/syntax.md#5-known-differences).
+
+### Flakes and downloads
+
+`getFlake`, `--flake`, `fetchTree`, `fetchGit`, `fetchTarball` and `fetchurl` lead to files in up to four steps:
+
+| Step | Modules | What happens |
+|---|---|---|
+| Name | `flakeref`, `registry`, `command` | `github:NixOS/nixpkgs`, `.#hello` or a set becomes an input: a map of attributes, as in Nix. A registry says what `nixpkgs` alone stands for |
+| Fetch | `inputs`, `downloads`, `far_repos` | The input leads to a directory with its files, and gets the attributes that lock it, such as `rev` and `narHash` |
+| Mount | `mounts` | The directory appears at the store path that the input has in Nix |
+| Flake | `flake`, `lockfile` | `flake.nix` and `flake.lock` say what the inputs are. Then Nix's own `call-flake.nix`, which is in `corepkgs`, calls the outputs, so that an input is only fetched when something uses it |
+
+- **Nothing is copied.** Nix copies every input to its store. Here a directory on this machine stays where it is, and what was downloaded stays in the cache: `mounts` leads the store path there. So flakes work without a store that can be written.
+- **Git.** `nix_fetchers.git_source` reads the index and the commits of a repository itself. Of a work tree, only the files that Git knows count, and `mounts` hides the others. `git_attributes` says what has `export-ignore`. It follows libgit2, which Nix uses and which does not always agree with `git archive`.
+- **Other machines.** The evaluator asks the service `nix_fetchers.remote.Remote` for what is not on this machine, and a program decides what is behind it. For `bloody-nix-eval` these are the programs `curl` and `git` (`crates/bloody-nix-eval/remote.blood`), so nothing in this repository has to know about TLS. `curl` gets its options through a pipe, because everybody on a machine can see the arguments of a program and a URL can have a password. The other programs and the tests use `Remote.None`, which refuses.
+- **Cache.** `nix_fetchers.tree_cache` keeps the files by their hash, what is known about an input, and copies of repositories. It is in `~/.cache/bloody-nix`, or where `$XDG_CACHE_HOME` says, and all of it can be deleted. Nix has another one with paths in its store, and neither reads that of the other.
+- **Archives.** `nix_fetchers.unpack` reads tar files, compressed or not, and `zip_reader` zip files. The hash of an archive's files is in lock files, so they have to be exactly those that libarchive gives to Nix. It has rules for everything that two programs could understand differently: a name that comes twice, headers in an unusual order, a directory at the end of a zip file that says something else than the headers in front of the files, or no directory because the name of the archive does not end with `.zip`. Nothing is written outside of the directory, and a damaged archive is an error instead of a part of the files.
+- **Pure and restricted evaluation.** `mounts` also knows which paths can be read then: inputs, and what something allowed before.
+- **Lock files** are only read. If one is missing or does not fit to the `flake.nix`, the missing inputs are looked up and the result is forgotten afterwards, with the warning that Nix has for `--no-write-lock-file`.
 
 ## Conventions
 
@@ -436,6 +456,7 @@ What differs from Nix 2.35.6 on purpose is in [spec/syntax.md](../spec/syntax.md
 | `logging` / `tee-logger` | Global `logger` ptr, `Activity` RAII, `ProgressBar` TTY, `handleJSONLogMessage` | Exact `ActivityType`/`ResultType` wire IDs, `@nix` JSON encoders, `MemoryLogger`, `TeeLogger` (stdout to first logger only) |
 | `args` | Virtual `Args`/`MultiCommand`/`RootArgs` dispatch, `glob`, `ifstream` shebang | Exact `parse_shebang_content` state machine, `expand_compound_flags`, `Completion`, `needs_completion` |
 | `compression` | `bzip2`, streaming `CompressionSink` | Pure-Blood `std.compress.gzip` + `std.compress.zstd` + `pkg/brotli` + `pkg/xz` (zero FFI) with `max_out` limit; others fail `UnsupportedAlgo` |
+| `bzip2` | `libbz2` C FFI | Only unpacks, block by block, for `nix_fetchers.unpack`. "Randomised" blocks, which nothing has written since 1997, are refused |
 | `fs_sink` | `*at`-FD traversal, `fchmod`, `RestoreSinkHooks`, `preallocate-contents`, virtual vtables | Zero-FFI `std.sys.Fs` (`OpenHow.CreateNew`, `create_dir_mode`, `symlink`, `sync`), `RegularFileSink`, `NullFileSystemObjectSink`, `MemorySink` |
 | `file_descriptor` | `retryOnBlock`/`poll`, `fcntl`, `Pipe`/`SelfPipe`, `dupDescriptor`, `closeExtraFDs`, `copy_file_range`, `pty` `EIO` (deferred to Phase 6.2) | Zero-FFI `std.sys.Fs` (`read_full`, binary-safe `read_line`, `write_full`/`write_line`, `drain_fd`, `read_file`, 64 KiB `copy_fd_range`, `open_null_fd`, `sync_descriptor`) + shared `error.io_kind_label` |
 | `file_system` | `chmod`/`chmodIfNeeded`/`chown`, `getcwd` fallback, `setWriteTime`, `O_TMPFILE`/`mkstemp`/`getpid`, `AutoDelete` RAII | Zero-FFI `std.sys.Fs` (`base_name_of`, `is_in_dir`, `canon_path` w/ symlink limit 1024, `abs_path`, `replace_symlink`, `recursive_sync`, `copy_file`, `delete_path`) |

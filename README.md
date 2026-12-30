@@ -24,7 +24,7 @@
 ## Highlights
 
 - **223 modules · 599 / 599 library tests** across 7 library crates (`nix_util`, `nix_util_os`, `nix_store`, `nix_store_os`, `nix_expr`, `nix_builder`, `nix_fetchers`), all `118` builtins of Nix 2.35.6, and zero C FFI in the pure crates.
-- **Evaluates real nixpkgs** — all 93,816 packages of nixpkgs 27.05pre, Python, Haskell and the other sets included, and three NixOS systems get the same `drvPath` as from `nix 2.35.6`, in less than half the time ([benchmarks](docs/benchmarks.md)). Downloads and import from derivation are still missing ([what differs](spec/syntax.md#5-known-differences)).
+- **Evaluates real nixpkgs** — all 93,816 packages of nixpkgs 27.05pre, Python, Haskell and the other sets included, and three NixOS systems get the same `drvPath` as from `nix 2.35.6`, in less than half the time ([benchmarks](docs/benchmarks.md)). Flakes, lock files and downloads work as in Nix, import from derivation is still missing ([what differs](spec/syntax.md#5-known-differences)).
 - **Verified parity** vs `nix 2.35.6` — 20-op Blood-native `nix-daemon` RPC (`worker_protocol 1.38`, incl. kernel-sandboxed `BuildDerivation`), pure-Blood `bsqlite` DBs + checksum-verified `std.MmapTable` index, `gzip`/`zstd`/`brotli`/`xz` compression, exact NAR/SRI hashes, and `diff_fuzz.py` parity.
 - **Vanilla BloodyOS** — only the Nix, minimal `nixpkgs`, and NixOS layers needed to boot a declarative, reproducible base OS in Blood (`20M` WSL2 tarball, QEMU Linux `6.18.68` in `~3s`, stdin-pipelined zero-FFI `bloody-coreutils`, kernel `unshare`+`pivot_root` sandbox builder, `bloody-init` live control socket, **6/6 bit-for-bit** double-bootstrap on Blood `0.0.26`).
 
@@ -61,7 +61,7 @@ Goal: finish the **Nix language port** and a **working Blood-only base OS** — 
 
 | Milestone | Scope | Status |
 |---|---|---|
-| **M1 — Nix Language Core** | The evaluator in `crates/nix-expr/vm/` with all `118` builtins. Exit gate met: Nix's own language tests (`scripts/lang_suite.sh`) pass as well as in `nix 2.35.6` | Complete (no downloads) |
+| **M1 — Nix Language Core** | The evaluator in `crates/nix-expr/vm/` with all `118` builtins. Exit gate met: Nix's own language tests (`scripts/lang_suite.sh`) pass as well as in `nix 2.35.6` | Complete |
 | **M2 — Eval → Build OS Loop** | `bloody-nix-store build <file.nix\|file.drv>` (recursive `input_drvs` DAG), `os/targets/*/config.blood`, `os/bloody.lock`, `bloody-switch init-config`, `0` runtime `*.nix` in shipped BloodyOS | **Complete** |
 | **M3 — Pure-Blood Rootfs Shrink** | `bloody-coreutils` (`tar`, `gzip`/`gunzip`/`zcat`, `diff`, `find`, `sed`) + Blood `bloody-stage1` (drops GNU `coreutils` & external archive tools) | `tar`/`gzip`/`gunzip`/`zcat` done; rootfs switch next |
 

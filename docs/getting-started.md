@@ -35,6 +35,17 @@ export NIX_PATH=nixpkgs=$HOME/nixpkgs GLIBC_TUNABLES=glibc.malloc.hugetlb=1
 
 The second variable makes it about 20% faster ([why](benchmarks.md)). Like `nix-instantiate --eval` this computes paths and builds nothing.
 
+### Flakes
+
+```sh
+export NIX_CONFIG='extra-experimental-features = flakes'      # if it is not in your nix.conf
+./bloody_nix_eval --flake 'nixpkgs#hello.drvPath'
+./bloody_nix_eval --raw --flake '.#nixosConfigurations.laptop.config.system.build.toplevel.drvPath'
+./bloody_nix_eval --expr '(builtins.getFlake "github:NixOS/nixpkgs").lib.version'
+```
+
+`--flake` takes what `nix eval` takes. Inputs from other machines come with the programs `curl` and `git`, and stay in `~/.cache/bloody-nix`, which can be deleted at any time.
+
 ## Packages & CLIs
 
 | Package | Role | Verification |
@@ -45,9 +56,9 @@ The second variable makes it about 20% faster ([why](benchmarks.md)). Like `nix-
 | `nix_store_os` | Tier C store OS layer: live `uds_remote_store`, `flock`, pure-Blood `bsqlite` DBs | included in suite |
 | `nix_expr` | Zero-FFI `libexpr` crate (`57` modules): lexer, parser, lazy evaluator (`nix_expr.vm`), string contexts | included in suite |
 | `nix_builder` | Sandboxed Linux builder (`build_env`, `sandbox_plan`, `output_scanner`, `local_builder`) | included in suite |
-| `nix_fetchers` | Fetchers (`lockfile`, `cache_fetcher`, `archive_fetcher`, `git_fetcher`, `nar_bridge`, `castore`) | included in suite |
+| `nix_fetchers` | Fetchers (`lockfile`, `cache_fetcher`, `archive_fetcher`, `git_fetcher`, `nar_bridge`, `castore`), and what flakes need (`git_source`, `git_attributes`, `unpack`, `zip_reader`, `tree_cache`, `remote`) | included in suite |
 | `bloody_nix_hash` | Standalone CLI (`file`, `path`, `convert`; zero C FFI) | 13 / 13 vs `nix 2.35.6` |
-| `bloody_nix_eval` | Standalone CLI (`--expr`, `--file`, `--json`, most options of `nix-instantiate --eval`; zero C FFI) | `250/250` diff fuzz vs `nix eval`, Nix's language tests, all of nixpkgs |
+| `bloody_nix_eval` | Standalone CLI (`--expr`, `--file`, `--flake`, `--json`, most options of `nix-instantiate --eval`; zero C FFI) | `250/250` diff fuzz vs `nix eval`, Nix's language tests, all of nixpkgs |
 | `bloody_nix_store` | Standalone CLI (`ping`, `is-valid`, `path-info`, `query-valid-paths`, `nar-hash`, `fetch-cache`, `fetch-archive`, `fetch-git`, `build`, `daemon`) | Exact match vs `nix 2.35.6` + Blood daemon, fetchers & DAG `build` |
 | `bloody_switch` | Declarative OS manager (`init-etc`, `init-config`, `rebuild [--native\|--json]`, `diff`, `switch`, `boot`, `rollback`, `list-generations`, `gc`) | Live WSL2 eval → switch → rollback + pure-Blood `config.blood`/`bloody.lock` |
 | `bloody_init` | Minimal PID 1 supervisor (`--boot`, `--plan`, `--check`, `--run`, `--ctl-serve`, `--ctl-ping`, `--ctl-reload`) | Verified in WSL2, QEMU Linux `6.18.68` & live ctl socket |
