@@ -1,1 +1,4 @@
-error: unterminated <...> path starting at 1:1
+error: syntax error, unexpected '<'
+       at «string»:1:1:
+            1| <nixpkgs
+             | ^

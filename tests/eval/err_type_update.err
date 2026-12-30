@@ -1,1 +1,4 @@
-error: type error at 1:1: expected set, got int and set
+error: expected a set but found an integer: 1
+       at «string»:1:1:
+            1| 1 // { a = 2; }
+             | ^

@@ -31,11 +31,12 @@ ok() { checks=$((checks + 1)); }
 fail() { echo "INTEGRATION FAIL: $*" >&2; exit 1; }
 
 expect_fail() {
-  local label="$1"
+  local label="$1" status=0
   shift
-  if "$@" >/dev/null 2>"$TMP_DIR/err"; then
-    fail "$label (expected non-zero exit)"
-  fi
+  "$@" >/dev/null 2>"$TMP_DIR/err" || status=$?
+  ((status != 0)) || fail "$label (expected non-zero exit)"
+  # A trap or a signal is a crash, not a diagnostic
+  ((status < 128)) || fail "$label (crashed with status $status)"
   test -s "$TMP_DIR/err" || fail "$label (expected stderr diagnostic)"
   ok
 }
@@ -107,9 +108,12 @@ out2="$("$EVAL_BIN" --expr '{ a = 1; b = [ 2 3 ]; }' --json)"
 [[ "$out1" == '{"a":1,"b":[2,3]}' && "$out1" == "$out2" ]] || fail "eval --json flag ordering mismatch"
 ok
 
-# Deep nesting fails cleanly with DepthExceeded (no crash)
-deep="$(python3 -c 'print("(" * 200 + "1" + ")" * 200)')"
-expect_fail "eval depth limit" "$EVAL_BIN" --expr "$deep"
+# Deep nesting works as in Nix; beyond the limits it fails cleanly (no crash)
+nested() { python3 -c 'import sys; n = int(sys.argv[1]); print("(" * n + "1" + ")" * n)' "$1"; }
+[[ "$("$EVAL_BIN" --expr "$(nested 200)")" == "1" ]] || fail "eval 200 nested parentheses"
+ok
+expect_fail "eval source nesting limit" "$EVAL_BIN" --expr "$(nested 20000)"
+expect_fail "eval call depth limit" "$EVAL_BIN" --expr 'let f = x: 1 + f x; in f 1'
 
 # Adversarial eval CLI cases
 expect_fail "eval no args" "$EVAL_BIN"

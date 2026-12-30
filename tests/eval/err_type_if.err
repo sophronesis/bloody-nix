@@ -1,1 +1,4 @@
-error: type error at 1:1: expected bool, got int
+error: expected a Boolean but found an integer: 1
+       at «string»:1:4:
+            1| if 1 then 2 else 3
+             |    ^

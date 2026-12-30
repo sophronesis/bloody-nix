@@ -104,13 +104,11 @@ test "thunk_eval catches blackhole infinite recursion and supports lazy tryEval"
 
 test "thunk_eval memoizes shared thunks and handles closures with defaults" {
     provide { std.sys.SystemFs } {
-    let ast = nix_expr.parser.parse_str("let expensive = 1 + 2 + 3; in expensive + expensive")?
-    let root = ast.root
-    let (vm, root_env) = new_vm(move ast)
-    let root_thunk = ThunkId { id: vm.thunks.len().to_u32() }
-    vm.thunks.push(.Unevaluated { ast_id: 0u32, expr: root, env: root_env })
-    let val = force_deep_thunk(mut vm, root_thunk)?
+    let vm = nix_expr.vm.new()
+    let v = vm.eval_text("let expensive = builtins.trace \"once\" (1 + 2 + 3); in expensive + expensive", "/")?
+    let val = vm.value(v)?
     assert val == .Int { value: 12i64 }
+    assert std.text.from_utf8_lossy(vm.log) == "trace: once\n"
 
     let c1 = eval_str_lazy("let add = { a, b ? 10 }: a + b; in add { a = 5; }")?
     assert c1 == .Int { value: 15i64 }
@@ -578,14 +576,11 @@ test "thunk_eval: genericClosure (DAG, cycles, duplicates, key types)" {
         // Path keys deduplication.
         let gc_path = "builtins.genericClosure { startSet = [ { key = /a/b; } { key = /a/b; } { key = /a/c; } ]; operator = _: []; }"
         assert eval_str_lazy("builtins.length (${gc_path})")? == .Int { value: 2i64 }
-        // Bool keys deduplication.
+        // Keys are compared like with `<`, which bools and values of different types do not have.
         let gc_bool = "builtins.genericClosure { startSet = [ { key = true; } { key = false; } { key = true; } ]; operator = _: []; }"
-        assert eval_str_lazy("map (x: x.key) (${gc_bool})")? == .List {
-            items: [.Bool { value: true }, .Bool { value: false }],
-        }
-        // Int 1 and string "1" must not collide.
+        assert is_type_error("builtins.length (${gc_bool})")
         let gc_sep = "builtins.genericClosure { startSet = [ { key = 1; } { key = \"1\"; } ]; operator = _: []; }"
-        assert eval_str_lazy("builtins.length (${gc_sep})")? == .Int { value: 2i64 }
+        assert is_type_error("builtins.length (${gc_sep})")
         // Int 1 and float 1.0 deduplicate (matches live nix eval --json).
         let gc_num = "builtins.genericClosure { startSet = [ { key = 1; } { key = 1.0; } ]; operator = _: []; }"
         assert eval_str_lazy("builtins.length (${gc_num})")? == .Int { value: 1i64 }
@@ -661,11 +656,15 @@ test "thunk_eval: fromTOML (scalars, tables, inline, array of tables, dotted key
         assert is_thrown("builtins.fromTOML \"a = { x = 1, }\"")
         assert is_thrown("builtins.fromTOML ''a = \"\\x41\"''")
 
-        // Unsupported datetime / time and non-finite float values fail cleanly.
+        // Unsupported datetime / time values and numbers that are too large fail cleanly.
         assert is_thrown("builtins.fromTOML \"d = 2020-01-01\"")
         assert is_thrown("builtins.fromTOML \"t = 12:30:00\"")
-        assert is_thrown("builtins.fromTOML \"x = inf\"")
-        assert is_thrown("builtins.fromTOML \"x = nan\"")
+        assert is_thrown("builtins.fromTOML \"x = 1e999\"")
+
+        // `inf` and `nan` are values like in Nix 2.35.6.
+        assert eval_str_lazy("toString (builtins.fromTOML \"x = inf\").x")? == .Str { value: "inf" }
+        assert eval_str_lazy("toString (builtins.fromTOML \"x = -inf\").x")? == .Str { value: "-inf" }
+        assert eval_str_lazy("let x = (builtins.fromTOML \"x = nan\").x; in x == x")? == .Bool { value: false }
 
         // Non-string argument fails with TypeError.
         assert is_type_error("builtins.fromTOML 42")
@@ -674,45 +673,44 @@ test "thunk_eval: fromTOML (scalars, tables, inline, array of tables, dotted key
         // Attrs constructed by fromTOML carry no source position.
         assert eval_str_lazy("builtins.unsafeGetAttrPos \"a\" (builtins.fromTOML \"a = 1\")")? == .Null
 
-        // Not exposed in global scope.
-        assert is_undefined_var("fromTOML")
+        // Unlike most builtins, it is in the global scope too.
+        assert eval_str_lazy("(fromTOML \"a = 1\").a")? == .Int { value: 1i64 }
+    }
+}
+
+/// Column and line of the position that `src` gives in the file `path`.
+priv fn pos_in_file(path: str, src: str) -> (i64, i64) needs { std.sys.Fs, std.sys.Env } fails { LazyEvalError, std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(src))?
+    let v = eval_file_lazy(path)?
+    assert v.attr_get("file") == .Some(.Str { value: path.clone() })
+    match (v.attr_get("column"), v.attr_get("line")) {
+        (.Some(.Int { value: column }), .Some(.Int { value: line })) => (column, line)
+        _ => (0i64, 0i64)
     }
 }
 
 test "thunk_eval: unsafeGetAttrPos (present, missing, nested, inherit, lazy, file, import)" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-pos-")?
+        defer tmp.close_quiet()
+
         // Present attribute returns { column, file, line } (1-based).
-        assert eval_str_lazy("builtins.unsafeGetAttrPos \"a\" { a = 1; }")? == .Attrs {
-            entries: [
-                ("column", .Int { value: 33i64 }),
-                ("file", .Str { value: "<string>" }),
-                ("line", .Int { value: 1i64 }),
-            ],
-        }
+        assert pos_in_file(tmp.join("a.nix")?, "builtins.unsafeGetAttrPos \"a\" { a = 1; }")? == (33i64, 1i64)
         // Multiline position check.
-        assert eval_str_lazy("builtins.unsafeGetAttrPos \"b\" {\n  a = 1;\n  b = 2;\n}")? == .Attrs {
-            entries: [
-                ("column", .Int { value: 3i64 }),
-                ("file", .Str { value: "<string>" }),
-                ("line", .Int { value: 3i64 }),
-            ],
-        }
-        // Missing attribute returns null.
+        assert pos_in_file(tmp.join("b.nix")?, "builtins.unsafeGetAttrPos \"b\" {\n  a = 1;\n  b = 2;\n}")? == (3i64, 3i64)
+        // Missing attribute returns null, and so does code that is in no file.
         assert eval_str_lazy("builtins.unsafeGetAttrPos \"missing\" { a = 1; }")? == .Null
+        assert eval_str_lazy("builtins.unsafeGetAttrPos \"a\" { a = 1; }")? == .Null
         // Nested attrset preserves first definition line for outer key and exact lines for leaves.
-        assert eval_str_lazy("let s = {\n  a.b = 1;\n  a.c = 2;\n}; in [ (builtins.unsafeGetAttrPos \"a\" s).line (builtins.unsafeGetAttrPos \"b\" s.a).line (builtins.unsafeGetAttrPos \"c\" s.a).line ]")? == .List {
+        let nested_nix = tmp.join("nested.nix")?
+        std.sys.Fs.write(nested_nix, std.bytes.of_str("let s = {\n  a.b = 1;\n  a.c = 2;\n}; in [ (builtins.unsafeGetAttrPos \"a\" s).line (builtins.unsafeGetAttrPos \"b\" s.a).line (builtins.unsafeGetAttrPos \"c\" s.a).line ]"))?
+        assert eval_file_lazy(nested_nix)? == .List {
             items: [.Int { value: 2i64 }, .Int { value: 2i64 }, .Int { value: 3i64 }],
         }
         // inherit reports column of the attribute name, not the inherit keyword.
-        assert eval_str_lazy("let x = 1; in builtins.unsafeGetAttrPos \"x\" { inherit x; }")? == .Attrs {
-            entries: [
-                ("column", .Int { value: 55i64 }),
-                ("file", .Str { value: "<string>" }),
-                ("line", .Int { value: 1i64 }),
-            ],
-        }
+        assert pos_in_file(tmp.join("x.nix")?, "let x = 1; in builtins.unsafeGetAttrPos \"x\" { inherit x; }")? == (55i64, 1i64)
         // Does not force the attribute value.
-        assert eval_str_lazy("(builtins.unsafeGetAttrPos \"boom\" { boom = throw \"never\"; }).line")? == .Int { value: 1i64 }
+        assert pos_in_file(tmp.join("boom.nix")?, "builtins.unsafeGetAttrPos \"boom\" { boom = throw \"never\"; }")? == (36i64, 1i64)
         // Non-string name / non-set arg fail with TypeError.
         assert is_type_error("builtins.unsafeGetAttrPos 1 { a = 1; }")
         assert is_type_error("builtins.unsafeGetAttrPos \"a\" 1")
@@ -720,8 +718,6 @@ test "thunk_eval: unsafeGetAttrPos (present, missing, nested, inherit, lazy, fil
         assert is_undefined_var("unsafeGetAttrPos")
 
         // eval_file_lazy reports the real file path.
-        let tmp = std.r#test.TempDir.with_prefix("bnix-pos-")?
-        defer tmp.close_quiet()
         let main_nix = tmp.join("main.nix")?
         std.sys.Fs.write(main_nix, std.bytes.of_str("{\n  foo = 1;\n}\n"))?
         let main_pos = eval_file_lazy(main_nix)?

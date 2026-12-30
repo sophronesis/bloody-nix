@@ -1,87 +1,241 @@
 namespace bloody_nix_eval
 
-// Zero-FFI `nix eval` CLI built on `nix_expr.thunk_eval` and `nix_expr.json_value`.
-// Usage:
-//   bloody-nix-eval --expr '<nix-expr>'
-//   bloody-nix-eval --file <path>
-//   bloody-nix-eval [--json] (--expr <expr> | --file <path>)
-//   bloody-nix-eval --version
+// Zero-FFI `nix-instantiate --eval --strict` on the lazy evaluator `nix_expr.vm`.
 
 pub const VERSION: str = "bloody-nix-eval 0.1.0 (Blood 0.0.26, zero C FFI)"
 
-priv fn usage() -> str {
-    "usage: bloody-nix-eval [--json] (--expr <expr> | --file <path>) | --version"
+priv const USAGE: str = """
+    usage: bloody-nix-eval [options] (--expr <expr>.. | <path>.. | -)
+           bloody-nix-eval --version
+
+    The options are those of nix-instantiate. A path can be <name>, to look it up in the
+    search path, and - reads the standard input. Without a path it is ./default.nix.
+
+      -E, --expr             the arguments are expressions instead of paths
+      -f, --file <path>      a path, also with --expr
+      --eval                 only evaluate parts of the value that something needs; without
+                             this option everything is evaluated, as with --strict
+      --strict               evaluate the whole value
+      --parse                only parse, and print the expression as Nix understands it
+      --find-file            print where the arguments are in the search path
+      -A, --attr <path>      the attribute to evaluate, such as hello.drvPath
+      --arg <name> <expr>    an argument for a function that is evaluated
+      --argstr <name> <text> the same for a string
+      --arg-from-file <name> <path>, --arg-from-stdin <name>
+                             the same for the text of a file
+      -I <path>              an entry of the search path, before those of $$NIX_PATH
+      --json                 print JSON instead of a Nix value
+      --xml                  print XML, with the place in the source of every attribute
+      --no-location          print XML without them
+      --raw                  print a string as it is
+
+    Every setting of nix.conf is an option, too. These change the evaluation:
+
+      --show-trace           with an error, print what led to it
+      --abort-on-warn        a call of builtins.warn is an error
+      --trace-verbose        builtins.traceVerbose prints something
+      --max-call-depth <n>   how deep function calls can nest
+      --extra-experimental-features <names>
+                             pipe-operators turns on |> and <|
+      --nix-path <entries>   the search path, instead of $$NIX_PATH
+      --system <name>        the value of builtins.currentSystem
+      --lint-url-literals, --lint-short-path-literals, --lint-absolute-path-literals
+                             ignore, warn or fatal
+      --option <name> <value>
+                             the same as --name value
+    """
+
+/// Nix values nest deeper than the stack of a main thread allows.
+priv const STACK_BYTES: u64 = 1 << 30
+/// As many nested calls as fit in there.
+priv const MAX_CALLS: u64 = 300_000
+
+@derive(Copy)
+priv enum Task { Eval, Parse, Find }
+
+@derive(Copy)
+priv enum Output { Nix, Json, Xml, Raw }
+
+/// `Plain` is an argument that is not an option.
+@derive(Copy)
+priv enum Source { Text, File, Stdin, Plain }
+
+priv enum Arg {
+    Text { name: str, value: str }
+    Expr { name: str, value: str }
+    File { name: str, path: str }
+    Stdin { name: str }
 }
 
-fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+/// What to do.
+struct Job {
+    /// Something to print, and nothing else to do.
+    answer: str
+    sources: Vec<(Source, str)>
+    stdin: std.bytes.Bytes
+    attrs: Vec<str>
+    args: Vec<Arg>
+    task: Task
+    output: Output
+    strict: bool
+    location: bool
+    show_trace: bool
+    trace_verbose: bool
+    abort_on_warn: bool
+    calls: u64
+    lints: nix_expr.vm.Lints
+    features: Vec<str>
+    /// The search path.
+    include: Vec<str>
+    registries: Vec<str>
+    overrides: Vec<(str, str)>
+    /// The store directory and the system, if they are not the usual ones.
+    store_dir: str
+    system: str
+    env: Vec<std.bytes.Bytes>
+    now: i64
+}
+
+priv fn new_job() -> Job {
+    Job {
+        answer: "", sources: [], stdin: std.bytes.Bytes.new(), attrs: [], args: [], task: .Eval, output: .Nix, strict: false,
+        location: true, show_trace: false, trace_verbose: false, abort_on_warn: false, calls: nix_expr.vm.BIG_STACK.calls,
+        lints: nix_expr.vm.Lints { urls: .Ignore, short_paths: .Ignore, absolute_paths: .Ignore },
+        features: [], include: [], registries: [], overrides: [], store_dir: "", system: "", env: [], now: 0,
+    }
+}
+
+priv struct Outcome {
+    out: Vec<u8>
+    log: Vec<u8>
+    error: str
+}
+
+priv fn evaluate(mut vm: nix_expr.vm.Vm, mut out: Vec<u8>, job: Job, source: Source, text: str) needs { std.sys.Fs } fails { nix_expr.vm.Fail } {
+    let dir = vm.absolute(".")?
+    if job.task is .Parse {
+        let shown = match source {
+            .Text => vm.unparse(text, dir)?
+            .Stdin => vm.unparse(job.stdin, dir)?
+            _ => vm.unparse_file(text)?
+        }
+        out.push_bytes(shown)
+        out.push('\n')
+        return
+    }
+    let root = match source {
+        .Text => vm.eval_text(text, dir)?
+        .Stdin => vm.eval_text(job.stdin, dir)?
+        _ => vm.eval_file(text)?
+    }
+    for path in job.attrs {
+        let v = vm.select(root, path)?
+        if !job.args.is_empty() { v = vm.auto_call(v)? }
+        match job.output {
+            .Nix => {
+                if job.strict { vm.force_deep(v)? }
+                out.push_bytes(vm.print(v))
+                out.push('\n')
+            }
+            .Json => {
+                out.push_bytes(vm.json(v, job.strict)?)
+                out.push('\n')
+            }
+            .Xml => out.push_bytes(vm.xml(v, nix_expr.vm.XmlMode { strict: job.strict, location: job.location })?)
+            .Raw => out.push_bytes(vm.raw(v)?)
+        }
+    }
+}
+
+fn Job.needs_stdin(job: Job) -> bool {
+    for s in job.sources { if s.0 is .Stdin { return true } }
+    for a in job.args { if a is .Stdin { return true } }
+    false
+}
+
+/// Adds an argument for functions that are evaluated.
+priv fn add_arg(mut vm: nix_expr.vm.Vm, arg: Arg, stdin: [u8], dir: str) needs { std.sys.Fs } fails { nix_expr.vm.Fail } {
+    match arg {
+        .Text { name, value } => vm.add_string_arg(name, value)
+        .Expr { name, value } => vm.add_arg(name, value, dir)?
+        .File { name, path } => {
+            let text = vm.read_text(path)?
+            vm.add_string_arg(name, text)
+        }
+        .Stdin { name } => vm.add_string_arg(name, stdin)
+    }
+}
+
+priv fn run(move job: Job) -> Outcome needs { std.sys.Fs } {
+    let vm = nix_expr.vm.new()
+    vm.limits = nix_expr.vm.BIG_STACK
+    vm.limits.calls = job.calls
+    vm.lints = job.lints
+    vm.features = job.features.clone()
+    vm.files_allowed = true
+    vm.show_trace = job.show_trace
+    vm.trace_verbose = job.trace_verbose
+    vm.abort_on_warn = job.abort_on_warn
+    vm.registries = std.mem.take(mut job.registries)
+    vm.set_env(std.mem.take(mut job.env))
+    vm.set_time(job.now)
+    vm.set_search_path(job.include)
+    if !job.store_dir.is_empty() { vm.set_store_dir(job.store_dir) }
+    if !job.system.is_empty() { vm.set_system(job.system) }
+    let out: Vec<u8> = []
+    let done: Result<(), nix_expr.vm.Fail> = try {
+        let dir = vm.absolute(".")?
+        for (from, to) in job.overrides { vm.override_flake(from, to)? }
+        for a in job.args { add_arg(mut vm, a, job.stdin, dir)? }
+        for s in job.sources {
+            if job.task is .Find {
+                out.push_bytes(vm.look_up(s.1)?)
+                out.push('\n')
+                continue
+            }
+            if s.0 is .Stdin { vm.text_name = "«stdin»" }
+            evaluate(mut vm, mut out, job, s.0, s.1)?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    let error = if done.is_err() { vm.error_text() } else { "" }
+    Outcome { out: out, log: std.mem.take(mut vm.log), error: error }
+}
+
+fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let args = std.os.args()
-    let as_json = false
-    let expr_opt: Option<str> = .None
-    let file_opt: Option<str> = .None
-    let i: u64 = 0u64
-
-    while i < args.len() {
-        let arg = args[i]
-        if arg == "--version" || arg == "-V" {
-            std.sys.Stdio.write_out("${VERSION}\n")?
-            return 0u8
-        }
-        if arg == "--help" || arg == "-h" {
-            std.sys.Stdio.write_out("${usage()}\n")?
-            return 0u8
-        }
-        if arg == "--json" {
-            as_json = true
-            i += 1u64
-            continue
-        }
-        if arg == "--expr" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --expr requires an argument")
-                return 1u8
-            }
-            expr_opt = .Some(args[i + 1u64].clone())
-            i += 2u64
-            continue
-        }
-        if arg == "--file" {
-            if i + 1u64 >= args.len() {
-                std.sys.Stdio.eprintln("error: --file requires an argument")
-                return 1u8
-            }
-            file_opt = .Some(args[i + 1u64].clone())
-            i += 2u64
-            continue
-        }
-        std.sys.Stdio.eprintln("error: unknown argument '${arg}'\n${usage()}")
-        return 1u8
+    let job = new_job()
+    let settings = new_settings()
+    let ready: Result<(), BadArgs> = try {
+        settings.load()?
+        read_args(args, mut job, mut settings)?
+        job.configure(settings)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if !job.answer.is_empty() {
+        std.sys.Stdio.write_out(job.answer)?
+        return 0
     }
+    for w in settings.all_warnings() { std.sys.Stdio.eprintln("warning: $w") }
+    if ready is .Err(e) {
+        std.sys.Stdio.eprintln("error: ${e.message}\nTry 'bloody-nix-eval --help' for more information.")
+        return 1
+    }
+    job.env = std.os.environ_bytes()
+    job.now = std.sys.Clock.wall().ns / 1_000_000_000
+    if job.needs_stdin() { job.stdin = std.sys.Stdio.read_all_bytes(1 << 30)? }
 
-    let val = match expr_opt {
-        .Some(e) => nix_expr.thunk_eval.eval_str_lazy_fs(e, ".") catch {
-            err => {
-                std.sys.Stdio.eprintln("error: ${err.message()}")
-                return 1u8
-            }
-        }
-        .None => match file_opt {
-            .Some(path) => nix_expr.thunk_eval.eval_file_lazy(path) catch {
-                err => {
-                    std.sys.Stdio.eprintln("error: ${err.message()}")
-                    return 1u8
-                }
-            }
-            .None => {
-                std.sys.Stdio.eprintln(usage())
-                return 1u8
-            }
+    let done = provide { std.sys.Threads.Live } {
+        match std.sys.Thread.spawn(move job, std.sys.Thread.Options { stack_bytes: .Some(STACK_BYTES) }, run) {
+            .Ok(t) => std.sys.Thread.join(move t)
+            .Err(e) => Outcome { out: [], log: [], error: "error: cannot start a thread: ${e.error}" }
         }
     }
-
-    if as_json {
-        std.sys.Stdio.write_out("${nix_expr.json_value.to_json_str(val)}\n")?
-    } else {
-        std.sys.Stdio.write_out("${val.print()}\n")?
+    std.sys.Stdio.write_err_bytes(done.log)?
+    std.sys.Stdio.write_out(done.out)?
+    if !done.error.is_empty() {
+        std.sys.Stdio.eprintln(done.error)
+        return 1
     }
-    0u8
+    0
 }

@@ -1,1 +1,4 @@
-error: type error at 1:1: expected list, got int and list
+error: expected a list but found an integer: 1
+       at «string»:1:1:
+            1| 1 ++ [ 2 ]
+             | ^

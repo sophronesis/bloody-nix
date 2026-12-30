@@ -1,1 +1,5 @@
-error: unterminated block comment starting at 2:1
+error: syntax error, unexpected '/'
+       at «string»:2:1:
+            1| let x = 1; in
+            2| /* unclosed comment
+             | ^

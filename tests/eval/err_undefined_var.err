@@ -1,1 +1,4 @@
-error: undefined variable 'missing_ident' at 1:1
+error: undefined variable 'missing_ident'
+       at «string»:1:1:
+            1| missing_ident + 1
+             | ^

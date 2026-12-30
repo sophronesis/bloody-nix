@@ -1,1 +1,5 @@
-error: unterminated string literal starting at 2:7
+error: syntax error, unexpected end of file, expecting indented string or '${' or end of an indented string
+       at «string»:3:17:
+            2|   s = ''
+            3|     unterminated
+             |                 ^

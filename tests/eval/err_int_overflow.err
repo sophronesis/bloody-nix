@@ -1,1 +1,4 @@
-error: integer overflow at 1:1
+error: integer overflow in adding 9223372036854775807 + 1
+       at «string»:1:23:
+            1| 9223372036854775807 + 1
+             |                       ^

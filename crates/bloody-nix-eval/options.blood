@@ -1,0 +1,418 @@
+namespace bloody_nix_eval
+
+// The command line of `nix-instantiate`, and Nix's settings: `nix.conf`, `$NIX_CONFIG` and the
+// options with their names. Most settings are about building and downloading. Configurations and
+// scripts have them, so they are accepted, but nothing here needs them.
+
+/// Settings that are on or off: `--name` and `--no-name`.
+priv const SWITCHES: str = """
+    abort-on-warn accept-flake-config allow-dirty allow-dirty-locks allow-import-from-derivation
+    allow-new-privileges allow-symlinked-store allow-unsafe-native-code-during-evaluation
+    always-allow-substitutes auto-allocate-uids auto-optimise-store builders-use-substitutes
+    compress-build-log debugger-on-trace debugger-on-warn eval-cache fallback
+    filetransfer-retry-jitter filter-syscalls fsync-metadata fsync-store-paths http2 http3
+    ignore-try impersonate-linux-26 keep-build-log keep-derivations keep-env-derivations keep-failed
+    keep-going keep-outputs nix-shell-always-looks-for-shell-nix
+    nix-shell-shebang-arguments-relative-to-script preallocate-contents print-missing pure-eval
+    require-drop-supplementary-groups require-sigs restrict-eval run-diff-hook sandbox
+    sandbox-fallback show-trace substitute sync-before-registering trace-function-calls
+    trace-import-from-derivation trace-verbose trust-tarballs-from-git-forges use-case-hack
+    use-cgroups use-registries use-sqlite-wal use-xdg-base-directories warn-dirty
+    warn-short-path-literals
+    """
+
+priv const NUMBERS: str = """
+    build-poll-interval connect-timeout cores download-buffer-size download-speed
+    eval-attrset-update-layer-rhs-threshold eval-profiler-frequency filetransfer-retry-attempts
+    filetransfer-retry-delay filetransfer-retry-delay-rate-limited filetransfer-retry-max-delay
+    gc-reserved-space http-connections id-count log-lines max-build-log-size max-call-depth max-free
+    max-silent-time max-substitution-jobs min-free min-free-check-interval nar-buffer-size
+    narinfo-cache-meta-ttl narinfo-cache-negative-ttl narinfo-cache-positive-ttl
+    stalled-download-timeout start-id tarball-ttl timeout warn-large-path-threshold
+    """
+
+priv const TEXTS: str = """
+    bash-prompt bash-prompt-prefix bash-prompt-suffix build-dir build-users-group builders
+    commit-lock-file-summary diff-hook eval-profile-file eval-profiler eval-system flake-registry
+    json-log-path lint-absolute-path-literals lint-short-path-literals lint-url-literals max-jobs
+    netrc-file post-build-hook pre-build-hook sandbox-build-dir sandbox-dev-shm-size ssl-cert-file
+    store system upgrade-nix-store-path-url user-agent-suffix
+    """
+
+/// Settings with a list: `--extra-name` adds to it.
+priv const LISTS: str = """
+    access-tokens allowed-impure-host-deps allowed-uris allowed-users build-hook
+    experimental-features external-builders extra-platforms hashed-mirrors ignored-acls impure-env
+    nix-path plugin-files sandbox-paths secret-key-files substituters system-features
+    trusted-public-keys trusted-substituters trusted-users
+    """
+
+/// Other names that settings have.
+priv const ALIASES: str = """
+    binary-cache-public-keys=trusted-public-keys binary-caches=substituters
+    binary-caches-parallel-connections=http-connections build-chroot-dirs=sandbox-paths
+    build-compress-log=compress-build-log build-cores=cores build-fallback=fallback
+    build-impersonate-linux-26=impersonate-linux-26 build-keep-log=keep-build-log
+    build-max-jobs=max-jobs build-max-log-size=max-build-log-size
+    build-max-silent-time=max-silent-time build-sandbox-paths=sandbox-paths build-timeout=timeout
+    build-use-chroot=sandbox build-use-sandbox=sandbox build-use-substitutes=substitute
+    commit-lockfile-summary=commit-lock-file-summary download-attempts=filetransfer-retry-attempts
+    env-keep-derivations=keep-env-derivations gc-keep-derivations=keep-derivations
+    gc-keep-outputs=keep-outputs substitution-max-jobs=max-substitution-jobs
+    trusted-binary-caches=trusted-substituters
+    """
+
+/// The experimental features without which Nix ignores a setting.
+priv const NEEDED_FEATURES: str = """
+    accept-flake-config=flakes allow-dirty-locks=flakes auto-allocate-uids=auto-allocate-uids
+    commit-lock-file-summary=flakes flake-registry=flakes impure-env=configurable-impure-env
+    use-registries=flakes
+    """
+
+/// What is wrong with the command line or a setting.
+priv struct BadArgs { message: str }
+
+struct Settings {
+    config: nix_util.configuration.Config
+    warnings: Vec<str>
+    /// Names of settings that do not exist.
+    unknown: Vec<str>
+}
+
+priv fn new_settings() -> Settings {
+    let config = nix_util.configuration.new()
+    let aliases = nix_util.configuration.parse_string_map(ALIASES)
+    let needed = nix_util.configuration.parse_string_map(NEEDED_FEATURES)
+    let kinds: [(str, nix_util.configuration.SettingValue)] = [
+        (SWITCHES, .Bool { value: false }), (NUMBERS, .Int { value: 0 }), (TEXTS, .Str { value: "" }), (LISTS, .List { value: [] }),
+    ]
+    for (names, value) in kinds {
+        for name in nix_util.strings.tokenize_ws(names) {
+            let entry = nix_util.configuration.SettingEntry {
+                name: name.clone(), description: "", aliases: [], value: value.clone(), overridden: false,
+                excluded_from_full_serialisation: false, experimental_feature: .None,
+            }
+            for (alias, of) in aliases { if of == name { entry.aliases.push(alias.clone()) } }
+            for (of, feature) in needed { if of == name { entry.experimental_feature = nix_util.experimental_features.parse(feature) } }
+            config.settings.push(entry)
+        }
+    }
+    Settings { config: config, warnings: [], unknown: [] }
+}
+
+/// Changes a setting. One that does not exist is not an error.
+priv fn Settings.set(mut s: Settings, name: str, value: str) fails { BadArgs } {
+    if name == "experimental-features" || name == "extra-experimental-features" {
+        let (_, unknown) = nix_util.configuration.parse_experimental_features(value)
+        for f in unknown {
+            // Newer versions of Nix do not have these two any more.
+            if f == "parse-toml-timestamps" || f == "daemon-trust-override" { continue }
+            s.warnings.push("unknown experimental feature '$f'")
+        }
+    }
+    if s.config.missing_feature(name) is .Some(f) {
+        let feature = nix_util.experimental_features.show_feature(f)
+        s.warnings.push("Ignoring setting '$name' because experimental feature '$feature' is not enabled")
+        return
+    }
+    if name.starts_with("lint-") && lint_level(value) is .None {
+        fail BadArgs { message: "option '$name' has invalid value '$value' (expected 'ignore', 'warn', or 'fatal')" }
+    }
+    let known = s.config.set(name, value) catch { e => fail BadArgs { message: e.message() } }
+    if !known && !s.unknown.contains(name) { s.unknown.push(name.clone()) }
+    if name == "warn-short-path-literals" {
+        let level = if s.is_on(name) { "warn" } else { "ignore" }
+        s.warnings.push("'$name' is deprecated, use 'lint-short-path-literals = $level' instead")
+    }
+}
+
+/// What to say before the evaluation.
+fn Settings.all_warnings(s: Settings) -> Vec<str> {
+    let out = s.warnings.clone()
+    let unknown = s.unknown.clone()
+    unknown.sort()
+    for name in unknown { out.push("unknown setting '$name'") }
+    out
+}
+
+/// The value of a setting, if something set it.
+fn Settings.get(s: Settings, name: str) -> Option<str> {
+    for e in s.config.settings { if e.name == name && e.overridden { return .Some(e.value.to_str()) } }
+    .None
+}
+
+fn Settings.is_on(s: Settings, name: str) -> bool { s.get(name) == .Some("true") }
+
+// ---- files and environment ----
+
+/// Where the configuration of the system is.
+priv fn conf_dir() -> str needs { std.sys.Env } {
+    nix_util.environment_variables.get_env_non_empty("NIX_CONF_DIR") ?? "/etc/nix"
+}
+
+/// Reads the settings of the system, of the user and of the environment, the later ones win.
+fn Settings.load(mut s: Settings) needs { std.sys.Fs, std.sys.Env } fails { BadArgs } {
+    let abort = std.sys.Env.var("NIX_ABORT_ON_WARN") ?? ""
+    if abort == "1" || abort == "yes" || abort == "true" { s.set("abort-on-warn", "true")? }
+
+    s.apply_file("${conf_dir()}/nix.conf")?
+    let files: Vec<str> = []
+    if std.sys.Env.var("NIX_USER_CONF_FILES") is .Some(list) {
+        for file in list.split(":") { if !file.is_empty() { files.push(file.clone()) } }
+    } else {
+        // Without a home directory there are none.
+        let dirs = nix_util.users.get_config_dirs() catch { nix_util.users.UsersError.NoHome | nix_util.users.UsersError.Fs { .. } => [] }
+        for dir in dirs { files.push("$dir/nix.conf") }
+    }
+    files.reverse()
+    for file in files { s.apply_file(file)? }
+    if std.sys.Env.var("NIX_CONFIG") is .Some(text) { s.apply(text, "NIX_CONFIG")? }
+    if std.sys.Env.var("NIX_PATH") is .Some(text) {
+        s.set("nix-path", nix_util.strings.concat_sep(" ", nix_expr.eval_settings.parse_nix_path(text)))?
+    }
+}
+
+/// Applies a configuration file, if it can be read.
+priv fn Settings.apply_file(mut s: Settings, path: str) needs { std.sys.Fs, std.sys.Env } fails { BadArgs } {
+    if read_config(path) is .Some(text) { s.apply(text, path)? }
+}
+
+priv fn read_config(path: str) -> Option<str> needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut data) catch { std.sys.IoError { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(data))
+}
+
+/// Applies text in the format of `nix.conf`. The experimental features come first, because other
+/// settings need them.
+priv fn Settings.apply(mut s: Settings, text: str, path: str) needs { std.sys.Fs, std.sys.Env } fails { BadArgs } {
+    let found: Vec<(str, str)> = []
+    collect_settings(mut found, text, path, 0)?
+    let has_nix_path = std.sys.Env.var("NIX_PATH").is_some()
+    for features_only in [true, false] {
+        for (name, value) in found {
+            if (name == "experimental-features" || name == "extra-experimental-features") != features_only { continue }
+            if has_nix_path && (name == "nix-path" || name == "extra-nix-path") { continue }
+            s.set(name, value)?
+        }
+    }
+}
+
+/// The settings in `text`, and in the files that it includes.
+priv fn collect_settings(mut found: Vec<(str, str)>, text: str, path: str, depth: u64) needs { std.sys.Fs } fails { BadArgs } {
+    if depth > 100 { fail BadArgs { message: "too many nested includes in \"$path\"" } }
+    let lines = nix_util.configuration.parse_config_directives(text, path) catch { e => fail BadArgs { message: e.message() } }
+    for line in lines {
+        match line {
+            .Assign { name, value } => found.push((name.clone(), value.clone()))
+            .Include { path: name, ignore_missing } => {
+                let file = name.clone()
+                if !name.starts_with("/") {
+                    let cut = std.bytes.rfind_byte(path, '/') ?? fail BadArgs { message: "not an absolute path: \"$name\"" }
+                    file = "${path[0..cut]}/$name"
+                }
+                if read_config(file) is .Some(inner) {
+                    collect_settings(mut found, inner, file, depth + 1)?
+                } else if !ignore_missing && !(std.sys.Fs.exists(file) catch { std.sys.IoError { .. } => false }) {
+                    let e: nix_util.configuration.ConfigError = .MissingInclude { include_path: file, from_path: path.clone() }
+                    fail BadArgs { message: e.message() }
+                }
+            }
+        }
+    }
+}
+
+// ---- the command line ----
+
+/// The arguments that are still to come.
+priv struct Args { list: Vec<str>, at: u64 }
+
+/// The next argument, the one number `n` of `of` that belong to `flag`.
+priv fn Args.take(mut a: Args, flag: str, n: u64, of: u64) -> str fails { BadArgs } {
+    if a.at == a.list.len() {
+        fail BadArgs {
+            message: if flag == "-A" || flag == "--attr" || flag == "--add-root" {
+                "'$flag' requires an argument"
+            } else {
+                "flag '$flag' requires $of argument(s), but only ${n - 1} were given"
+            }
+        }
+    }
+    a.at += 1
+    a.list[a.at - 1].clone()
+}
+
+/// Reads the command line. Options for settings go to `settings`, all others to `job`.
+priv fn read_args(list: Vec<str>, mut job: Job, mut settings: Settings) fails { BadArgs } {
+    let args = Args { list: list.clone(), at: 0 }
+    let is_text = false
+    let is_eval = false
+    let only_plain = false
+    let reads_stdin = false
+    let last = ""
+    while args.at < args.list.len() {
+        let arg = args.take("", 1, 1)?
+        if !only_plain {
+            // `-vj3` stands for `-v -j 3`.
+            let parts = nix_util.args.expand_compound_flags([arg.clone()])
+            if parts.len() > 1 {
+                parts.append_move(args.list[args.at..args.list.len()].to_vec())
+                arg = parts[0].clone()
+                args = Args { list: parts, at: 1 }
+            }
+        }
+        let before = last
+        last = arg.clone()
+        if only_plain {
+            job.sources.push((.Plain, arg))
+            continue
+        }
+        match arg {
+            "--help" | "-h" => job.answer = "$USAGE\n"
+            "--version" | "-V" => job.answer = "$VERSION\n"
+            "--" => only_plain = true
+            "-" => reads_stdin = true
+            "--expr" | "-E" => is_text = true
+            "--file" | "-f" => job.sources.push((.File, args.take(arg, 1, 1)?))
+            "--attr" | "-A" => job.attrs.push(args.take(arg, 1, 1)?)
+            "--include" | "-I" => job.include.push(args.take(arg, 1, 1)?)
+            "--arg" => job.args.push(.Expr { name: args.take(arg, 1, 2)?, value: args.take(arg, 2, 2)? })
+            "--argstr" => job.args.push(.Text { name: args.take(arg, 1, 2)?, value: args.take(arg, 2, 2)? })
+            "--arg-from-file" => job.args.push(.File { name: args.take(arg, 1, 2)?, path: args.take(arg, 2, 2)? })
+            "--arg-from-stdin" => job.args.push(.Stdin { name: args.take(arg, 1, 1)? })
+            "--override-flake" => job.overrides.push((args.take(arg, 1, 2)?, args.take(arg, 2, 2)?))
+            "--eval" | "--eval-only" => is_eval = true
+            "--strict" => job.strict = true
+            "--parse" | "--parse-only" => job.task = .Parse
+            "--find-file" => job.task = .Find
+            "--json" => job.output = .Json
+            "--xml" => job.output = .Xml
+            "--raw" => job.output = .Raw
+            "--no-location" => job.location = false
+            "--impure" => settings.set("pure-eval", "false")?
+            "--option" => {
+                let name = args.take(arg, 1, 2)?
+                let value = args.take(arg, 2, 2)?
+                settings.set(name, value) catch { e => settings.warnings.push(e.message) }
+            }
+            "--read-write-mode" => settings.warnings.push("nothing is written to the store: a path in the result may not exist")
+            "-j" => settings.set("max-jobs", args.take(arg, 1, 1)?)?
+            "--add-root" | "--eval-store" | "--log-format" => { let _ = args.take(arg, 1, 1)? }
+            // These say how to build and what to print about it.
+            "--indirect" | "--dry-run" | "--readonly-mode" | "--repair" | "--no-gc-warning" | "--no-build-output" | "-Q" | "-K"
+            | "-k" | "--verbose" | "-v" | "--quiet" | "--debug" => {}
+            _ => {
+                if !arg.starts_with("-") || before == "--expr" || before == "-E" {
+                    job.sources.push((.Plain, arg))
+                } else if !set_with(mut settings, mut args, arg)? {
+                    fail BadArgs { message: "unrecognised flag '$arg'" }
+                }
+            }
+        }
+        if !job.answer.is_empty() { return }
+    }
+    for i in 0..job.sources.len() {
+        if job.sources[i].0 is .Plain { job.sources[i].0 = if is_text { .Text } else { .File } }
+        if job.sources[i].0 is .File && job.sources[i].1.is_empty() { job.sources[i].1 = "." }
+    }
+    if reads_stdin {
+        let rest = std.mem.replace(mut job.sources, [(.Stdin, "")])
+        job.sources.append_move(move rest)
+    }
+    if job.sources.is_empty() && !(job.task is .Find) {
+        if is_text || list.is_empty() { fail BadArgs { message: "there is nothing to evaluate" } }
+        job.sources.push((.File, "./default.nix"))
+    }
+    if job.attrs.is_empty() { job.attrs.push("") }
+    if !is_eval { job.strict = true }
+}
+
+/// Handles `--name`, `--no-name`, `--name value` and `--extra-name value` for a setting.
+priv fn set_with(mut settings: Settings, mut args: Args, arg: str) -> bool fails { BadArgs } {
+    if !arg.starts_with("--") { return false }
+    let name = arg[2..arg.len()].clone()
+    if settings.config.get(name) is .Some(v) {
+        settings.set(name, if v is .Bool { "true" } else { args.take(arg, 1, 1)? })?
+        return true
+    }
+    if name.starts_with("no-") {
+        let base = name[3..name.len()].clone()
+        if settings.config.get(base) is .Some(.Bool { .. }) {
+            settings.set(base, "false")?
+            return true
+        }
+    }
+    if name.starts_with("extra-") {
+        if settings.config.get(name[6..name.len()].clone()) is .Some(v) {
+            if v.is_appendable() {
+                settings.set(name, args.take(arg, 1, 1)?)?
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---- what the settings mean for the evaluation ----
+
+priv fn lint_level(s: str) -> Option<nix_expr.vm.Lint> {
+    match s {
+        "ignore" => .Some(.Ignore)
+        "warn" => .Some(.Warn)
+        "fatal" => .Some(.Fatal)
+        _ => .None
+    }
+}
+
+/// Passes on what the evaluator needs to know.
+fn Job.configure(mut job: Job, settings: Settings) needs { std.sys.Fs, std.sys.Env } fails { BadArgs } {
+    for name in ["pure-eval", "restrict-eval"] {
+        if settings.is_on(name) { fail BadArgs { message: "the setting '$name' is not supported yet" } }
+    }
+    job.show_trace = settings.is_on("show-trace")
+    job.trace_verbose = settings.is_on("trace-verbose")
+    job.abort_on_warn = settings.is_on("abort-on-warn")
+    if settings.get("max-call-depth") is .Some(n) {
+        // As many nested calls as the stack has room for.
+        job.calls = std.num.min(std.text.parse_u64(n) ?? 0, MAX_CALLS)
+    }
+    if settings.is_on("warn-short-path-literals") { job.lints.short_paths = .Warn }
+    if settings.get("lint-short-path-literals") is .Some(s) { job.lints.short_paths = lint_level(s) ?? .Ignore }
+    if settings.get("lint-absolute-path-literals") is .Some(s) { job.lints.absolute_paths = lint_level(s) ?? .Ignore }
+    if settings.get("lint-url-literals") is .Some(s) { job.lints.urls = lint_level(s) ?? .Ignore }
+    job.features = nix_util.strings.tokenize_ws(settings.get("experimental-features") ?? "")
+    job.system = settings.get("eval-system") ?? ""
+    if job.system.is_empty() { job.system = settings.get("system") ?? "" }
+
+    let env = nix_util.environment_variables.get_env_non_empty("NIX_STORE_DIR")
+    job.store_dir = env ?? (nix_util.environment_variables.get_env_non_empty("NIX_STORE") ?? "")
+
+    job.include.append_move(nix_util.strings.tokenize_ws(settings.get("nix-path") ?? ""))
+    job.include.append_move(default_search_path(settings.is_on("use-xdg-base-directories")))
+
+    let mine: Result<str, nix_util.users.UsersError> = try { .Ok(nix_util.users.get_config_dir()?) } catch { e => .Err(e) }
+    if mine is .Ok(dir) { job.registries.push("$dir/registry.json") }
+    job.registries.push("${conf_dir()}/registry.json")
+    let global = settings.get("flake-registry") ?? "https://channels.nixos.org/flake-registry.json"
+    if !global.is_empty() { job.registries.push(global) }
+}
+
+/// The channels, which come last in the search path if there are any.
+priv fn default_search_path(xdg: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    let mine: Result<str, nix_util.users.UsersError> = try {
+        .Ok(if xdg { "${nix_util.users.get_state_dir()?}/defexpr/channels" } else { "${nix_util.users.get_home()?}/.nix-defexpr/channels" })
+    } catch { e => .Err(e) }
+    let state = nix_util.environment_variables.get_env_non_empty("NIX_STATE_DIR") ?? "/nix/var/nix"
+    let root = "$state/profiles/per-user/root/channels"
+    if mine is .Ok(dir) && leads_somewhere(dir) { out.push(dir.clone()) }
+    if leads_somewhere("$root/nixpkgs") { out.push("nixpkgs=$root/nixpkgs") }
+    if leads_somewhere(root) { out.push(root) }
+    out
+}
+
+/// Whether there is something, also behind a link.
+priv fn leads_somewhere(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    true
+}

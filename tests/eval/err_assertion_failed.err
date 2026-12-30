@@ -1,1 +1,4 @@
-error: assertion failed at 1:1
+error: assertion 'false' failed
+       at «string»:1:1:
+            1| assert false; 1
+             | ^

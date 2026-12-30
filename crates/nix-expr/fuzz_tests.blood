@@ -133,6 +133,16 @@ test "property: arithmetic identities and canonical value formatting" {
     }
 }
 
+priv fn nested(levels: u64) -> str {
+    let open = std.bytes.Bytes.with_capacity(levels)
+    let close = std.bytes.Bytes.with_capacity(levels)
+    for _ in 0..levels {
+        open.push_byte('(')
+        close.push_byte(')')
+    }
+    "${open.into_str_lossy()}1${close.into_str_lossy()}"
+}
+
 test "fuzz: thunk_eval never panics on random grammar fragments and catches deep nesting" {
     provide { std.sys.Fs.Empty } {
         let state: u64 = 0xa0761d6478bd642fu64
@@ -168,14 +178,9 @@ test "fuzz: thunk_eval never panics on random grammar fragments and catches deep
         }
         assert evaluated_ok > 0u64
 
-        // Deep nesting check on single-pass AST parser.
-        let open = std.bytes.Bytes.with_capacity(200u64)
-        let close = std.bytes.Bytes.with_capacity(200u64)
-        for _ in 0..160u64 {
-            open.push_byte('(')
-            close.push_byte(')')
-        }
-        let deep = "${open.into_str_lossy()}1${close.into_str_lossy()}"
+        // Nesting that is too deep for the stack is an error, and what real code has is not.
+        assert nix_expr.thunk_eval.eval_str_lazy(nested(160u64))? == .Int { value: 1i64 }
+        let deep = nested(20_000u64)
         let hit_depth = try {
             let _ = nix_expr.thunk_eval.eval_str_lazy(deep)?
             false
