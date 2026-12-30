@@ -2,22 +2,23 @@
 
 Reference specification of the Nix expression language implemented in [`crates/nix-expr/`](../crates/nix-expr/). Grounded in upstream `NixOS/nix` (`1e58ec10a440517a3ff81decac8d501f369ac3d6`) `src/libexpr/parser/lexer.cc`, `parser.y`, and verified differentially against `nix 2.35.6`.
 
-## 1. Lexical Rules (`crates/nix-expr/lexer.blood`)
+## 1. Lexical Rules (`crates/nix-expr/vm/lexer.blood`)
 
 - **Whitespace:** space (`' '`), tab (`'\t'`), LF (`'\n'`), CR (`'\r'`).
-- **Comments:** `# ... \n` line comments and `/* ... */` block comments (`LexError.UnterminatedComment { line, col }`).
-- **Spans:** Every token records `{ start, len, line, col }` (0-based byte offset `start`, 1-based `line` / `col`).
-- **Identifiers & Keywords:** `[A-Za-z_][A-Za-z0-9_'-]*`; keywords `if`, `then`, `else`, `assert`, `with`, `let`, `in`, `rec`, `inherit`, `or`.
-- **Numbers:** Signed `i64` integers (`IntOverflow` on overflow) and floats (`[0-9]+\.[0-9]+`, `[eE][+-]?[0-9]+`).
+- **Comments:** `# ... \n` line comments and `/* ... */` block comments.
+- **Positions:** Every node has the byte offset where it starts. The 1-based line and column are only computed for a message.
+- **Identifiers & Keywords:** `[A-Za-z_][A-Za-z0-9_'-]*`; keywords `if`, `then`, `else`, `assert`, `with`, `let`, `in`, `rec`, `inherit`. `or` is only a keyword after a selection, elsewhere it is a name.
+- **Numbers:** Signed `i64` integers (an error on overflow) and floats (`1.5`, `1.`, `.5`, each with an optional `e-7`).
 - **Strings:**
-  - Double-quoted `"..."` with `\n`, `\r`, `\t`, `\\`, `\"`, `\${` escapes and brace-/quote-aware `${expr}` interpolation (parsed once into `ast.StringPart` nodes from raw source slices).
-  - Indented `''...''` with `''$`, `'''`, `''\n`, `''\r`, `''\t`, `${expr}` interpolation, and `nix 2.35.6`-compatible leading-whitespace dedent (`parser.dedent_indented`).
-- **Paths & Search Paths:** `./foo`, `../foo`, `/abs/path` (`TokenKind.PathLit`) and `<nixpkgs>` (`TokenKind.SPath`).
-- **Operators & Punctuation:** `==`, `!=`, `<=`, `>=`, `&&`, `||`, `->`, `//`, `++`, `...`, `${`, `(`, `)`, `[`, `]`, `{`, `}`, `:`, `;`, `=`, `.`, `,`, `@`, `!`, `?`, `+`, `-`, `*`, `/`, `<`, `>`.
+  - Double-quoted `"..."` with `\n`, `\r`, `\t`, `\\`, `\"`, `\${` escapes and `${expr}` interpolation.
+  - Indented `''...''` with `''$`, `'''`, `''\n`, `''\r`, `''\t`, `${expr}` interpolation, and the common indentation taken off as in `nix 2.35.6`.
+- **Paths & Search Paths:** `./foo`, `../foo`, `/abs/path`, `foo/bar`, `~/foo`, all with `${expr}` in them, and `<nixpkgs>`.
+- **URIs:** `https://example.org/x` is a string. `--lint-url-literals`, `--lint-short-path-literals` and `--lint-absolute-path-literals` complain about such literals.
+- **Operators & Punctuation:** `==`, `!=`, `<=`, `>=`, `&&`, `||`, `->`, `//`, `++`, `...`, `${`, `(`, `)`, `[`, `]`, `{`, `}`, `:`, `;`, `=`, `.`, `,`, `@`, `!`, `?`, `+`, `-`, `*`, `/`, `<`, `>`, `|>`, `<|`.
 
-## 2. Grammar & Precedence (`crates/nix-expr/parser.blood`, `ast.blood`)
+## 2. Grammar & Precedence (`crates/nix-expr/vm/parser.blood`, `scope.blood`)
 
-Single-pass recursive-descent parser producing an arena-indexed `Ast` (`ExprId = u32`) with exact source spans on every node (lowest to highest precedence, matching `parser.y`):
+Single-pass recursive-descent parser that writes one array of nodes. `scope.blood` then replaces the names in it by the places of their values. From the lowest to the highest precedence, as in `parser.y`:
 
 | Level | Form | Associativity | Status |
 |---|---|---|---|
@@ -39,21 +40,57 @@ Single-pass recursive-descent parser producing an arena-indexed `Ast` (`ExprId =
 | 16 | `s.a.${expr}.b`, `s.a or default` | left | Supported |
 | 17 | Literals, paths, identifiers, `(e)`, `[ e... ]`, `{ inherit ...; k = v; }`, `rec { ... }` | atom | Supported |
 
-## 3. Runtime, Values & Builtins (`thunk_eval.blood`, `string_context.blood`)
+With `--extra-experimental-features pipe-operators` there are also `x |> f` (left) and `f <| x` (right), weaker than `->`.
 
-- **Evaluation (`thunk_eval.blood`):** Memoized `ThunkId` heap (`Unevaluated -> BlackHole -> Evaluated`), `InfiniteRecursion` blackhole detection, shared `EnvId` parent-chain arena, multi-file `asts`/`ast_dirs` (`ast_id` carried on thunks/closures), IEEE 754 `f64` arithmetic/comparisons (`-0.0` normalization, `floor`/`ceil`), byte-oriented `LazyVal.Str` (`Vec<u8>`, arbitrary non-NUL bytes, byte-indexed `stringLength`/`substring`/`replaceStrings`/`hashString`, binary `readFile`, strict `toJSON` UTF-8 check), and real lazy `builtins.tryEval` (catches `Thrown` and `AssertionFailed` only). (`eval_core.blood` remains as a strict reference oracle.)
-- **String contexts (`string_context.blood`):** `Opaque` (`<path>`), `DrvDeep` (`=<drvPath>`), and `Built` (`!<out>!<drvPath>`) propagated through `+`, `${...}`, `toString`, `concatStringsSep`, `replaceStrings`, `baseNameOf`, `dirOf`, `toFile`, `derivation`, and `derivationStrict`.
-- **Serialization:** canonical `nix eval` printing (`value.blood`, escapes `${` as `\${`), JSON (`json_value.blood`), and XML (`value_to_xml.blood`, verified byte-for-byte vs `builtins.toXML`).
-- **Builtins (`100` total + global aliases):**
-  - Types, predicates & constants: `typeOf`, `isNull`, `isBool`, `isInt`, `isFloat`, `isString`, `isPath`, `isList`, `isAttrs`, `isFunction`, `functionArgs`, `true`, `false`, `null`, `builtins`, `langVersion`, `nixVersion`.
+## 3. Runtime, Values & Builtins (`crates/nix-expr/vm/`)
+
+How the evaluator works is in [docs/architecture.md](../docs/architecture.md#the-evaluator-nix_exprvm).
+
+- **Values:** 64-bit integers, IEEE 754 floats, byte strings with contexts, paths, lists, sets and functions, all of them lazy. A value is evaluated once: afterwards it is its result, or the error it failed with. A value that needs itself is `infinite recursion encountered`.
+- **String contexts:** `<path>`, `=<drvPath>` and `!<out>!<drvPath>`, kept by every operation on strings that keeps them in Nix.
+- **Output:** as `nix-instantiate --eval` prints values, JSON (`--json`), XML (`--xml`) and plain text (`--raw`). `--parse` prints an expression the way Nix understands it.
+- **Errors:** the message, the place in the source and the hints of Nix, with `--show-trace` also what led to the error.
+- **Builtins (`118` total + global aliases):**
+  - Types, predicates & constants: `typeOf`, `isNull`, `isBool`, `isInt`, `isFloat`, `isString`, `isPath`, `isList`, `isAttrs`, `isFunction`, `functionArgs`, `true`, `false`, `null`, `builtins`, `langVersion`, `nixVersion`, `currentSystem`, `currentTime`, `nixPath`.
   - Arithmetic & bitwise: `add`, `sub`, `mul`, `div`, `floor`, `ceil`, `lessThan`, `bitAnd`, `bitOr`, `bitXor`.
   - Lists & attrsets: `length`, `head`, `tail`, `elem`, `elemAt`, `concatLists`, `concatMap`, `genList`, `foldl'`, `map`, `filter`, `all`, `any`, `sort`, `partition`, `groupBy`, `genericClosure`, `attrNames`, `attrValues`, `hasAttr`, `getAttr`, `listToAttrs`, `removeAttrs`, `intersectAttrs`, `catAttrs`, `mapAttrs`, `zipAttrsWith`.
-  - Strings, paths & contexts: `toString`, `toPath`, `stringLength`, `substring`, `concatStringsSep`, `replaceStrings`, `match`, `split`, `baseNameOf`, `dirOf`, `compareVersions`, `parseDrvName`, `splitVersion`, `hashString`, `hashFile`, `convertHash`, `placeholder`, `hasContext`, `getContext`, `appendContext`, `unsafeDiscardStringContext`, `storeDir`.
-  - Serialization, evaluation & derivations: `toJSON`, `fromJSON`, `fromTOML`, `toXML`, `toFile`, `derivation` (multi-output + transitive `inputMaskDerivation` + `__structuredAttrs`), `derivationStrict`, `unsafeGetAttrPos`, `seq`, `deepSeq`, `tryEval`, `addErrorContext`, `trace`, `traceVerbose`, `warn`, `break`, `throw`, `abort`.
-  - Filesystem (enabled via `eval_str_lazy_fs` / `eval_file_lazy`, disabled in pure `eval_str_lazy`): `import` (incl. `default.nix` + caching), `findFile` (`NIX_PATH` `<name>` lookup via `nix_expr.search_path`), `readFile`, `readFileType`, `pathExists`, `readDir`.
+  - Strings, paths & contexts: `toString`, `toPath`, `stringLength`, `substring`, `concatStringsSep`, `replaceStrings`, `match`, `split`, `baseNameOf`, `dirOf`, `compareVersions`, `parseDrvName`, `splitVersion`, `hashString`, `hashFile`, `convertHash`, `placeholder`, `hasContext`, `getContext`, `appendContext`, `unsafeDiscardStringContext`, `unsafeDiscardOutputDependency`, `addDrvOutputDependencies`, `storeDir`.
+  - Serialization, evaluation & derivations: `toJSON`, `fromJSON`, `fromTOML`, `toXML`, `toFile`, `derivation` (multi-output + transitive `inputMaskDerivation` + `__structuredAttrs`), `derivationStrict`, `unsafeGetAttrPos`, `seq`, `deepSeq`, `tryEval`, `addErrorContext`, `trace`, `traceVerbose`, `warn`, `break`, `throw`, `abort`, `getEnv`.
+  - Filesystem (refused in `eval_str_lazy`, except for `<nix/fetchurl.nix>`): `import`, `scopedImport`, `findFile`, `readFile`, `readFileType`, `pathExists`, `readDir`, `path`, `filterSource`, `storePath`.
+  - Sources: `parseFlakeRef`, `flakeRefToString`, and without downloads `fetchurl`, `fetchTarball`, `fetchTree`, `fetchGit`, `fetchMercurial`, `getFlake`: see [Known Differences](#5-known-differences).
 - **`lib/*.nix`:** `lib/trivial.nix`, `lib/lists.nix`, and `lib/attrsets.nix` all evaluate natively via `bloody-nix-eval --file`.
 
-## 4. Remaining / Deferred
+## 4. Conformance
 
-- Full `upstream/nix/tests/functional/lang/` suite (beyond the `9` curated `tests/lang/` differential suites) and non-core `libexpr/primops.cc` (`5,412` lines) tail.
-- URI literals (`fetchurl`/`fetchTarball`/`fetchGit` network transports).
+- **Nix's own language tests** (`scripts/lang_suite.sh NIX_SOURCE`, with the tests of Nix 2.37, which has some that 2.35.6 fails): 
+
+  | Tests | `bloody-nix-eval` | `nix 2.35.6` itself |
+  |---|---:|---:|
+  | `parse-okay` | 13 / 13 | 13 / 13 |
+  | `parse-fail` | 45 / 45 | 45 / 45 |
+  | `eval-okay` | 151 / 153 | 147 / 153 |
+  | `eval-fail` | 297 / 297 | 294 / 297 |
+  | the same error message | 335 / 342 | 329 / 342 |
+
+  The other two `eval-okay` tests, `derivation-legacy` and `warn-indentation2`, want warnings that 2.35.6 does not print that way.
+- **nixpkgs** (`scripts/nixpkgs_parity.sh NIXPKGS ./bloody_nix_eval --json --expr`): all 26,075 top-level attributes of nixpkgs 27.05pre have the same `drvPath`, and with `WHAT='nested = true;'` all 117,164 attributes and 93,816 packages, those in `python3Packages`, `haskellPackages` and so on included. The packages for `aarch64-linux` and `aarch64-darwin` are the same too, and so are three NixOS systems (a server, a Plasma desktop and an initrd) and 144 NixOS tests picked at random.
+
+## 5. Known Differences
+
+Not there yet:
+
+- Downloads: `fetchurl` and `fetchTarball` give the store path that belongs to the hash. If it is not in the store, whatever reads it is an error with the URL. Without a hash they are errors, and so are `fetchTree`, `fetchGit`, `fetchMercurial` and `getFlake`.
+- Flake registries work for the search path, as in `nixpkgs=flake:nixpkgs`, if they lead to a directory. It is used where it is, but Nix copies it to the store if it is somewhere else. The global registry, which has a URL, is not read.
+- Import from derivation, unless the result is in the store already, and importing a `.drv` file.
+- Nothing is written to the store, as in `nix-instantiate --eval`, but here not with `--read-write-mode` either.
+- The references of a store path, which only the database of the store knows. Nix adds those that a text in the store mentions to its context: here, there is a warning when that could be the case. It also has them in the name of a copy that `path` or `filterSource` make of a built package. Sources have no references.
+- `pure-eval` and `restrict-eval` are errors.
+- `--show-trace`: the message is that of Nix, and so are the frames for functions, attributes, files and `addErrorContext`. For the operand of an operator or a builtin, Nix adds a frame such as "while evaluating a branch condition", and here the error has the place of that operand.
+
+Different on purpose:
+
+- Two bugs of 2.35.6 that later versions do not have: `~/.` stays `/home/me/.`, and an error in the message of `addErrorContext` hides the first error.
+- `"%s"` in some parse warnings makes Nix fail, and so does an `include` with two names in `nix.conf`.
+- Messages show bytes that are not UTF-8 as U+FFFD.
+- The words for syntax errors in `fromTOML` are different, and `-nan` in it is a plain `nan`.
+- `--verbose` is accepted, but says nothing more.

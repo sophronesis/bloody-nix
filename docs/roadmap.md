@@ -11,9 +11,9 @@ Progress tracked against `upstream/nix/src/libutil` at commit `1e58ec10a440517a3
 | Phase 3 | `hash.cc` (incl. BLAKE3) + `archive.cc` NAR (verified vs `nix 2.35.6`) | Done |
 | Phase 4 | Benchmarks vs `clang++ -O3` + OpenSSL 3.5.9 | Done |
 | Phase 5 | Medium `libutil` + `bloody-nix-hash` CLI (25 units ported) | Done (145 / 145 tests) |
-| Phase 6 | 6.1–6.6 `nix_util` (`83`) · `nix_util_os` (`12`) · `nix_store` (`44`) · `nix_store_os` (`9`) · `nix_expr` (`23`) · `nix_builder` (`5`) · `nix_fetchers` (`6`) · `bloody-nix-eval` | 182 modules (437 / 437 tests) |
+| Phase 6 | 6.1–6.6 `nix_util` (`83`) · `nix_util_os` (`12`) · `nix_store` (`44`) · `nix_store_os` (`9`) · `nix_expr` (`50`) · `nix_builder` (`5`) · `nix_fetchers` (`6`) · `bloody-nix-eval` | 209 modules (536 / 536 tests) |
 | Phase A | Store engine, pure-Blood `bsqlite` DBs, OS layer, GC & live daemon RPC | Complete (raw sandbox syscalls in Phase C) |
-| Phase B | Full lazy evaluator (`thunk_eval`), `StringContext`, multi-output/`__structuredAttrs` drvs, `import`, floats | Nearly complete (B.1–B.5 done; B.6 matrix left) |
+| Phase B | Full lazy evaluator (`nix_expr.vm`), string contexts, multi-output/`__structuredAttrs` drvs, `import`, floats, real nixpkgs | Nearly complete (B.1–B.5 and B.7 done; B.6 matrix left) |
 | Phase C | Sandboxed Linux builder (`crates/nix-builder`, namespaces, FODs, ref scan, atomic promote) | C.1–C.3 done (unpriv kernel `clone`/`pivot_root` shim optional) |
 | Phase D | Fetchers, lockfiles & signed binary cache client (`crates/nix-fetchers`, `nar-bridge`, `castore`) | Complete (zero C FFI; TCP/TLS wrapper optional) |
 | Phase E | Declarative OS modules & atomic generations (`crates/bloody-switch`, `os/modules/`) | Complete |
@@ -230,11 +230,13 @@ Remaining in 6.2 (deferred POSIX/`nix-util-os`):
 | `value/context.cc` | `crates/nix-expr/string_context.blood` | 115 | `string_context_tests.blood` (`Opaque`/`DrvDeep`/`Built`, `dynamic-derivations` gate, sorted dedup set) |
 | `nixexpr.hh` *(arena AST)* | `crates/nix-expr/ast.blood` | — | `ast_tests.blood` (`ExprId` arena, exact spans, S-expression snapshot formatter) |
 | `parser/` *(single-pass AST)* | `crates/nix-expr/parser.blood` | — | `parser_tests.blood` (precedence, lambdas, `let`/`rec`/`inherit`/`with`, `${...}`, exact `line:col` spans) |
-| `eval.cc` *(lazy thunk VM)* | `crates/nix-expr/thunk_eval.blood` | — | `thunk_eval_tests.blood` (lazy attrs/lists/let, mutual recursion, blackhole `InfiniteRecursion`, memoization, real lazy `tryEval`) |
+| `eval.cc`, `primops.cc`, `primops/`, `nixexpr.cc`, `parser/`, `print.cc` | `crates/nix-expr/vm/` (`27` modules) | — | `vm/*_tests.blood` (results from `nix 2.35.6`), `scripts/lang_suite.sh`, `scripts/nixpkgs_parity.sh` |
+| `flakeref.cc`, `libfetchers` *(without fetching)* | `crates/nix-expr/vm/flakeref.blood`, `registry.blood` | — | `flakeref_tests.blood` (`parseFlakeRef`, `flakeRefToString`, arguments of `fetchTree`), `registry_tests.blood` (`flake:` in the search path) |
+| `eval.cc` *(interface)* | `crates/nix-expr/thunk_eval.blood` | — | `thunk_eval_tests.blood` (lazy attrs/lists/let, mutual recursion, blackhole `InfiniteRecursion`, memoization, real lazy `tryEval`) |
 
 ### 6.6 — `libcmd` / `nix` CLI *(3 CLIs live)*
 - `bloody-nix-hash` (`file`, `path`, `convert`; zero C FFI, `13/13` vs `nix 2.35.6`)
-- `bloody-nix-eval` (`--expr`, `--file`, `--json`, `--version`; zero C FFI, lazy `thunk_eval` VM, `100` builtins, verified vs `nix eval` & `250/250` diff fuzz)
+- `bloody-nix-eval` (`--expr`, `--file`, `--json`, `--version` and the options of `nix-instantiate`; zero C FFI, lazy `nix_expr.vm`, `118` builtins, verified vs `nix eval` & `250/250` diff fuzz)
 - `bloody-nix-store` (`ping`, `is-valid`, `path-info [--json]`, `query-valid-paths [--substitute]`, `nar-hash [--type]`, `fetch-cache`, `daemon`; live `nix-daemon` RPC v1.38 + Blood-native server + signed cache pull)
 
 ---
@@ -260,7 +262,7 @@ Goal: **vanilla BloodyOS** — rewrite only the Nix, minimal `nixpkgs`, and NixO
 - **B.2 Syntax & interpolation:** **complete** (`${...}` interpolation, `\${`/`''$`/`'''` escapes, indented-string dedent, path literals `./`, `../`, `/abs`, `inherit`/`inherit (s)`, `with` scoping stack; verified byte-for-byte vs `nix 2.35.6`).
 - **B.3 Functions & closures:** **complete** (`x: body`, `{ a, b ? default, ... } @ args: body`, `args @ { ... }: body`, curried application, lexical capture, recursive `let`/`rec` functions; verified vs `nix 2.35.6` & `builtins.toXML`).
 - **B.4 Laziness, VM split & contexts *(done & live in `bloody-nix-eval`)*:** `string_context.blood` (`Opaque`/`DrvDeep`/`Built` + sorted `StringContext`), `ast.blood` (arena `ExprId` + spans), `parser.blood` (single-pass parser w/ `${...}` ASTs + exact `line:col` spans + shared `dedent_indented`), and `thunk_eval.blood` (memoized `ThunkId` heap, `BlackHole` `InfiniteRecursion`, shared `EnvId` chain, full `StringContext` propagation, multi-output `derivation` + `builtins.derivationStrict` + `__structuredAttrs`, transitive `inputMaskDerivation` / `unparse_masked` verified bit-for-bit on `toFile -> d1 -> d2` vs `nix 2.35.6`, multi-file ASTs + `import` incl. `default.nix` + caching, `readFile`, `pathExists`, `readDir`, real lazy `builtins.tryEval`, mutual recursion).
-- **B.5 Builtins & CLI *(done)*:** **100 builtins** (full list in [spec/syntax.md](../spec/syntax.md); auto-checked by `scripts/sync_stats.py`) + IEEE 754 `f64` arithmetic/comparisons/`floor`/`ceil` (`250/250` diff fuzz vs `nix 2.35.6`).
+- **B.5 Builtins & CLI *(done)*:** **118 builtins** (full list in [spec/syntax.md](../spec/syntax.md); auto-checked by `scripts/sync_stats.py`) + IEEE 754 `f64` arithmetic/comparisons/`floor`/`ceil` (`250/250` diff fuzz vs `nix 2.35.6`).
 - **B.6 Cross-Project Characterization & Hardening *(in progress)*:**
   - [x] Dedicated `*_tests.blood` for every module (`0` missing) and `len() -` underflow audit (`lru_cache`, `base_nix32`, `os_canon_path`).
   - [x] GitHub Actions pinned to full commit SHAs (Node 24 majors `v7`/`v6`/`v5`, 0 CI warnings).
@@ -273,6 +275,7 @@ Goal: **vanilla BloodyOS** — rewrite only the Nix, minimal `nixpkgs`, and NixO
   - [x] Byte-oriented Nix strings (arbitrary non-NUL `Vec<u8>` bytes in `thunk_eval`, byte-indexed `substring`/`stringLength`/`replaceStrings`/`hashString`, `dedent_indented_bytes`, binary `readFile` + NUL rejection, strict `toJSON` UTF-8 validation, high-byte `tests/lang/lang_bytes.nix` verified vs `nix 2.35.6`).
   - [x] CLI SBOM/checksum release generator (`scripts/release_artifacts.sh` -> `SHA256SUMS` + CycloneDX 1.5 `sbom.cdx.json` in `dist/release/`) and `flake.nix` dev parity (`devShells.default` reusing `shell.nix`, `formatter`, `checks.scripts-syntax`).
   - [ ] Nightly `tests/lang/` + `--tsan` lane once multi-threaded concurrency lands.
+- **B.7 Real nixpkgs *(done)*:** `thunk_eval.blood` could not evaluate nixpkgs, so `crates/nix-expr/vm/` replaces it behind the same functions: a lexer, parser and scope pass that give the errors of Nix, a heap of 64-bit values, all `builtins`, and error messages and warnings in the words of `nix 2.35.6`. Design: [architecture](architecture.md#the-evaluator-nix_exprvm), results: [spec](../spec/syntax.md#4-conformance), speed: [benchmarks](benchmarks.md).
 - **Exit gate:** `bloody-nix-eval` evaluates `lib/{trivial,lists,attrsets}.nix`, `.drv` ATerm goldens, `tests/lang/` (`9` suites), and `250/250` `scripts/diff_fuzz.py` cases vs `nix 2.35.6` *(met)*.
 
 ### Phase C — Sandboxed Linux Builder (`crates/nix-builder`) *(C.1–C.3 done)*
@@ -364,7 +367,7 @@ Explicitly scoped to **complete Nix language parity** + **working Blood-only bas
   - Wire existing `nix_expr.search_path` for `<name>` (`NIX_PATH`) resolution in `thunk_eval`.
   - Add missing standard primops: `fromTOML` (`pkg/toml`), `readFileType`, `findFile`, `path`, `filterSource`, `hashFile`, `parseDrvName`/`compareVersions` (reuse `nix_store.names`), `splitVersion`, `seq`, `deepSeq`, `genericClosure`, `groupBy`, `partition`, `zipAttrsWith`, `functionArgs`, `intersectAttrs`, `removeAttrs`.
   - Add context/pos builtins: `hasContext`, `getContext`, `appendContext`, `unsafeDiscardStringContext`, `unsafeGetAttrPos`.
-  - Exit gate: run `upstream/nix/tests/functional/lang/` (excluding flake/network/daemon tests) against `bloody-nix-eval`.
+  - Exit gate: run `upstream/nix/tests/functional/lang/` (excluding flake/network/daemon tests) against `bloody-nix-eval` *(met: `scripts/lang_suite.sh upstream/nix`)*.
 - **M2 — Eval → Build OS Loop:**
   - Wire `nix_fetchers.{archive_fetcher,git_fetcher}` into local `builtins.fetchTarball` / `builtins.fetchGit`.
   - Add `bloody-nix-store build <file.nix>`: eval `.nix` → emit `.drv` → `Op.BuildDerivation` (`36`) in `unshare`+`pivot_root` sandbox → register in `sqlite_store` → activate via `bloody-switch`.
@@ -379,4 +382,4 @@ Explicitly scoped to **complete Nix language parity** + **working Blood-only bas
 
 ### Deferred
 - Non-Linux platform backends (`darwin/` `140`, `freebsd/` `125`, `windows/` `1,805`).
-- Full `nixpkgs` (`100k+` packages) and non-core `libexpr/primops.cc` (`5,412` lines) tail.
+- Building `nixpkgs` (`100k+` packages). Evaluating it works, see B.7. Missing for that: downloads (`fetchTree` and flakes), import from derivation, the references of store paths, and writing a `.drv` with everything it depends on: `bloody-nix-store build <file.nix>` leaves `inputDrvs` empty.

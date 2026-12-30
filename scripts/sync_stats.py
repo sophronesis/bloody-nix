@@ -23,14 +23,18 @@ CRATES = [
 ]
 
 
+def crate_files(root, rel):
+    """The Blood files of a crate, with those in its subdirectories."""
+    return sorted(glob.glob(os.path.join(root, rel, "**", "*.blood"), recursive=True))
+
+
 def count_workspace(root):
     mods = {}
     tests = {}
     for name, rel in CRATES:
-        d = os.path.join(root, rel)
         m = 0
         t = 0
-        for path in glob.glob(os.path.join(d, "*.blood")):
+        for path in crate_files(root, rel):
             base = os.path.basename(path)
             if base in ("lib.blood", "package.blood"):
                 continue
@@ -47,12 +51,13 @@ def count_workspace(root):
 
 
 def count_builtins(root):
-    path = os.path.join(root, "crates/nix-expr/thunk_eval.blood")
+    """The functions in the table of `vm/prims.blood` and the constants next to them."""
+    path = os.path.join(root, "crates/nix-expr/vm/prims.blood")
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    reg = len(re.findall(r'register_primop\(mut vm, mut builtins, "[^"]+",', text))
-    ins = len(re.findall(r'builtins\.insert\("[^"]+",', text))
-    return reg + ins
+    functions = len(re.findall(r'^    Prim \{ name: "', text, re.M))
+    constants = len(re.findall(r"^    all\.push\(\(", text, re.M))
+    return functions + constants
 
 
 def count_fixtures(root):
@@ -87,13 +92,12 @@ def check_architecture_tree(root):
         arch_text = f.read()
     errors = []
     for _name, rel in CRATES:
-        d = os.path.join(root, rel)
-        for path in sorted(glob.glob(os.path.join(d, "*.blood"))):
+        for path in crate_files(root, rel):
             base = os.path.basename(path)
             if base in ("lib.blood", "package.blood") or base.endswith("_tests.blood"):
                 continue
             if base not in arch_text:
-                errors.append(f"docs/architecture.md: missing module '{rel}/{base}'")
+                errors.append(f"docs/architecture.md: missing module '{os.path.relpath(path, root)}'")
     return errors
 
 
@@ -199,6 +203,11 @@ def main():
         os.path.join(root, "README.md"),
         [
             (
+                "highlight",
+                r"\*\*\d+ modules · \d+ / \d+ library tests\*\*",
+                f"**{total_m} modules · {total_t} / {total_t} library tests**",
+            ),
+            (
                 "Phase 6 row",
                 r"\| Phase 6 \| .*? \| \d+ modules · \d+ / \d+ tests \|",
                 f"| Phase 6 | {phase6_summary} | {total_m} modules · {total_t} / {total_t} tests |",
@@ -263,8 +272,8 @@ def main():
             ),
             (
                 "Phase 6.6 eval builtin count",
-                r"lazy `thunk_eval` VM, `\d+` builtins",
-                f"lazy `thunk_eval` VM, `{builtin_n}` builtins",
+                r"lazy `nix_expr.vm`, `\d+` builtins",
+                f"lazy `nix_expr.vm`, `{builtin_n}` builtins",
             ),
         ],
         write,

@@ -2,6 +2,20 @@
 
 Notable changes to `bloody-nix` and **BloodyOS**.
 
+## [Unreleased]
+
+- **New evaluator `nix_expr.vm`:** evaluates real nixpkgs and NixOS, with the same `drvPath` as `nix 2.35.6` for all 93,816 packages of nixpkgs 27.05pre and in less than half the time. `nix_expr.thunk_eval` keeps its functions and is now a thin layer on top of it.
+  - All `118` builtins. New are `path`, `filterSource`, `scopedImport`, `storePath`, `parseFlakeRef`, `flakeRefToString`, `getEnv`, `currentSystem`, `currentTime`, `nixPath`, `addDrvOutputDependencies` and `unsafeDiscardOutputDependency`; `fetchurl` and `fetchTarball` give the path that belongs to a hash; `fetchTree`, `fetchGit` and `fetchMercurial` check their arguments, but cannot download yet; `getFlake` is only a name so far.
+  - Error messages, warnings, hints and source positions as in Nix.
+  - The same work as in Nix, where a program can notice it: what nothing needed stays `<CODE>` or `«thunk»`, a set is equal to itself before its attributes are compared, and `sort` makes the same comparisons in the same order.
+  - `bloody-nix-eval` takes the options of `nix-instantiate --eval`: `-A`, `--arg`, `--argstr`, `-I`, `--strict`, `--parse`, `--xml`, `--raw`, `--show-trace`, `--max-call-depth` and more. It reads the settings where Nix does (`nix.conf`, `NIX_USER_CONF_FILES`, `NIX_CONFIG`), and every setting is an option too.
+  - The search path knows channels and flake registries, so `nixpkgs=flake:nixpkgs`, which NixOS sets, works if the registry has it in the store. `NIX_STORE_DIR` sets another store directory.
+  - Something missing because nothing is downloaded is an error with its URL, also in `pathExists`.
+- **New test scripts:** `scripts/lang_suite.sh` runs Nix's own language tests (exit gate of M1), `scripts/nixpkgs_parity.sh` compares all of nixpkgs with Nix.
+- **Behaviour that changed to that of `nix 2.35.6`:** `genericClosure` refuses keys of different types and Booleans, `fromTOML` is a global variable and knows `inf` and `nan`, `unsafeGetAttrPos` is `null` for sources without a file, and 200 nested parentheses are not too many. The tests for these and the 18 `err_*.err` files in `tests/` now expect what Nix does. In `tests/integration/run.sh` a crash no longer counts as an expected failure.
+- **`nix_util.url`:** checks which characters a URL can have like Nix, `BadURL.message` and `scp_warning` give Nix's texts, `encode_query` sorts. **`nix_util.hash`:** `problem` and `sri_problem` give Nix's texts, an unknown algorithm in `algo-hash` is reported as such.
+- **`nix_util.configuration`:** settings can be integers with the units `K`, `M`, `G` and `T` (`SettingValue.Int`), `Config.missing_feature` names the experimental feature that a setting needs, and the message for a missing `include` has the quotes of Nix.
+
 ## [v0.4.0] - 2026-12-29
 
 - **Phase I complete (Native Blood config & fast incremental switching):**

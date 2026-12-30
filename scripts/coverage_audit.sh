@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 echo "==> bloody-nix crate & test coverage"
-for d in crates/nix-util crates/nix-util-os crates/nix-store crates/nix-store-os crates/nix-expr crates/nix-builder crates/nix-fetchers; do
+for d in crates/nix-util crates/nix-util-os crates/nix-store crates/nix-store-os crates/nix-expr crates/nix-expr/vm crates/nix-builder crates/nix-fetchers; do
   mods="$(find "$d" -maxdepth 1 -type f -name '*.blood' ! -name '*_tests.blood' ! -name 'lib.blood' ! -name 'package.blood' | wc -l | tr -d ' ')"
   tests="$(grep -rn '^test "' "$d"/*_tests.blood 2>/dev/null | wc -l | tr -d ' ')"
   printf "  %-20s %3s modules   %3s tests\n" "$d" "$mods" "$tests"
@@ -33,7 +33,7 @@ fi
 
 echo "==> modules without dedicated *_tests.blood (excluding misc_unit_tests coverage)"
 missing=0
-for d in crates/nix-util crates/nix-util-os crates/nix-store crates/nix-store-os crates/nix-expr crates/nix-builder crates/nix-fetchers; do
+for d in crates/nix-util crates/nix-util-os crates/nix-store crates/nix-store-os crates/nix-expr crates/nix-expr/vm crates/nix-builder crates/nix-fetchers; do
   for f in "$d"/*.blood; do
     case "$f" in *_tests.blood|*/lib.blood|*/package.blood) continue ;; esac
     if [[ ! -f "${f%.blood}_tests.blood" ]]; then
@@ -50,7 +50,7 @@ fi
 
 echo "==> static smell & duplication scan"
 smells="$(grep -rnE "TODO|FIXME|HACK" crates/ tests/ 2>/dev/null | wc -l | tr -d ' ' || true)"
-asserts="$(grep -rnE '^[[:space:]]*assert ' crates/*/*.blood 2>/dev/null | grep -v '_tests\.blood:' | wc -l | tr -d ' ' || true)"
+asserts="$(grep -rnE '^[[:space:]]*assert ' crates/ --include='*.blood' 2>/dev/null | grep -v '_tests\.blood:' | wc -l | tr -d ' ' || true)"
 spec_files="$(find crates -type f \( -name '*_spec.blood' -o -name '*_test.blood' \) | wc -l | tr -d ' ')"
 dup_cell="$(grep -rn "match rs\.cell(" crates/nix-store-os/*.blood 2>/dev/null | grep -v 'sqlite_helpers\.blood:' | wc -l | tr -d ' ' || true)"
 printf "  TODO/FIXME/HACK=%s  non-test assert=%s  reserved *_spec/_test=%s  dup rs.cell=%s\n" \
@@ -68,7 +68,7 @@ fi
 # Detect large duplicated `priv fn` names within the same crate (ignore tests & thin wrappers).
 python3 - <<'PY'
 import glob, os, re, sys
-crates = ["crates/nix-util", "crates/nix-util-os", "crates/nix-store", "crates/nix-store-os", "crates/nix-expr", "crates/nix-builder", "crates/nix-fetchers"]
+crates = ["crates/nix-util", "crates/nix-util-os", "crates/nix-store", "crates/nix-store-os", "crates/nix-expr", "crates/nix-expr/vm", "crates/nix-builder", "crates/nix-fetchers"]
 fn_re = re.compile(r"^priv fn ([a-z_][a-z0-9_]*)\b")
 dups = []
 for crate in crates:

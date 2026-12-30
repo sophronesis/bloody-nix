@@ -49,6 +49,9 @@ bloody-nix/
 │   ├── coverage_audit.sh
 │   ├── debug_diff.py
 │   ├── diff_fuzz.py
+│   ├── lang_suite.sh
+│   ├── nixpkgs_parity.nix
+│   ├── nixpkgs_parity.sh
 │   ├── upgrade_blood.sh
 │   ├── cleanup.sh
 │   └── bench.sh
@@ -76,7 +79,8 @@ bloody-nix/
 └── crates/
     ├── bloody-nix-eval/
     │   ├── package.blood
-    │   └── main.blood
+    │   ├── main.blood
+    │   └── options.blood
     ├── bloody-nix-store/
     │   ├── package.blood
     │   ├── build_cmd.blood
@@ -147,7 +151,36 @@ bloody-nix/
     │   ├── value.blood
     │   ├── value_to_xml.blood
     │   ├── fuzz_tests.blood
-    │   └── *_tests.blood
+    │   ├── *_tests.blood
+    │   └── vm/
+    │       ├── code.blood
+    │       ├── convert.blood
+    │       ├── corepkgs.blood
+    │       ├── derivation.blood
+    │       ├── eval.blood
+    │       ├── files.blood
+    │       ├── flakeref.blood
+    │       ├── hashes.blood
+    │       ├── heap.blood
+    │       ├── json_problem.blood
+    │       ├── lexer.blood
+    │       ├── lists.blood
+    │       ├── parser.blood
+    │       ├── paths.blood
+    │       ├── prims.blood
+    │       ├── print.blood
+    │       ├── regex.blood
+    │       ├── registry.blood
+    │       ├── scope.blood
+    │       ├── session.blood
+    │       ├── source.blood
+    │       ├── state.blood
+    │       ├── store.blood
+    │       ├── strings.blood
+    │       ├── symbols.blood
+    │       ├── unparse.blood
+    │       ├── value.blood
+    │       └── *_tests.blood
     ├── nix-store/
     │   ├── package.blood
     │   ├── binary_cache_store.blood
@@ -313,6 +346,28 @@ bloody-nix/
     └── *_tests.blood
 ```
 
+## The evaluator: `nix_expr.vm`
+
+`bloody-nix-eval`, `bloody-nix-store build` and `bloody-switch` evaluate Nix with the modules in `crates/nix-expr/vm/`. The older `lexer`, `parser`, `ast` and `eval_core` next to them are only used by tests.
+
+| Step | Modules | What happens |
+|---|---|---|
+| Parse | `source`, `lexer`, `parser` | One pass over the text writes 16-byte nodes with names in them |
+| Bind | `scope` | Once for each file: every name becomes a slot some environments up, a constant or a `with` lookup. Unknown names are errors here, as in Nix |
+| Evaluate | `eval`, `prims`, `lists`, `strings`, `regex`, `convert`, `files`, `derivation`, `flakeref`, `registry` | `eval` runs a node, `force` evaluates a cell of the heap and stores the value there |
+| Show | `print`, `unparse`, `session`, `value` | Values, expressions and errors in the words of Nix |
+
+- **Values** are 64-bit words in one growing array (`heap`). Small integers, closures and unevaluated expressions fit in the word, so a binding, an argument or a list element costs 8 bytes. Nothing is freed before the evaluation ends. For a package or a NixOS system that still takes less memory than Nix with its collector ([benchmarks](benchmarks.md)).
+- **Identity.** Nix compares the addresses of values before their contents, so that `let f = x: x; in [ f ] == [ f ]` is true. Lists, sets and functions therefore stay in the cell they were made in, and copies refer to it.
+- **Laziness.** `<CODE>` and `«thunk»` show what has not been evaluated. Functions, `{ }` and constants such as `builtins.true` could be made at once, but Nix does it when something needs them, so they are unevaluated cells too (`LATE` in `code`).
+- **Order.** The attributes of a set are in the order in which their names were first seen, not in alphabetical order. A program can notice that through `builtins.deepSeq` and which error comes first, so `symbols` has the names that Nix makes at the start.
+- **Errors.** A value that failed keeps its error, as since Nix 2.34. The text is only made when something needs it.
+- **Files and the store.** Nothing is written, like in `nix-instantiate --eval`: `store`, `derivation` and `files` compute what the paths would be, and reading one that is not there is an error, not `false` from `pathExists`. `paths` resolves symbolic links itself, because the messages of Nix depend on it.
+- **Settings.** The evaluator itself reads neither `nix.conf` nor the environment: `crates/bloody-nix-eval/options.blood` does, and sets what matters here (`Vm.set_search_path`, `set_store_dir`, `set_system`, `override_flake` and some fields).
+- **Limits.** Function calls can nest 10,000 deep, as in Nix, or as `--max-call-depth` says. `bloody-nix-eval` evaluates on a thread of its own with a stack of 1 GiB, of which only the used part takes memory.
+
+What differs from Nix 2.35.6 on purpose is in [spec/syntax.md](../spec/syntax.md#5-known-differences).
+
 ## Conventions
 
 - One upstream unit maps to one snake_case `.blood` module with a sibling `*_tests.blood`.
@@ -430,10 +485,11 @@ bloody-nix/
 | `nix_expr.attr_path` | `findAlongAttrPath` (needs `EvalState`) | `parse` (dotted + double-quoted segments, unclosed quote error) + `format` reusing `print_identifier` |
 | `nix_expr.lexer` | `${...}` antiquotation, URI/path literals | Zero-FFI tokenizer with 1-based `(line, col)` spans, comments, keywords, ints/floats, strings, indented `''...''`, `<spath>`, ops |
 | `nix_expr.value` | Thunks, closures, GC | Strict `Value` enum (`Null`/`Bool`/`Int`/`Float`/`Str`/`Path`/`List`/`Attrs`), `type_name`, `attr_get`, canonical `print` |
-| `nix_expr.eval_core` | Lazy thunks, lambdas, `with`, `inherit`, primops | Strict reference oracle kept for dual-engine differential checks (`bloody-nix-eval` now runs on `nix_expr.thunk_eval`) |
+| `nix_expr.eval_core` | Lazy thunks, lambdas, `with`, `inherit`, primops | Strict reference oracle kept for dual-engine differential checks (`bloody-nix-eval` runs on `nix_expr.vm`) |
 | `nix_expr.string_context` | `NixStringContextElem` raw variant + `xpSettings` global | Zero-FFI `Opaque`/`DrvDeep`/`Built` reusing `nix_store.derived_path.SingleDerivedPath` + sorted deduplicated `StringContext` |
 | `nix_expr.ast` + `nix_expr.parser` | Bison `parser.y` + heap `Expr*` tree | Flat arena-indexed `Ast` (`ExprId = u32`) with exact `Span` per node; single-pass parse of `${...}` string interpolations & lambda bodies; shared `dedent_indented` |
-| `nix_expr.thunk_eval` | Boehm-GC `Value` thunks & `Env*` linked list | Live evaluator for `bloody-nix-eval`: multi-file `asts` + `import`/`readFile`/`pathExists`/`readDir`, memoized `ThunkId` heap (`Unevaluated -> BlackHole -> Evaluated`), shared `EnvId` chain, `StringContext` propagation, multi-output `derivation` + `derivationStrict` + `__structuredAttrs`, exact `inputMaskDerivation`, real lazy `builtins.tryEval`, **76 builtins** |
+| `nix_expr.thunk_eval` | `EvalState` | The interface of `nix_expr.vm` for the other crates: `eval_str_lazy`, `eval_str_lazy_fs`, `eval_file_lazy`, with the result as a `value.Value` |
+| `nix_expr.vm` | Boehm-GC `Value` thunks & `Env*` linked list | The evaluator, see [below](#the-evaluator-nix_exprvm) |
 | `nix_expr.json_value` | Store path copying context | `from_json`/`to_json` matching Nix `i64` range, NUL-byte rejection, and sorted keys |
 
 ## Toolchain Notes

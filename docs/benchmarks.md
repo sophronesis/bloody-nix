@@ -1,5 +1,21 @@
 # Benchmarks
 
+## Real nixpkgs (`2026-12-30` · `blood 0.0.26` vs `nix 2.35.6`)
+
+Wall time and peak memory for a `drvPath`, median of 11 runs (3 for NixOS) after a warm-up, on an AMD Ryzen 9 7940HS with NixOS and Linux 7.4. nixpkgs is 27.05pre in the store. `iets 0.3.0`, an evaluator in Rust, ran with its cache off.
+
+| | `hello` | `python3` | NixOS server | NixOS Plasma desktop |
+|---|---:|---:|---:|---:|
+| `nix-instantiate` | 218 ms, 112 MB | 234 ms, 115 MB | 2,572 ms, 657 MB | 3,754 ms, 876 MB |
+| `bloody-nix-eval` | 88 ms, 53 MB | 96 ms, 57 MB | 1,217 ms, 528 MB | 1,851 ms, 846 MB |
+| `bloody-nix-eval` with huge pages | **75 ms**, 57 MB | **81 ms**, 60 MB | **965 ms**, 535 MB | **1,426 ms**, 857 MB |
+| `iets`, 1 thread | 78 ms, 96 MB | 87 ms, 98 MB | 974 ms, 634 MB | 1,429 ms, 790 MB |
+| `iets`, 4 threads | 54 ms, 147 MB | 59 ms, 150 MB | 428 ms, 754 MB | 550 ms, 951 MB |
+
+- **Huge pages:** a quarter of the time or more goes into the kernel, which hands out memory in pages of 4 KiB. `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` makes glibc ask for pages of 2 MiB, which works where `/sys/kernel/mm/transparent_hugepage/enabled` is `madvise`. A package can set it in a wrapper.
+- `--opt 3`, `--lto thin` and `BLOOD_CPU=native` gain nothing here. A build with `--pgo` takes 9% off the user time of the NixOS server.
+- Small expressions take 1.9 ms, nearly all of it to start the program (`nix-instantiate`: 20 ms).
+
 ## Fresh Snapshot (`2026-12-30` · `blood 0.0.26` vs `nix 2.36.1+1` · `clang 23.1.7` · `--release --lto thin`)
 
 Measured on NixOS-WSL (`30×` median for CLIs/coreutils/no-ops, `10×` for `build` and Nix rebuild baseline; startup + execution):
