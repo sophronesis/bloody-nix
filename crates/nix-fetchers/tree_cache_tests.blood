@@ -1,0 +1,154 @@
+namespace nix_fetchers.tree_cache
+
+/// Names of what is in a directory, or nothing if there is none.
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }) { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+/// The facts about `key`, or none.
+priv fn known(c: TreeCache, key: str) -> std.Map<str, str> needs { std.sys.Fs } { c.facts(key) ?? Map.new() }
+
+test "tree cache: a tree appears as a whole or not at all" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-cache-tree-")?
+        defer tmp.close_quiet()
+        let c = TreeCache { dir: "${tmp.path()}/cache" }
+        assert c.tree("one") == .None
+        let new = c.new_tree()?
+        // Nothing is there yet, and nobody else gets the same place.
+        assert !std.sys.Fs.exists(new)?
+        assert c.new_tree()? != new
+        std.sys.Fs.make_dir_all("$new/d")?
+        std.sys.Fs.write("$new/d/f", b"first")?
+        assert c.tree("one") == .None
+        let kept = c.keep(new, "one")?
+        assert kept == "${c.dir}/trees/one"
+        assert c.tree("one") == .Some(kept.clone())
+        assert std.sys.Fs.read_text("$kept/d/f")? == "first"
+
+        // The files that were first stay, others with the same hash are the same.
+        let again = c.new_tree()?
+        std.sys.Fs.make_dir_all(again)?
+        std.sys.Fs.write("$again/f", b"second")?
+        assert c.keep(again, "one")? == kept
+        assert std.sys.Fs.read_text("$kept/d/f")? == "first"
+        assert names_in("${c.dir}/trees") == ["one"]
+
+        // An input can be a single file.
+        let file = c.new_tree()?
+        std.sys.Fs.write(file, b"a file")?
+        assert std.sys.Fs.read_text(c.keep(file, "two")?)? == "a file"
+        assert names_in("${c.dir}/trees") == ["one", "two"]
+
+        // Without files, there is nothing to keep.
+        let failed = false
+        try { let _ = c.keep(c.new_tree()?, "three")? } catch { std.sys.IoError { .. } => { failed = true } }
+        assert failed
+        assert c.tree("three") == .None
+    }
+}
+
+test "tree cache: only new files can be dropped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-cache-drop-")?
+        defer tmp.close_quiet()
+        let c = TreeCache { dir: "${tmp.path()}/cache" }
+        let new = c.new_tree()?
+        std.sys.Fs.make_dir_all("$new/d")?
+        c.drop(new)
+        assert !std.sys.Fs.exists(new)?
+        c.drop(new)
+        std.sys.Fs.write(new, b"")?
+        c.drop(new)
+        assert !std.sys.Fs.exists(new)?
+        std.sys.Fs.make_dir_all("${c.dir}/trees/one")?
+        c.drop("${c.dir}/trees/one")
+        c.drop(tmp.path())
+        assert names_in("${c.dir}/trees") == ["one"]
+    }
+}
+
+test "tree cache: what a stopped program left is gone after a day" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-cache-stale-")?
+        defer tmp.close_quiet()
+        let c = TreeCache { dir: "${tmp.path()}/cache" }
+        let trees = "${c.dir}/trees"
+        std.sys.Fs.make_dir_all("$trees/.new-1-1/d")?
+        std.sys.Fs.write("$trees/.new-1-2", b"")?
+        std.sys.Fs.make_dir_all("$trees/.new-1-3")?
+        std.sys.Fs.make_dir_all("$trees/kept")?
+        let day: i64 = 86_400
+        let now: i64 = 1_800_000_000
+        for (name, time) in [(".new-1-1", now - 2 * day), (".new-1-2", now - day - 1), (".new-1-3", now - day + 1), ("kept", now)] {
+            let at = std.sys.FileTime.At(std.time.Timestamp { ns: time * 1_000_000_000 })
+            std.sys.Fs.set_times_nofollow("$trees/$name", at, at)?
+        }
+        let _ = c.new_tree()?
+        assert names_in(trees) == [".new-1-3", "kept"]
+    }
+}
+
+test "tree cache: facts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-cache-facts-")?
+        defer tmp.close_quiet()
+        let c = TreeCache { dir: "${tmp.path()}/cache" }
+        assert c.facts("a key") is .None
+        let facts: std.Map<str, str> = Map.new()
+        facts.insert("hash", "sha256-x")
+        facts.insert("etag", "\"with spaces and $$signs\"")
+        facts.insert("empty", "")
+        c.remember("a key", facts)
+        let found = known(c, "a key")
+        assert found.len() == 3
+        assert found.lookup("hash") == .Some("sha256-x")
+        assert found.lookup("etag") == .Some("\"with spaces and $$signs\"")
+        assert found.lookup("empty") == .Some("")
+        assert c.facts("another key") is .None
+        assert names_in("${c.dir}/facts") == [nix_util.base_nix32.encode(nix_util.hash.hash_str(.SHA256, "a key").bytes)]
+
+        // The last one counts.
+        let newer: std.Map<str, str> = Map.new()
+        newer.insert("hash", "sha256-y")
+        c.remember("a key", newer)
+        let found = known(c, "a key")
+        assert found.len() == 1
+        assert found.lookup("hash") == .Some("sha256-y")
+
+        // Facts about something else, a damaged file, and what cannot be written down.
+        std.sys.Fs.write(fact_file(c, "third"), b"fourth\nhash x\n")?
+        assert c.facts("third") is .None
+        std.sys.Fs.write(fact_file(c, "third"), b"third\nhash x\nnonsense\nb c d")?
+        let found = known(c, "third")
+        assert found.len() == 2
+        assert found.lookup("b") == .Some("c d")
+        std.sys.Fs.write(fact_file(c, "third"), b"\xff\xfe")?
+        assert c.facts("third") is .None
+        newer.insert("lines", "a\nb")
+        c.remember("lines", newer)
+        c.remember("a\nkey", facts)
+        assert c.facts("lines") is .None
+        assert c.facts("a\nkey") is .None
+    }
+}
+
+test "tree cache: a program without a place for it does without" {
+    provide { std.sys.SystemFs } {
+        let c = TreeCache { dir: "" }
+        assert c.tree("one") == .None
+        c.remember("a key", Map.new())
+        assert c.facts("a key") is .None
+    }
+}
+
+test "tree cache: copies of repositories" {
+    let c = TreeCache { dir: "/c" }
+    let one = c.repo("https://example.org/a.git", false)
+    assert one == "/c/git/${nix_util.base_nix32.encode(nix_util.hash.hash_str(.SHA256, "https://example.org/a.git").bytes)}"
+    assert c.repo("https://example.org/a.git", true) == "$one-shallow"
+    assert c.repo("https://example.org/b.git", false) != one
+}

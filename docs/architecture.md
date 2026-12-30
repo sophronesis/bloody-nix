@@ -121,9 +121,15 @@ bloody-nix/
     │   ├── archive_fetcher.blood
     │   ├── cache_fetcher.blood
     │   ├── castore.blood
+    │   ├── git_attributes.blood
     │   ├── git_fetcher.blood
+    │   ├── git_source.blood
     │   ├── lockfile.blood
     │   ├── nar_bridge.blood
+    │   ├── remote.blood
+    │   ├── tree_cache.blood
+    │   ├── unpack.blood
+    │   ├── zip_reader.blood
     │   └── *_tests.blood
     ├── nix-expr/
     │   ├── package.blood

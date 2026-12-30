@@ -1,0 +1,224 @@
+namespace nix_fetchers.git_source
+
+// Tests for `git_source.blood`. The program `git` made the repository, and the hashes of the files are from Nix 2.35.6.
+
+/// A repository with packed objects, branches, tags, a merge and a submodule: a tar file, packed with zlib and in base 64.
+/// Archives cannot have `.git` in them, so it has another name.
+priv const REPO: str = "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"
+
+priv fn put_repo(dir: str) needs { std.sys.Fs } fails {
+    std.sys.IoError, nix_util.FormatError, std.compress.deflate.Error, nix_fetchers.unpack.BadArchive
+} {
+    let options = std.compress.deflate.Options { max_out: 1 << 24 }
+    std.sys.Fs.write("$dir.tar", std.compress.deflate.inflate_zlib(nix_util.base64.decode(REPO)?, options)?)?
+    let _ = nix_fetchers.unpack.unpack("$dir.tar", dir, false)?
+    std.sys.Fs.rename("$dir/dot-git", "$dir/.git")?
+}
+
+priv fn tree_of(dir: str, export_ignore: bool) -> WorkTree needs { std.sys.Fs } fails { GitProblem } {
+    let s = open(dir)?
+    s.work_tree(export_ignore)?
+}
+
+/// What is wrong with a reference.
+priv fn unresolved(mut s: GitSource, name: str) -> str needs { std.sys.Fs } {
+    let _ = s.resolve(name) catch { e => return e.text }
+    ""
+}
+
+test "git: names, times and numbers of commits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-git-names-")?
+        defer tmp.close_quiet()
+        let dir = "${tmp.path()}/r"
+        put_repo(dir)?
+        let s = open(dir)?
+        assert s.head_ref()? == .Some("refs/heads/main")
+        assert s.head()? == .Some("ab497831d302f90782693f87de4e31de4fb077dd")
+        assert !s.is_shallow()
+        let names: [(str, str)] = [
+            ("HEAD", "ab497831d302f90782693f87de4e31de4fb077dd"),
+            ("main", "ab497831d302f90782693f87de4e31de4fb077dd"),
+            ("side", "46047aebcecb1e96d520c41bf8c947c498e3bca2"),
+            ("v1", "06494ee8aff06f788d82e765e90cbc8e28d5e688"),
+            ("v2", "f30a4e526af0ef4901a1a7ddd7406bde1b017790"),
+        ]
+        for (name, rev) in names { assert s.resolve(name)? == rev }
+        assert unresolved(mut s, "nope") == "resolving Git reference 'nope': revspec 'nope' not found (libgit2 error code = 4)"
+        let commits: [(str, i64, u64, str, str)] = [
+            (
+                "ab497831d302f90782693f87de4e31de4fb077dd",
+                1000000400,
+                6,
+                "sha256-w/IHD/O/z5JCxsRK4aDgNIFiZ2/JnmSbZCD3z54dGr8=",
+                "sha256-5L+Y/oUU7DJcL1cJj4FAWpT0yYzAJoVKaAS7/0q+sXQ=",
+            ),
+            (
+                "46047aebcecb1e96d520c41bf8c947c498e3bca2",
+                1000000050,
+                2,
+                "sha256-bpL+G74c30IgevtXWzNq3t8uD2/nIgEkcd50+un+dys=",
+                "sha256-3j3S+SitsRzzPlbhiHE7VRFCA5JBXxC4q7soSOoVEA8=",
+            ),
+            (
+                "06494ee8aff06f788d82e765e90cbc8e28d5e688",
+                1000000000,
+                1,
+                "sha256-EPatjhiMb7lnwI15tAg2qTFigs1HXyFoIbNH7vQlmD8=",
+                "sha256-OZquxb/6l80lA4CsaNlpyBJSzef9StwSCmtuE1bhNU4=",
+            ),
+            (
+                "f30a4e526af0ef4901a1a7ddd7406bde1b017790",
+                1000000100,
+                2,
+                "sha256-iamRcRV1vWE/nDlSvifeqUfuVn9ox61XisZbQ0omOqY=",
+                "sha256-2SzEyovLu2+cUY+kNku0bS0Xg1rh31pANfyvFo8jusw=",
+            ),
+            (
+                "5bd8ef70a969722a12ce922158b44f06a05cf191",
+                1000000300,
+                5,
+                "sha256-mBjzqLLUgqLZByyq9bHlxienJspVW3nygiaGngIUvF8=",
+                "sha256-eaHZ3YrJ1rwENRugxicj/6GqczUIekJxgzA7t2NODE8=",
+            ),
+        ]
+        for (rev, time, count, all, exported) in commits {
+            assert s.has(rev)
+            assert s.time_of(rev)? == time
+            assert s.count(rev)? == count
+            for export_ignore in [false, true] {
+                let want = if export_ignore { exported } else { all }
+                let to = "${tmp.path()}/$rev-$export_ignore"
+                std.sys.Fs.make_dir_all(to)?
+                s.write_files(rev, to, FileOptions { export_ignore: export_ignore, lfs: false })?
+                assert nix_util.fs_nar.hash_fs_path(to, .SHA256)?.to_str(.SRI, true) == want
+            }
+        }
+        let missing = "0123456789012345678901234567890123456789"
+        assert !s.has(missing)
+        let why = ""
+        try { let _ = s.time_of(missing)? } catch { e => { why = e.text } }
+        assert why == "getting Git object '$missing': object not found - no match for id ($missing) (libgit2 error code = 9)"
+        // A name in `HEAD` is a branch, and anything else a commit.
+        std.sys.Fs.write("$dir/.git/HEAD", std.bytes.of_str("${"06494ee8aff06f788d82e765e90cbc8e28d5e688"}\n"))?
+        assert open(dir)?.head_ref()? == .None
+        assert open(dir)?.head()? == .Some("06494ee8aff06f788d82e765e90cbc8e28d5e688")
+        std.sys.Fs.write("$dir/.git/HEAD", std.bytes.of_str("ref: refs/heads/new\n"))?
+        assert open(dir)?.head()? == .None
+        std.sys.Fs.write("$dir/.git/shallow", std.bytes.of_str("${"06494ee8aff06f788d82e765e90cbc8e28d5e688"}\n"))?
+        assert open(dir)?.is_shallow()
+    }
+}
+
+test "git: what belongs to a work tree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-git-tree-")?
+        defer tmp.close_quiet()
+        let dir = "${tmp.path()}/r"
+        put_repo(dir)?
+        let all: Vec<str> = [
+            ".gitattributes", ".gitmodules", "a.txt", "big.txt", "bin/run", "dir/.gitattributes",
+            "dir/docs/index", "dir/keep.secret", "dir/link", "dir/sub/deep", "docs/index", "libs/one",
+            "only/all.secret", "side.txt", "x.secret",
+        ]
+        let tree = tree_of(dir, false)?
+        assert !tree.dirty
+        assert tree.dirs.is_empty()
+        assert tree.submodules == [Submodule { path: "libs/one", url: "../one.git", branch: "dev", rev: "1212121212121212121212121212121212121212" }]
+        assert tree.files == all
+        // `export-ignore` leaves out files and directories, and a directory stays if all in it is left out.
+        let exported = tree_of(dir, true)?
+        let kept: Vec<str> = []
+        for f in all {
+            match f { "x.secret" | "docs/index" | "only/all.secret" | "dir/sub/deep" => {}, _ => kept.push(f.clone()) }
+        }
+        assert exported.files == kept
+        assert exported.dirs == ["dir/sub", "only"]
+
+        // Nobody cares about files that Git does not know.
+        std.sys.Fs.write("$dir/new", b"new")?
+        assert !tree_of(dir, false)?.dirty
+        std.sys.Fs.write("$dir/a.txt", b"changed")?
+        std.sys.Fs.remove("$dir/bin/run")?
+        let tree = tree_of(dir, false)?
+        assert tree.dirty
+        assert !tree.files.contains("bin/run") && !tree.files.contains("new")
+        assert tree.files.contains("a.txt") && tree.files.len() == all.len() - 1
+    }
+}
+
+test "git: submodules" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-git-modules-")?
+        defer tmp.close_quiet()
+        let dir = "${tmp.path()}/r"
+        put_repo(dir)?
+        let s = open(dir)?
+        // Only those that the commit has.
+        assert s.submodules_of("ab497831d302f90782693f87de4e31de4fb077dd")? ==
+            [Submodule { path: "libs/one", url: "../one.git", branch: "dev", rev: "1212121212121212121212121212121212121212" }]
+        assert s.submodules_of("06494ee8aff06f788d82e765e90cbc8e28d5e688")?.is_empty()
+        let urls: [(str, str)] = [
+            ("../one.git", "https://example.org/outer/one.git"), ("./one", "https://example.org/outer/w.git/one"),
+            ("../../../one", "https://one"),
+            ("../../../../one", "resolving Git submodule URL '../../../../one'"), ("https://a.b/c", "https://a.b/c"), ("/a/b", "/a/b"),
+            ("git@a.b:c", "git@a.b:c"), ("one", "resolving Git submodule URL 'one'"),
+        ]
+        for (url, want) in urls {
+            let got = s.submodule_url(url) catch { e => e.text }
+            assert got == want
+        }
+        // The remote of the branch counts more than `origin`.
+        std.sys.Fs.write("$dir/.git/config", std.bytes.of_str("""
+            [core]
+            repositoryformatversion = 0
+            [remote "origin"]
+            url = /o/r
+            [remote "other"]
+            url = "/x/y" ; somewhere else
+            [branch "main"]
+            remote = other
+            """))?
+        assert open(dir)?.submodule_url("../one")? == "/x/one"
+        std.sys.Fs.write("$dir/.git/config", std.bytes.of_str("[core]\nrepositoryformatversion = 0\n"))?
+        assert open(dir)?.submodule_url("../one")? == "${tmp.path()}/one"
+    }
+}
+
+test "git: .gitmodules" {
+    let found = parse_modules(std.bytes.of_str("""
+        [submodule "b"]
+            path = ./x//b/
+            url = https://a.b/c
+        ; a comment
+        [other "b"]
+            path = no
+        [submodule "a \\"q\\""]
+            url = "with # sign"
+            path = a
+            path = not this one
+            branch = .
+        [submodule "nowhere"]
+            url = x
+        """))?
+    assert found == [
+        Submodule { path: "a", url: "with # sign", branch: ".", rev: "" },
+        Submodule { path: "x/b", url: "https://a.b/c", branch: "", rev: "" },
+    ]
+    let why = ""
+    try { let _ = parse_modules(b"[submodule \"a\"\npath = x")? } catch { e => { why = e.text } }
+    assert why == "parsing .gitmodules file: it is not valid"
+}
+
+test "git: what is no repository" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-git-none-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        let whys: Vec<str> = []
+        for path in ["$dir/nope", dir.clone()] { try { let _ = open(path)? } catch { e => { whys.push(e.text) } } }
+        assert whys.len() == 2
+        assert whys[0] == "Git repository \"$dir/nope\" does not exist."
+        assert whys[1].starts_with("opening Git repository \"$dir\": ")
+    }
+}

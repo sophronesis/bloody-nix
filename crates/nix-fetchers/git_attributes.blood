@@ -1,0 +1,435 @@
+namespace nix_fetchers.git_attributes
+
+// Which files of a Git repository have the attribute `export-ignore`. This follows libgit2, the
+// library that Nix uses, which does not always agree with `git archive`:
+//
+// - The `.gitattributes` files of the work tree and of the index count for every commit, before
+//   those of the commit itself.
+// - `!pattern` stands for everything that the pattern does not match.
+// - A pattern is never in quotes. A space in it needs a backslash.
+// - What is said about a link is looked up next to the file that it leads to.
+//
+// The file that a user has for all repositories (`core.attributesFile`) is not looked at, and
+// `core.ignoreCase` changes nothing.
+
+/// A line that says something about `export-ignore`.
+@derive(Eq, Show)
+priv struct Rule {
+    /// The directory that it is about, with a slash at its end, or empty.
+    dir: str
+    pattern: Vec<u8>
+    /// Whether the whole path below `dir` has to match, and not only the last part of it.
+    whole: bool
+    /// Whether only directories match.
+    only_dirs: bool
+    /// Whether it is about everything that does not match.
+    not: bool
+    /// Whether what it is about is left out.
+    hidden: bool
+}
+
+/// What a repository says about `export-ignore`. Directories have a slash at their ends here, and
+/// the uppermost one has no name.
+pub struct Attributes {
+    /// The work tree, without links on the way to it. Empty for a bare repository.
+    priv top: str
+    /// The files of the commit in question. Without one, it is about the work tree.
+    priv commit: Option<git.Oid>
+    /// The `.gitattributes` files in the index, by their directories.
+    priv staged: std.Map<str, git.Oid>
+    /// Those in the commit, for the directories that were read already.
+    priv committed: std.Map<str, Option<git.Oid>>
+    /// The macros that say something about `export-ignore`.
+    priv macros: std.Map<str, bool>
+    /// The rules of `info/attributes`, which come before all others.
+    priv first: Vec<Rule>
+    /// Which of the lists has the rules for what is in a directory.
+    priv known: std.Map<str, u64>
+    /// Rules from the least to the most important one.
+    priv lists: Vec<Vec<Rule>>
+    /// The directories of the work tree that are no links and not behind one.
+    priv plain: std.Set<str>
+}
+
+/// The attributes for a commit with the files `commit`, or for the work tree if there is none.
+/// The work tree is at `top`, which is empty for a bare repository.
+pub fn Attributes.read(
+    repo: git.Repo, mut store: git.object.Store, ix: git.index.Index, top: str, commit: Option<git.Oid>,
+) -> Attributes needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let a = Attributes {
+        top: if top == "" { "" } else { std.path.resolve(top)? }
+        commit: commit
+        staged: Map.new()
+        committed: Map.new()
+        macros: Map.new()
+        first: []
+        known: Map.new()
+        lists: [[]]
+        plain: Set.new()
+    }
+    for i in 0..ix.len() {
+        let .Some(e) = ix.entry(i) else { continue }
+        if e.stage != 0 || !std.bytes.ends_with(e.path(ix), b".gitattributes") { continue }
+        let path = std.text.from_utf8_lossy(e.path(ix))
+        let dir = dir_of(path)
+        if path.len() - dir.len() != ".gitattributes".len() { continue }
+        if ix.entry_oid(i) is .Some(oid) { a.staged.insert(dir, oid) }
+    }
+    a.first = a.parse(file_text("${repo.common_dir}/info/attributes"), "", true)
+    a.learn(mut store, "")?
+    a
+}
+
+/// Notes what is in a directory of the commit, so that nobody has to read that again.
+pub fn Attributes.saw(mut a: Attributes, dir: str, tree: git.object.Tree) {
+    a.committed.insert(if dir == "" { "" } else { "$dir/" }, file_in(tree))
+}
+
+/// Whether a file or directory is left out. An empty path stands for all of them.
+pub fn Attributes.hides(
+    mut a: Attributes, mut store: git.object.Store, path: str,
+) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let dir = a.place(path)
+    if !a.known.contains(dir) { a.learn(mut store, dir)? }
+    let i = a.known.lookup(dir) ?? 0
+    verdict(a.first, a.top, path) ?? verdict(a.lists[i], a.top, path) ?? false
+}
+
+/// What the most important rule for a path says.
+priv fn verdict(rules: Vec<Rule>, top: str, path: str) -> Option<bool> needs { std.sys.Fs } {
+    let i = rules.len()
+    while i > 0 {
+        i -= 1
+        if is_about(rules[i], top, path) { return .Some(rules[i].hidden) }
+    }
+    .None
+}
+
+/// Whether a rule is about a path of the work tree at `top`.
+priv fn is_about(r: Rule, top: str, path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with(r.dir) { return r.not }
+    let from = if r.whole { r.dir.len() } else { dir_of(path).len() }
+    let yes = matches(r.pattern, path[from..path.len()])
+    // Whether it is a directory now, which can be something else in the commit.
+    if yes && r.only_dirs { yes = top != "" && is_dir("$top/$path") }
+    yes != r.not
+}
+
+/// Whether there is a directory, or a link to one.
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.path.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let st = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+// ---- where the rules for a path are ----
+
+/// The directory whose files say something about a path: the one that it is in, or that of the
+/// file that it leads to. If that is not in the work tree, it starts with a slash.
+priv fn Attributes.place(mut a: Attributes, path: str) -> str needs { std.sys.Fs } {
+    if a.top == "" { return dir_of(path) }
+    // The work tree itself is in the directory above it.
+    if path == "" { return dir_of(a.top) }
+    if !a.is_linked(path) { return dir_of(path) }
+    let real = std.path.resolve("${a.top}/$path") catch { std.sys.IoError { .. } => return dir_of(path) }
+    // It has to be there.
+    let _ = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return dir_of(path) }
+    let dir = dir_of(real)
+    if dir.starts_with("${a.top}/") { dir[a.top.len() + 1..dir.len()].clone() } else { dir }
+}
+
+/// Whether a path of the work tree is a link, or behind one.
+priv fn Attributes.is_linked(mut a: Attributes, path: str) -> bool needs { std.sys.Fs } {
+    let dir = dir_of(path)
+    if dir != "" && !a.plain.contains(dir) {
+        if a.is_linked(dir[0..dir.len() - 1]) { return true }
+        let _ = a.plain.insert(dir)
+    }
+    let st = std.sys.Fs.stat("${a.top}/$path") catch { std.sys.IoError { .. } => return false }
+    st.kind is .Symlink
+}
+
+/// Finds the rules for what is in a directory.
+priv fn Attributes.learn(mut a: Attributes, mut store: git.object.Store, dir: str) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    // Outside of the work tree, nothing else counts.
+    let outside = dir.starts_with("/")
+    let outer: u64 = 0
+    if dir != "" && !outside {
+        let above = dir_of(dir[0..dir.len() - 1])
+        if !a.known.contains(above) { a.learn(mut store, above)? }
+        outer = a.known.lookup(above) ?? 0
+    }
+    // Macros can only be in the uppermost directory. Files that are read later know them, too.
+    let macros = dir == ""
+    let of_file: Vec<Rule> = []
+    if outside {
+        of_file = a.parse(file_text("$dir.gitattributes"), "", false)
+    } else if a.top != "" && (macros || a.commit is .Some(_)) {
+        of_file = a.parse(file_text("${a.top}/$dir.gitattributes"), dir, macros)
+    }
+    // For the work tree, only what is in the index counts, apart from macros.
+    if a.commit is .None { of_file = [] }
+    let of_index: Vec<Rule> = []
+    if a.staged.lookup(dir) is .Some(oid) { of_index = a.parse(blob_text(mut store, oid)?, dir, macros) }
+    let of_commit: Vec<Rule> = []
+    if a.commit is .Some(tree) && !outside {
+        let found = match a.committed.lookup(dir) {
+            .Some(known) => known
+            .None => file_at(mut store, tree, dir)?
+        }
+        if found is .Some(oid) { of_commit = a.parse(blob_text(mut store, oid)?, dir, macros) }
+    }
+    if of_commit.is_empty() && of_index.is_empty() && of_file.is_empty() {
+        a.known.insert(dir.clone(), outer)
+        return
+    }
+    let rules = a.lists[outer].clone()
+    for list in [of_commit, of_index, of_file] { for r in list { rules.push(r.clone()) } }
+    a.lists.push(rules)
+    a.known.insert(dir.clone(), a.lists.len() - 1)
+}
+
+/// The `.gitattributes` file in a directory.
+priv fn file_in(tree: git.object.Tree) -> Option<git.Oid> {
+    let .Some(e) = tree.find(".gitattributes") else { return .None }
+    if e.is_dir() || e.is_gitlink() { .None } else { .Some(e.oid) }
+}
+
+/// The one in the directory `dir` of a commit, if there is any.
+priv fn file_at(
+    mut store: git.object.Store, tree: git.Oid, dir: str,
+) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let at = tree
+    for name in dir.split("/") {
+        if name == "" { continue }
+        let .Some(e) = store.read_tree(at)?.find(name) else { return .None }
+        if !e.is_dir() { return .None }
+        at = e.oid
+    }
+    file_in(store.read_tree(at)?)
+}
+
+/// A file of the repository. One that is not there is empty.
+priv fn blob_text(mut store: git.object.Store, oid: git.Oid) -> Vec<u8> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    store.read_blob(oid) catch {
+        git.Error.ObjectNotFound => []
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path }
+        e => fail e
+    }
+}
+
+/// A file of the work tree. One that cannot be read is empty.
+priv fn file_text(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+}
+
+// ---- lines ----
+
+/// The rules of an attributes file for what is in `dir`. If it may have macros, they are kept.
+priv fn Attributes.parse(mut a: Attributes, text: [u8], dir: str, with_macros: bool) -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    let end = std.bytes.find_byte(text, 0, text.len(), 0)
+    let i: u64 = if std.bytes.starts_with(text, b"\xef\xbb\xbf") { 3 } else { 0 }
+    while i < end {
+        if is_space(text[i]) { i += 1; continue }
+        if text[i] == '#' { i = std.bytes.find_byte(text, i, end, '\n'); continue }
+        let r = Rule { dir: dir.clone(), pattern: [], whole: false, only_dirs: false, not: false, hidden: false }
+        let is_macro = std.bytes.starts_with(text[i..end], b"[attr]")
+        if is_macro { i += "[attr]".len() }
+        if i < end && text[i] == '!' { r.not = true; i += 1 }
+        let from = i
+        i = word_end(text, i, end)
+        read_pattern(mut r, text[from..i])
+        // The rest of the line is read as a new one then.
+        if r.pattern.is_empty() && !r.only_dirs { continue }
+        let line_end = std.bytes.find_byte(text, i, end, '\n')
+        let said = a.value_in(text[i..line_end])
+        i = line_end
+        if is_macro {
+            if !with_macros { continue }
+            let name = std.text.from_utf8_lossy(r.pattern)
+            if said is .Some(yes) { a.macros.insert(name, yes) } else { a.macros.remove(name) }
+        } else if said is .Some(yes) {
+            r.hidden = yes
+            rules.push(r)
+        }
+    }
+    rules
+}
+
+/// Where a pattern ends: at the first white space that has no backslash before it, be it a new line.
+priv fn word_end(text: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && !is_space(text[i]) { i += if text[i] == '\\' && i + 1 < end { 2 } else { 1 } }
+    i
+}
+
+/// Takes a pattern apart. It stays empty if there is nothing in it.
+priv fn read_pattern(mut r: Rule, word: [u8]) {
+    let from: u64 = if word.len() > 0 && word[0] == '/' { 1 } else { 0 }
+    let to = word.len()
+    if to > from && word[to - 1] == '\r' { to -= 1 }
+    if to > from && word[to - 1] == '/' { r.only_dirs = true; to -= 1 }
+    r.whole = from == 1 || std.bytes.find_byte(word, from, to, '/') < to
+    let i = from
+    while i < to {
+        // Backslashes before spaces are gone, others are for the matcher.
+        if word[i] == '\\' {
+            i += 1
+            if i == to { break }
+            if !is_space(word[i]) { r.pattern.push('\\') }
+        }
+        r.pattern.push(word[i])
+        i += 1
+    }
+}
+
+/// What the attributes after a pattern say about `export-ignore`, if they do.
+priv fn Attributes.value_in(a: Attributes, line: [u8]) -> Option<bool> {
+    let said: Option<bool> = .None
+    let i: u64 = 0
+    while i < line.len() {
+        if is_space(line[i]) { i += 1; continue }
+        if line[i] == '#' { break }
+        // `-name` is false, `!name` is nothing, and `name=value` is something else than true.
+        let yes = line[i] != '-' && line[i] != '!'
+        if !yes { i += 1 }
+        let from = i
+        while i < line.len() && !is_space(line[i]) { i += 1 }
+        let to = std.bytes.find_byte(line, from, i, '=')
+        let name = std.text.from_utf8_lossy(line[from..to])
+        if to + 1 < i { yes = false }
+        if yes { if a.macros.lookup(name) is .Some(v) { said = .Some(v) } }
+        if name == "export-ignore" { said = .Some(yes) }
+    }
+    said
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+/// The directory that something is in, with a slash at its end. Empty for the uppermost one.
+priv fn dir_of(path: str) -> str {
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+    path[0..cut].clone()
+}
+
+// ---- patterns ----
+
+/// Whether a name or path is what a pattern of Git describes: `*` and `?` are anything but a
+/// slash, `**` is any number of directories.
+priv fn matches(p: [u8], t: [u8]) -> bool {
+    let i: u64 = 0
+    let k: u64 = 0
+    // The pattern after the last `*`, and where in the text it was tried last. The same for the
+    // last `**/`. Going back further than that never helps.
+    let star: Option<(u64, u64)> = .None
+    let deep: Option<(u64, u64)> = .None
+    loop {
+        let ok = false
+        if i == p.len() {
+            if k == t.len() { return true }
+        } else if p[i] == '*' {
+            let after = i
+            while after < p.len() && p[after] == '*' { after += 1 }
+            let whole_part = after - i > 1 && (i == 0 || p[i - 1] == '/')
+            if whole_part && after == p.len() { return true }
+            if whole_part && p[after] == '/' {
+                i = after + 1
+                deep = .Some((i, k))
+                star = .None
+            } else {
+                i = after
+                star = .Some((i, k))
+            }
+            continue
+        } else if k < t.len() {
+            let next = match_one(p, i, t[k])
+            if next is .Some(n) { i = n; ok = true }
+        }
+        if ok { k += 1; continue }
+        // The last `*` takes one more character, or `**/` one more directory.
+        if star is .Some((from, at)) {
+            if at < t.len() && t[at] != '/' {
+                i = from
+                k = at + 1
+                star = .Some((from, k))
+                continue
+            }
+        }
+        let .Some((from, at)) = deep else { return false }
+        let slash = std.bytes.find_byte(t, at, t.len(), '/')
+        if slash == t.len() { return false }
+        i = from
+        k = slash + 1
+        deep = .Some((from, k))
+        star = .None
+    }
+}
+
+/// Matches one character with what is at `i` in the pattern, which is no `*`. Gives the position
+/// after that.
+priv fn match_one(p: [u8], i: u64, d: u8) -> Option<u64> {
+    let c = p[i]
+    if c == '?' { return if d == '/' { .None } else { .Some(i + 1) } }
+    if c == '[' { return match_class(p, i, d) }
+    if c == '\\' && i + 1 < p.len() { return if p[i + 1] == d { .Some(i + 2) } else { .None } }
+    if c == d { .Some(i + 1) } else { .None }
+}
+
+/// The same for a class of characters such as `[a-z]`.
+priv fn match_class(p: [u8], from: u64, d: u8) -> Option<u64> {
+    let i = from + 1
+    let not = i < p.len() && (p[i] == '!' || p[i] == '^')
+    if not { i += 1 }
+    let first = i
+    let found = false
+    while i < p.len() && (p[i] != ']' || i == first) {
+        if p[i] == '[' && i + 1 < p.len() && p[i + 1] == ':' {
+            // Such as `[:alpha:]`. Without `:]` at its end, it is two characters.
+            let end = std.bytes.find_byte(p, i + 2, p.len(), ']')
+            if end == p.len() { return .None }
+            if end > i + 2 && p[end - 1] == ':' {
+                let .Some(yes) = is_in_class(std.text.from_utf8_lossy(p[i + 2..end - 1]), d) else { return .None }
+                if yes { found = true }
+                i = end + 1
+                continue
+            }
+        }
+        if p[i] == '\\' && i + 1 < p.len() { i += 1 }
+        let lo = p[i]
+        let hi = lo
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            i += 2
+            if p[i] == '\\' && i + 1 < p.len() { i += 1 }
+            hi = p[i]
+        }
+        if d == lo || (lo <= d && d <= hi) { found = true }
+        i += 1
+    }
+    // Without its end, it matches nothing.
+    if i >= p.len() || found == not || d == '/' { .None } else { .Some(i + 1) }
+}
+
+/// Whether a character is of a kind such as `alpha`. Nothing if there is no such kind.
+priv fn is_in_class(name: str, c: u8) -> Option<bool> {
+    let lower = c >= 'a' && c <= 'z'
+    let upper = c >= 'A' && c <= 'Z'
+    let digit = c >= '0' && c <= '9'
+    let visible = c > ' ' && c < 0x7f
+    .Some(match name {
+        "alnum" => lower || upper || digit
+        "alpha" => lower || upper
+        "blank" => c == ' ' || c == '\t'
+        "cntrl" => c < ' ' || c == 0x7f
+        "digit" => digit
+        "graph" => visible
+        "lower" => lower
+        "print" => visible || c == ' '
+        "punct" => visible && !lower && !upper && !digit
+        "space" => is_space(c)
+        "upper" => upper
+        "xdigit" => digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        _ => return .None
+    })
+}

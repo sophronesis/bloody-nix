@@ -1,0 +1,63 @@
+namespace nix_fetchers.remote
+
+// What is only on other machines. The code that needs it asks this service, so that a program
+// decides whether and how it is available: with `Remote.None` nothing leaves this machine.
+
+/// A file to download.
+@derive(Default)
+pub struct Request {
+    pub url: str
+    /// Lines for the head of the request: `Name: value`. They can hold a password.
+    pub headers: Vec<str>
+    /// The entity tag of the version that is known already, or nothing.
+    pub etag: str
+    /// Where to write it.
+    pub file: str
+    /// What to tell the user while this takes its time, or nothing.
+    pub notice: str
+}
+
+/// What came of it.
+@derive(Default)
+pub struct Reply {
+    /// Why there is no file, or nothing.
+    pub error: str
+    /// Whether the version with the entity tag of the request is still the current one. Then there
+    /// is no file either.
+    pub unchanged: bool
+    pub etag: str
+    /// The URL that gives this version of the file forever, if the server says one.
+    pub immutable_url: str
+}
+
+/// What came of a run of `git`.
+@derive(Default)
+pub struct GitReply {
+    /// Why it did not work, or nothing. What `git` says about it went to the user.
+    pub error: str
+    pub output: str
+}
+
+pub shareable service Remote {
+    /// Whether there is anything but this machine.
+    fn available() -> bool
+    /// Downloads a file.
+    fn download(request: Request) -> Reply
+    /// Runs `git`, for what it does with other machines.
+    fn git(args: Vec<str>) -> GitReply
+    /// Shows messages at once, because something that takes its time comes next. The result is
+    /// whether it did: otherwise the program shows them at its end.
+    fn say(text: [u8]) -> bool
+}
+
+priv const REFUSED: str = "this program does not download anything"
+
+/// Refuses everything.
+pub layer Remote.None: Remote {
+    fn available() -> bool { false }
+    fn download(request: Request) -> Reply {
+        Reply { error: "unable to download '${request.url}': $REFUSED", ..Reply.default() }
+    }
+    fn git(args: Vec<str>) -> GitReply { GitReply { error: REFUSED, output: "" } }
+    fn say(text: [u8]) -> bool { false }
+}

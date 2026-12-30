@@ -1,0 +1,554 @@
+namespace nix_fetchers.git_source
+
+// What Nix asks of a Git repository on this disk: what belongs to its work tree, which commit a
+// name stands for, how old it is, how many there are before it, and which files are in it.
+// Nothing is changed in the repository.
+
+/// Why a repository could not be read, in the words of Nix where it says something helpful.
+@derive(Eq, Show)
+pub struct GitProblem {
+    pub text: str
+}
+
+/// A repository inside another one.
+@derive(Eq, Show)
+pub struct Submodule {
+    /// Where it is, seen from the top of the outer one.
+    pub path: str
+    /// From `.gitmodules`, empty if that says nothing about it.
+    pub url: str
+    pub branch: str
+    /// The commit that the outer one uses.
+    pub rev: str
+}
+
+/// What belongs to a work tree.
+@derive(Eq, Show)
+pub struct WorkTree {
+    /// Everything that is tracked and still there.
+    pub files: Vec<str>
+    /// Directories that are there although everything that is tracked in them is left out.
+    pub dirs: Vec<str>
+    pub submodules: Vec<Submodule>
+    /// Whether anything tracked is not as in the last commit.
+    pub dirty: bool
+}
+
+pub struct GitSource {
+    /// The directory of the work tree, or the repository itself if it has none.
+    pub path: str
+    priv repo: git.Repo
+    priv store: git.object.Store
+}
+
+/// The path or name of a file as text, which is all that this program knows.
+pub fn name_text(name: [u8]) -> str fails { GitProblem } {
+    std.text.from_utf8(name.to_vec()) catch {
+        _ => fail GitProblem { text: "the name of the file '${std.text.from_utf8_lossy(name)}' is not UTF-8, which is not supported yet" }
+    }
+}
+
+/// Trees of commits are not nested deeper than this.
+priv const MAX_DEPTH: u64 = 512
+
+/// No file in a repository may be larger than this. They are read into memory.
+priv const MAX_OBJECT: u64 = 4 * 1024 * 1024 * 1024
+
+priv fn git_failed(doing: str, e: git.Error) -> GitProblem { GitProblem { text: "$doing: $e" } }
+
+priv fn io_failed(doing: str, e: std.sys.IoError) -> GitProblem {
+    GitProblem { text: "$doing: cannot read '${e.path}': ${e.kind.message()}" }
+}
+
+/// Opens the repository of a work tree at `path`, or a bare one that is `path` itself.
+pub fn open(path: str) -> GitSource needs { std.sys.Fs } fails { GitProblem } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail GitProblem { text: "Git repository \"$path\" does not exist." } }
+    let doing = "opening Git repository \"$path\""
+    let bare = !(std.sys.Fs.exists("$path/.git") ?? false)
+    try {
+        let repo = if bare { git.open_bare(path)? } else { git.open(path)? }
+        let store = git.object.Store.open(repo)?
+        store.max_object_bytes = MAX_OBJECT
+        GitSource { path: path.clone(), repo: repo, store: store }
+    } catch {
+        std.sys.IoError { kind, path: at } => fail io_failed(doing, std.sys.IoError { kind: kind, path: at })
+        e => fail git_failed(doing, e)
+    }
+}
+
+/// What `HEAD` names, such as `refs/heads/main`. Nothing if it is a commit itself.
+pub fn GitSource.head_ref(s: GitSource) -> Option<str> needs { std.sys.Fs } fails { GitProblem } {
+    let head = git.refs.read_head(s.repo) catch {
+        std.sys.IoError { kind, path } => fail io_failed("looking up HEAD", std.sys.IoError { kind: kind, path: path })
+        e => fail git_failed("looking up HEAD", e)
+    }
+    match head.target {
+        .Symbolic { target } => .Some(target)
+        .Direct { .. } => .None
+    }
+}
+
+/// The last commit, if there is one.
+pub fn GitSource.head(s: GitSource) -> Option<str> needs { std.sys.Fs } fails { GitProblem } {
+    let head = git.refs.resolve_head(s.repo) catch {
+        std.sys.IoError { kind, path } => fail io_failed("resolving HEAD", std.sys.IoError { kind: kind, path: path })
+        e => fail git_failed("resolving HEAD", e)
+    }
+    if head is .Some(oid) { .Some(oid.to_hex()) } else { .None }
+}
+
+/// The commit that a branch or tag stands for.
+pub fn GitSource.resolve(mut s: GitSource, name: str) -> str needs { std.sys.Fs } fails { GitProblem } {
+    let doing = "resolving Git reference '$name'"
+    let oid = git.rev.rev_parse(s.repo, mut s.store, "$name^{commit}") catch {
+        std.sys.IoError { kind, path } => fail io_failed(doing, std.sys.IoError { kind: kind, path: path })
+        git.Error.RefNotFound | git.Error.ObjectNotFound | git.Error.BadRevSpec =>
+            fail GitProblem { text: "$doing: revspec '$name' not found (libgit2 error code = 4)" }
+        e => fail git_failed(doing, e)
+    }
+    oid.to_hex()
+}
+
+priv fn oid_of(rev: str) -> git.Oid fails { GitProblem } {
+    git.Oid.parse(rev) catch { _ => fail no_object(rev) }
+}
+
+priv fn no_object(rev: str) -> GitProblem {
+    let why = "object not found - no match for id ($rev)"
+    if rev == "0000000000000000000000000000000000000000" { why = "odb: cannot read object: null OID cannot exist" }
+    GitProblem { text: "getting Git object '$rev': $why (libgit2 error code = 9)" }
+}
+
+/// The error for an object that could not be read.
+priv fn object_failed(rev: str, e: git.Error) -> GitProblem {
+    if e is .ObjectNotFound { no_object(rev) } else { git_failed("getting Git object '$rev'", e) }
+}
+
+/// Whether the repository has a commit.
+pub fn GitSource.has(s: GitSource, rev: str) -> bool needs { std.sys.Fs } {
+    let oid: Result<git.Oid, GitProblem> = try { .Ok(oid_of(rev)?) } catch { e => .Err(e) }
+    if oid is .Ok(o) { s.store.exists(o) } else { false }
+}
+
+/// When a commit was made, in seconds since 1970.
+pub fn GitSource.time_of(mut s: GitSource, rev: str) -> i64 needs { std.sys.Fs } fails { GitProblem } {
+    let oid = oid_of(rev)?
+    let (_, commit) = s.store.peel_to_commit(oid) catch {
+        std.sys.IoError { kind, path } => fail io_failed("getting Git object '$rev'", std.sys.IoError { kind: kind, path: path })
+        e => fail object_failed(rev, e)
+    }
+    commit.committer.timestamp
+}
+
+/// Whether only the newest commits were fetched.
+pub fn GitSource.is_shallow(s: GitSource) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat("${s.repo.common_dir}/shallow") catch { std.sys.IoError { .. } => return false }
+    st.len > 0
+}
+
+/// How many commits there are up to this one.
+pub fn GitSource.count(mut s: GitSource, rev: str) -> u64 needs { std.sys.Fs } fails { GitProblem } {
+    let from = oid_of(rev)?
+    count_commits(mut s.store, from) catch {
+        std.sys.IoError { kind, path } => fail io_failed("counting the commits before '$rev'", std.sys.IoError { kind: kind, path: path })
+        e => fail object_failed(rev, e)
+    }
+}
+
+priv fn count_commits(mut store: git.object.Store, from: git.Oid) -> u64 needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let (first, _) = store.peel_to_commit(from)?
+    let seen: std.Set<git.Oid> = Set.new()
+    let _ = seen.insert(first)
+    let left: Vec<git.Oid> = [first]
+    loop {
+        let oid = left.pop() catch { std.NotFound => break }
+        for p in store.read_commit(oid)?.parents { if seen.insert(p) { left.push(p) } }
+    }
+    seen.len()
+}
+
+// ---- the work tree ----
+
+/// What belongs to the work tree now. With `export_ignore`, nothing that has this attribute.
+pub fn GitSource.work_tree(mut s: GitSource, export_ignore: bool) -> WorkTree needs { std.sys.Fs } fails { GitProblem } {
+    let doing = "getting working directory status"
+    let dirs: Vec<str> = []
+    let (files, links, dirty) = tracked(mut s, export_ignore, mut dirs) catch {
+        std.sys.IoError { kind, path } => fail io_failed(doing, std.sys.IoError { kind: kind, path: path })
+        GitProblem { text } => fail GitProblem { text: text }
+        e => fail git_failed(doing, e)
+    }
+    let known: Vec<Submodule> = if links.is_empty() { [] } else {
+        let text = std.sys.Fs.read("${s.path}/.gitmodules") catch { std.sys.IoError { .. } => [] }
+        parse_modules(text)?
+    }
+    let submodules: Vec<Submodule> = []
+    for (path, rev) in move links {
+        let sub = Submodule { path: path, url: "", branch: "", rev: rev }
+        for k in known {
+            if k.path != sub.path { continue }
+            sub.url = k.url.clone()
+            sub.branch = k.branch.clone()
+            break
+        }
+        submodules.push(sub)
+    }
+    WorkTree { files: files, dirs: dirs, submodules: submodules, dirty: dirty }
+}
+
+/// The tracked files that are there, the submodules with their commits, and whether anything
+/// differs from the last commit.
+priv fn tracked(
+    mut s: GitSource, export_ignore: bool, mut dirs: Vec<str>,
+) -> (Vec<str>, Vec<(str, str)>, bool) needs { std.sys.Fs } fails { GitProblem, git.Error, std.sys.IoError } {
+    let changed = git.status.status(s.repo, git.status.Options { include_untracked: false })?
+    let gone: std.Set<str> = Set.new()
+    for e in changed {
+        if e.index is .Deleted || e.worktree is .Deleted { let _ = gone.insert(e.path.clone()) }
+    }
+    let dirty = !changed.is_empty()
+    if !(std.sys.Fs.exists(s.repo.index_path())?) { return ([], [], dirty) }
+    let ix = git.index.read_with(s.repo.git_dir, git.index.Options.all_with_oids()) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path }
+        e => fail GitProblem { text: "reading the index: $e" }
+    }
+    let a = nix_fetchers.git_attributes.Attributes.read(s.repo, mut s.store, ix, s.top(), .None)?
+    if export_ignore && a.hides(mut s.store, "")? { fail all_hidden() }
+    let hidden: std.Map<str, bool> = Map.new()
+    let files: Vec<str> = []
+    let links: Vec<(str, str)> = []
+    let last = ""
+    for i in 0..ix.len() {
+        let .Some(e) = ix.entry(i) else { continue }
+        let path = name_text(e.path(ix))?
+        // After a conflict, there are up to three entries for a path.
+        if path == last { continue }
+        last = path.clone()
+        if e.mode == git.index.MODE_GITLINK && e.stage == 0 {
+            links.push((path.clone(), if ix.entry_oid(i) is .Some(oid) { oid.to_hex() } else { "" }))
+        }
+        if gone.contains(path) { continue }
+        if e.skip_worktree() && !(std.sys.Fs.exists("${s.path}/$path")?) {
+            // `git status` does not mention it, libgit2 does.
+            dirty = true
+            continue
+        }
+        if export_ignore {
+            let seen = seen_part(mut a, mut s.store, path, mut hidden)?
+            if seen != path {
+                if seen != "" && (dirs.is_empty() || dirs[dirs.len() - 1] != seen) { dirs.push(seen) }
+                continue
+            }
+        }
+        files.push(path)
+    }
+    (files, links, dirty)
+}
+
+/// How much of a path is not left out: all of it, or the directories before the first one that is.
+priv fn seen_part(
+    mut a: nix_fetchers.git_attributes.Attributes, mut store: git.object.Store, path: str, mut known: std.Map<str, bool>,
+) -> str needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let seen: u64 = 0
+    for i in 1..path.len() {
+        if path.byte(i) != '/' { continue }
+        let dir = path[0..i].clone()
+        let hidden = match known.lookup(dir) {
+            .Some(yes) => yes
+            .None => { let yes = a.hides(mut store, dir)?; known.insert(dir, yes); yes }
+        }
+        if hidden { return path[0..seen].clone() }
+        seen = i
+    }
+    if a.hides(mut store, path)? { path[0..seen].clone() } else { path.clone() }
+}
+
+/// The error if `export-ignore` is about the repository itself.
+priv fn all_hidden() -> GitProblem {
+    GitProblem { text: "'/' does not exist because it was fetched with exportIgnore enabled" }
+}
+
+// ---- submodules ----
+
+/// The entries of a `.gitmodules` file, by their names.
+priv fn parse_modules(text: [u8]) -> Vec<Submodule> fails { GitProblem } {
+    let found: std.BTreeMap<str, Entry> = std.BTreeMap.new()
+    let at: u64 = 0
+    // The part that this is in, unless it is about something else.
+    let name = ""
+    let is_module = false
+    let value: Vec<u8> = []
+    let bad = GitProblem { text: "parsing .gitmodules file: it is not valid" }
+    loop {
+        let next = git.config.next_item(text, mut at) catch { _ => fail bad }
+        let .Some(item) = next else { break }
+        let (from, to) = match item {
+            .Section(sec) => {
+                is_module = sec.has_subsection && std.bytes.eq_ignore_ascii_case(text, sec.from, sec.to, "submodule")
+                name = subsection(text, sec.to)
+                continue
+            }
+            .BareKey { .. } => continue
+            .Key { from, to } => (from, to)
+        }
+        git.config.scan_value_into(text, mut at, mut value) catch { _ => fail bad }
+        if !is_module { continue }
+        let v = std.text.from_utf8_lossy(value)
+        let e = found.get_cloned(name) ?? Entry.default()
+        // The first one counts.
+        if std.bytes.eq_ignore_ascii_case(text, from, to, "path") {
+            if e.path is .None { e.path = .Some(v) }
+        } else if std.bytes.eq_ignore_ascii_case(text, from, to, "url") {
+            if e.url is .None { e.url = .Some(v) }
+        } else if std.bytes.eq_ignore_ascii_case(text, from, to, "branch") {
+            if e.branch is .None { e.branch = .Some(v) }
+        }
+        found.insert(name.clone(), e)
+    }
+    let out: Vec<Submodule> = []
+    for (_, e) in move found.entries_cloned() {
+        let Entry { path, url, branch } = e
+        if path is .Some(p) { out.push(Submodule { path: canonical(p), url: url ?? "", branch: branch ?? "", rev: "" }) }
+    }
+    out
+}
+
+/// What a section of `.gitmodules` says.
+@derive(Default)
+priv struct Entry { path: Option<str>, url: Option<str>, branch: Option<str> }
+
+/// The name in a line such as `[submodule "name"]`. `at` is where the first word ends.
+priv fn subsection(text: [u8], at: u64) -> str {
+    let i = at
+    while i < text.len() && text[i] != '"' { i += 1 }
+    i += 1
+    let out: Vec<u8> = []
+    while i < text.len() && text[i] != '"' {
+        if text[i] == '\\' && i + 1 < text.len() { i += 1 }
+        out.push(text[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A path without needless slashes and dots.
+priv fn canonical(path: str) -> str {
+    let parts: Vec<str> = []
+    for p in path.split("/") {
+        if p == "" || p == "." { continue }
+        if p == ".." { parts.truncate(parts.len().saturating_sub(1)); continue }
+        parts.push(p.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+/// The submodules that a commit uses and that its `.gitmodules` knows.
+pub fn GitSource.submodules_of(mut s: GitSource, rev: str) -> Vec<Submodule> needs { std.sys.Fs } fails { GitProblem } {
+    let oid = oid_of(rev)?
+    let modules = try {
+        let tree = s.store.peel_to_tree(oid)?
+        let file = s.store.read_tree(tree)?.find(".gitmodules")
+        if file is .Some(f) { s.store.read_blob(f.oid)? } else { return [] }
+    } catch {
+        std.sys.IoError { kind, path } => fail io_failed("reading .gitmodules", std.sys.IoError { kind: kind, path: path })
+        e => fail object_failed(rev, e)
+    }
+    let out: Vec<Submodule> = []
+    for m in move parse_modules(modules)? {
+        let entry: Option<git.object.TreeEntry> = try { .Some(s.store.read_tree_path(s.store.peel_to_tree(oid)?, m.path)?) } catch {
+            git.Error.PathNotFound => .None
+            std.sys.IoError { kind, path } => fail io_failed("reading '${m.path}'", std.sys.IoError { kind: kind, path: path })
+            e => fail object_failed(rev, e)
+        }
+        // A file can say anything.
+        if entry is .Some(e) { if e.is_gitlink() { out.push(Submodule { rev: e.oid.to_hex(), ..m }) } }
+    }
+    out
+}
+
+/// The address of a submodule, which can be relative to where the repository came from.
+pub fn GitSource.submodule_url(s: GitSource, url: str) -> str needs { std.sys.Fs } fails { GitProblem } {
+    if url.starts_with("./") || url.starts_with("../") {
+        let from = s.origin()
+        let slash = if from.ends_with("/") { "" } else { "/" }
+        return resolve_relative("$from$slash$url") catch {
+            _ => fail GitProblem { text: "resolving Git submodule URL '$url'" }
+        }
+    }
+    if !url.contains(":") && !url.starts_with("/") { fail GitProblem { text: "resolving Git submodule URL '$url'" } }
+    url.clone()
+}
+
+/// Where the repository came from: the address of the remote of its branch, or of `origin`, or its
+/// own directory.
+priv fn GitSource.origin(s: GitSource) -> str needs { std.sys.Fs } {
+    let config: [u8] = std.sys.Fs.read("${s.repo.common_dir}/config") catch { std.sys.IoError { .. } => [] }
+    let branch = match s.head_ref() catch { GitProblem { .. } => .None } {
+        .Some(name) if name.starts_with("refs/heads/") => name["refs/heads/".len()..name.len()].clone()
+        _ => ""
+    }
+    let remote = "origin"
+    if branch != "" { if config_value(config, "branch", branch, "remote") is .Some(r) { remote = r } }
+    if config_value(config, "remote", remote, "url") is .Some(url) { return url }
+    if remote != "origin" { if config_value(config, "remote", "origin", "url") is .Some(url) { return url } }
+    "${s.path}/"
+}
+
+/// The last value of a setting such as `remote.origin.url`.
+priv fn config_value(text: [u8], section: str, name: str, key: str) -> Option<str> {
+    let at: u64 = 0
+    let here = false
+    let value: Vec<u8> = []
+    let out: Option<str> = .None
+    loop {
+        let next = git.config.next_item(text, mut at) catch { std.Malformed { .. } => return out }
+        match next {
+            .None => return out
+            .Some(.Section(sec)) => {
+                here = sec.has_subsection && std.bytes.eq_ignore_ascii_case(text, sec.from, sec.to, section)
+                    && subsection(text, sec.to) == name
+            }
+            .Some(.BareKey { .. }) => {}
+            .Some(.Key { from, to }) => {
+                git.config.scan_value_into(text, mut at, mut value) catch { std.Malformed { .. } => return out }
+                if here && std.bytes.eq_ignore_ascii_case(text, from, to, key) {
+                    out = .Some(std.text.from_utf8_lossy(value))
+                }
+            }
+        }
+    }
+}
+
+/// An address without `.` and `..` in it. Nothing can go above `scheme://`.
+priv fn resolve_relative(url: str) -> str fails { std.Malformed } {
+    let top: u64 = if url.contains("://") { (url.find("://") ?? 0) + 3 } else { 0 }
+    if top < url.len() && url.byte(top) == '/' { top += 1 }
+    let parts: Vec<str> = []
+    let rest = url[top..url.len()].clone()
+    for p in rest.split("/") {
+        if p == "" || p == "." { continue }
+        if p == ".." {
+            if parts.is_empty() { fail std.Malformed { at: top } }
+            parts.truncate(parts.len() - 1)
+            continue
+        }
+        parts.push(p.clone())
+    }
+    "${url[0..top]}${std.text.join(parts, "/")}"
+}
+
+// ---- the files of a commit ----
+
+/// How the files of a commit are written.
+@derive(Copy)
+pub struct FileOptions {
+    /// Whether to leave out what has the attribute `export-ignore`.
+    pub export_ignore: bool
+    /// Whether somebody wants the contents of files that are kept with Git LFS.
+    pub lfs: bool
+}
+
+/// Writes the files of a commit to `dir`, which must be empty. Submodules are empty directories.
+pub fn GitSource.write_files(mut s: GitSource, rev: str, dir: str, options: FileOptions) needs { std.sys.Fs } fails { GitProblem } {
+    let oid = oid_of(rev)?
+    let doing = "getting the files of '$rev'"
+    let tree = s.store.peel_to_tree(oid) catch {
+        std.sys.IoError { kind, path } => fail io_failed(doing, std.sys.IoError { kind: kind, path: path })
+        e => fail object_failed(rev, e)
+    }
+    let ix = if options.export_ignore { s.index()? } else { git.index.Index.empty() }
+    let a = nix_fetchers.git_attributes.Attributes.read(s.repo, mut s.store, ix, s.top(), .Some(tree)) catch {
+        std.sys.IoError { kind, path } => fail io_failed(doing, std.sys.IoError { kind: kind, path: path })
+        e => fail git_failed(doing, e)
+    }
+    if options.export_ignore && is_hidden(mut s, mut a, "")? { fail all_hidden() }
+    write_tree(mut s, tree, "", dir, options, mut a, 0)?
+}
+
+/// The work tree, or nothing for a bare repository.
+priv fn GitSource.top(s: GitSource) -> str { if s.repo.bare { "" } else { s.path.clone() } }
+
+/// What was added with `git add`. Empty if there never was anything.
+priv fn GitSource.index(s: GitSource) -> git.index.Index needs { std.sys.Fs } fails { GitProblem } {
+    git.index.read_with(s.repo.git_dir, git.index.Options.all_with_oids()) catch {
+        std.sys.IoError { kind, path } => fail io_failed("reading the index", std.sys.IoError { kind: kind, path: path })
+        e => fail GitProblem { text: "reading the index: $e" }
+    }
+}
+
+priv fn is_hidden(
+    mut s: GitSource, mut a: nix_fetchers.git_attributes.Attributes, path: str,
+) -> bool needs { std.sys.Fs } fails { GitProblem } {
+    a.hides(mut s.store, path) catch {
+        std.sys.IoError { kind, path: at } => fail io_failed("looking up '$path'", std.sys.IoError { kind: kind, path: at })
+        e => fail git_failed("looking up '$path'", e)
+    }
+}
+
+priv fn write_tree(
+    mut s: GitSource, tree: git.Oid, at: str, dir: str, options: FileOptions,
+    mut a: nix_fetchers.git_attributes.Attributes, depth: u64,
+) needs { std.sys.Fs } fails { GitProblem } {
+    if depth > MAX_DEPTH { fail GitProblem { text: "directory '$at' is nested too deeply" } }
+    let entries = s.store.read_tree(tree) catch {
+        std.sys.IoError { kind, path } => fail io_failed("reading '$at'", std.sys.IoError { kind: kind, path: path })
+        e => fail object_failed(tree.to_hex(), e)
+    }
+    if options.export_ignore { a.saw(at, entries) }
+    for e in entries.entries {
+        let path = if at == "" { e.name.clone() } else { "$at/${e.name}" }
+        if e.name.contains("\u{fffd}") { check_name(mut s, tree, e.name, path)? }
+        if e.name == ".git" || nix_util.filename.why_invalid(e.name) is .Some(_) {
+            fail GitProblem { text: "'$path' in Git tree '${tree.to_hex()}' has an invalid name" }
+        }
+        if options.export_ignore && is_hidden(mut s, mut a, path)? { continue }
+        let file = "$dir/${e.name}"
+        if e.is_dir() {
+            std.sys.Fs.create_dir_mode(file, 0o755) catch { err => fail not_written(file, err) }
+            write_tree(mut s, e.oid, path, file, options, mut a, depth + 1)?
+        } else if e.is_gitlink() {
+            std.sys.Fs.create_dir_mode(file, 0o755) catch { err => fail not_written(file, err) }
+        } else {
+            let data = read_blob(mut s, e, at)?
+            if options.lfs && std.bytes.starts_with(data, b"version https://git-lfs.github.com/spec/v1") {
+                fail GitProblem { text: "'$path' is kept with Git LFS, which is not supported yet" }
+            }
+            if e.is_symlink() {
+                let to = name_text(data)?
+                std.sys.Fs.symlink(to, file) catch { err => fail not_written(file, err) }
+            } else {
+                write_file(file, data, e.is_executable()) catch { err => fail not_written(file, err) }
+            }
+        }
+    }
+}
+
+/// Fails if a name in a tree is not UTF-8. It has a replacement character then, but others can have one, too.
+priv fn check_name(mut s: GitSource, tree: git.Oid, name: str, path: str) needs { std.sys.Fs } fails { GitProblem } {
+    let object = s.store.read(tree) catch {
+        std.sys.IoError { kind, path: at } => fail io_failed("reading '$path'", std.sys.IoError { kind: kind, path: at })
+        e => fail object_failed(tree.to_hex(), e)
+    }
+    let end = object.data.len()
+    if std.bytes.find(object.data, 0, end, " $name\0") < end { return }
+    fail GitProblem { text: "the name of the file '$path' is not UTF-8, which is not supported yet" }
+}
+
+priv fn not_written(file: str, e: std.sys.IoError) -> GitProblem {
+    GitProblem { text: "cannot write '$file': ${e.kind.message()}" }
+}
+
+priv fn read_blob(mut s: GitSource, e: git.object.TreeEntry, at: str) -> Vec<u8> needs { std.sys.Fs } fails { GitProblem } {
+    s.store.read_blob(e.oid) catch {
+        std.sys.IoError { kind, path } => fail io_failed("reading '$at/${e.name}'", std.sys.IoError { kind: kind, path: path })
+        err => fail object_failed(e.oid.to_hex(), err)
+    }
+}
+
+/// Writes a new file. A link that is in the way is not followed.
+pub fn write_file(path: str, data: [u8], executable: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode: u32 = if executable { 0o755 } else { 0o644 }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}

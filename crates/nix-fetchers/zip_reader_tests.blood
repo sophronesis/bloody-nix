@@ -1,0 +1,942 @@
+namespace nix_fetchers.unpack
+
+// Tests for `zip_reader.blood`. The archives come from real programs, or from a script that makes what nobody should, and
+// are packed with zlib and in base 64. What has to come out is what Nix 2.35.6 says about each of them twice: once under
+// a name that ends with `.zip`, where the directory at the end of the archive counts, and once under another name. How
+// it is written down: see `unpacked` in `unpack_tests.blood`.
+
+test "zip: times" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str, str)] = [
+            (
+                "extra-local-over",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzsDKU6CeGhhgxMFZwBXgzMokw41KJAEsaQSRQX4A3KxuIyQiEhkBaAywNABOuDDc=",
+                "failed to extract archive (Extra data overflow: Need 50 bytes but only found 1 bytes)",
+                "failed to extract archive (Extra data overflow: Need 50 bytes but only found 1 bytes)",
+            ),
+            (
+                "extra-over",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzsDKU6CeGhhgxMFZwBXgzMokw41YJA0saQSRMX4A3KxuIzwiEZkBaA6wGAGNMDR0=",
+                "cannot get archive member name: Extra data overflow: Need 50 bytes but only found 1 bytes",
+                "failed to extract archive (Extra data overflow: Need 50 bytes but only found 1 bytes)",
+            ),
+            (
+                "extra-short",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDyRL9REamCq4Ab0YmEWbcymBgSSOIBGsK8GZlA3EYgdAYSKuCFQAA2ZsLXw==",
+                "cannot get archive member name: Too-small extra data: Need at least 4 bytes, but only found 2 bytes",
+                "failed to extract archive (Too-small extra data: Need at least 4 bytes, but only found 2 bytes)",
+            ),
+            (
+                "extra-zero",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDyRL9RAaGCq4Ab0YmEWbcymBgSSOIBGsK8GZlA3EYgdAYSKuCFQAA2HALWQ==",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-1959",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzcDKU6CeGhrAyMNZzGLyt4ArwZmQSYcatGgaWNIJIZL0B3qxsIDFGILQC0jpgdQBHnxAb",
+                "3979348095 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "3979348095 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-1960",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzcDKU6CeGhrAyMDZwGLyt4ArwZmQSYcatGgaWNIJIZL0B3qxsIDFGILQC0jpgdQBIDxAd",
+                "0 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "0 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-both",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMziDKU6CeGhrAyMLIKxMWHRnAwMILEgewKrgBvRiYRZtw6YWBJI4jEZU6ANysbSJ4RCN2AtAVYDwCiTBGz",
+                "1600000003 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000003 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-central",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgzLkWcDDCwpJEBoiU0hJWBkVMgLj7Am5UNJMYIhFZAWhmsDgBB2gzo",
+                "1600000009 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-dos-local",
+                "eNoL8GZmEWGAAMUgeY5XbkxAFggzA3GJfmIFV4A3I5MIM0RRSLJuILoiGFjSyADREuDNygZiMgKhIZBWBksDAHHICo8=",
+                "1609459200 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1609459200 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-late",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzcDKU6CeGhrAyMDKUVU2r4ArwZmQSYcatGgaWNIJIZL0B3qxsIDFGILQC0jpgdQA6hQ/f",
+                "2524608000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "2524608000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-local",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzcDKU6CeGhrAyMLIKxMVXcAV4MzKJMONWDQNLGkEkTC8nUG+ANysbSIwRCK2AtA5YHQDupA57",
+                "1600000005 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000005 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-no-flag",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzcDKU6CeGhrAyMLEKxMVXcAV4MzKJMONWDQNLGkEkst4Ab1Y2kBgjEFoBaR2wOgDurg55",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-none",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzsDCU6CeGhjAwVHAFeDMyiTDjVggDSxpBJFRbgDcrG4jLCISmQFodrAQAPPIMsw==",
+                "cannot get archive member name: Incomplete extended time field",
+                "failed to extract archive (Incomplete extended time field)",
+            ),
+            (
+                "time-ntfs",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgzLkUqDDCwpJEBooWLQQEswMggwZDA56p2svMaIwMaCPBmZYOoYWQIBdLKYFEAxsoO3g==",
+                "1600000007 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-ntfs-both",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzcDKU6CeGhrAyMLIKxMVXcAV4MzKJMONSrcIAA0saQSRQLxeDAliAkUGCoWHuJdWTndcYGdBAgDcrG0QNI0MokNYBiwIA1CURrA==",
+                "1600000007 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000005 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-ntfs-later",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzmDGU6CeGhrAyMLIKxMVzMSiA1TEySDA0zL2kerLzGiMDGgAr5gQqruAK8GZkEmHGbTQMLGkEkWRbFODNygZRzMiQDqQjwdIAJnYbNQ==",
+                "1600000007 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000007 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-ntfs-none",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzqDCU6CdyMSiApRkZJBhwgQquAG9GJhFm3AbBwJJGEEmksQHerGwQNYwMoUDaHSwKAB4GDGc=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-ntfs-old",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzqDCU6CdyMSiApRkZJBgcXL5fvLdxLiMDGqjgCvBmZBJhxm0QDCxpBJFEGhvgzcoGUcPIEAqk3cGiACBAFVk=",
+                "0 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "0 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-odd",
+                "eNoL8GZmEWEAgf//HwTKc7xyYwKyQZgZiEv0Eyu4ArwZmUSYcSuCgSWNDBAtAd6sbCAmIxAaAmllsDQA6HkPRQ==",
+                "1614585842 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1614585842 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-odd-2",
+                "eNoL8GZmEWGAgPggeY5XbkxAFggzA3GJfmIFV4A3I5MIM25FMLCkkQGiJcCblQ3EZARCQyCtDJYGAGocCkk=",
+                "1614729600 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1614729600 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-only-local",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzcDKU6CeGhrAyMLIKxMVXcAV4MzKJMONSjQBLGkEkUG+ANysbiMkIhIZAWgcsDQBZDwzk",
+                "1600000005 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000005 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-short",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzsDGU6CeGhjAxMDJWcAV4MzKJMONWCgNLGkEkXGOANytYjhEIzYG0JlgRAGEiDMM=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-unix",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzCDCU6CfyMvAwMAK5LAJx8SBlFVwB3oxMIsy4NcHAkkYQicWIAG9WNhDNCISOQNoYrBwAIfkNZw==",
+                "1600000004 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000004 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-ux",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMz8DCU6CeGRnAwMIK4AnHxFVwB3oxMIsy4NcDAkkYQiaY9wJuVDSTMCIS2QFofrBQAJ74OjQ==",
+                "1600000003 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000003 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-zero",
+                "eNoL8GZmEWGAAXmOV25MQBqEmYG4RD+xgivAm5FJhBm3IhhY0sgA0RLgzcoGYjICoSGQVgZLAwACWQjn",
+                "312768000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "312768000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+        ]
+        for (name, archive, listed, plain) in cases {
+            assert "$name.zip: ${unpacked("a.zip", archive)?}" == "$name.zip: $listed"
+            assert "$name: ${unpacked("a", archive)?}" == "$name: $plain"
+        }
+    }
+}
+
+test "zip: types, permissions and links" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str, str)] = [
+            (
+                "link-big",
+                "eNrtzC2OAkEQBtCaHzYTHGQ8YhWCcAvMmCHhAiwWgUBg9yibcAROhOQSu92DAIJd+V7ydZeor/quqtvINrvFetbcVmWac6qU43J7GvcvK/V1Pj1Misi5r+y3AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMC/67uibKs2ss1usZ41t1WZ5pwqHs7f+T0u3wr1dT49TIrIeS78/nwOhX3fjT5iuFjGV/ovaTHiD0V0ubo=",
+                "failed to extract archive (Zip file with oversized link entry)",
+                "1600000000 sha256-MGmuV0NRS3t1I34rStTH69hNqY1J1Z0kuYNI8ACRFZQ=",
+            ),
+            (
+                "link-late",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAFgJB1QJAxKAKMlJDPBm53Det/0FI5APwgHejEwizLiNhYEljQwQS2AaYJYgG4as4f9CZYiVAd6sbAxgE5kYkoB0KFgaALgyGeU=",
+                "1600000000 sha256-8PDvJMbcs/3H5oHDQ3X7KUGNsY23nHeycZe/UJRNqiM=",
+                "1600000000 sha256-hajjjQaoVT/6FcoEC0tmZ2CHOBqHdbZLjRF51r+SiEs=",
+            ),
+            (
+                "link-zero",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAIqSwooXosxQaYiSnESGpABvRiYRZtwGwcCSRgaIsega0I2Fgf8LlSGWBHizsjGATWRiSALS7mBpAKV2GBM=",
+                "1600000000 sha256-8PDvJMbcs/3H5oHDQ3X7KUGNsY23nHeycZe/UJRNqiM=",
+                "1600000000 sha256-Wxm5NOhcZUR4RR4pGwsAXr/xxREeUXhmVIeCveITvTQ=",
+            ),
+            (
+                "mode-char",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgzbkUwsESRAaIlwJuVDcRkBEJDIK0MlgYArtAK8Q==",
+                "file 't/a' in tarball has unsupported file type 8192",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "mode-dir",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAIoSBiQAUZIS4M3IJMKM2xQYWNLIADETXQO6mTDw1lEZZgMrGwPYRCaGJCDtApYGAKm+EvM=",
+                "1600000000 sha256-4uGkT1Wp2+NYpQrZIHAKKcDB2037XCOv3EuJ8/cCIIg=",
+                "1600000000 sha256-cFo++vxZoPxi0TO6dXRSAkPh6G9j1wlvQB5abDNK80o=",
+            ),
+            (
+                "mode-dos",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgDbkUw8LaRAaIlwJuVDcRkBEJDIK0MlgYAwiELlw==",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "mode-dos-dir",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAIoSBiQAUZIS4M3IJMKM2xQYWNLIADETrIEBt5kQIADEyjAbWNkYwCYyMSQBaRewAgCGtxHS",
+                "1600000000 sha256-4uGkT1Wp2+NYpQrZIHAKKcDB2037XCOv3EuJ8/cCIIg=",
+                "1600000000 sha256-cFo++vxZoPxi0TO6dXRSAkPh6G9j1wlvQB5abDNK80o=",
+            ),
+            (
+                "mode-dos-link",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAIoS533bXzAC2YxwJTmJAd6MTCLMuI2BgSWNDBBDwRoYcBsKA/8XKkOsCPBmZWMAm8jEkASkXcHSAOg2GRg=",
+                "1600000000 sha256-hajjjQaoVT/6FcoEC0tmZ2CHOBqHdbZLjRF51r+SiEs=",
+                "1600000000 sha256-hajjjQaoVT/6FcoEC0tmZ2CHOBqHdbZLjRF51r+SiEs=",
+            ),
+            (
+                "mode-fifo",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgzbkUw8FaQAaIlwJuVDcRkBEJDIK0MlgYAtccLKg==",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "mode-group",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgzbkUwsKaRAaIlwJuVDcRkBEJDIK0MlgYAuwgLWQ==",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "mode-link",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAFQJB1iJ877tL0BSjHAlOd4sDAHejEwizLgNgoEljQwQYxEasBsLA/8XKkMsCfBmZWMAm8jEkASk3cHSAP4AGR8=",
+                "1600000000 sha256-8PDvJMbcs/3H5oHDQ3X7KUGNsY23nHeycZe/UJRNqiM=",
+                "1600000000 sha256-hajjjQaoVT/6FcoEC0tmZ2CHOBqHdbZLjRF51r+SiEs=",
+            ),
+            (
+                "mode-mac",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjk4gwbkUw8LaRAaIlwJuVDcRkBEJDIK0MlgYAxwcLqg==",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "mode-no-type",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgzbkUw8JaRAaIlwJuVDcRkBEJDIK0MlgYAs+cLGg==",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "mode-owner",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgzbkUwcKCRAaIlwJuVDcRkBEJDIK0MlgYAvXQLbQ==",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "mode-slash",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAIoSBiTAAlaSoh/gzcgkwozbGBhY0sgAMRRdA7qhCA3KcCtY2RjARjIxJANpV7A8AN0iE0w=",
+                "1600000000 sha256-4uGkT1Wp2+NYpQrZIHAKKcDB2037XCOv3EuJ8/cCIIg=",
+                "1600000000 sha256-4uGkT1Wp2+NYpQrZIHAKKcDB2037XCOv3EuJ8/cCIIg=",
+            ),
+            (
+                "mode-xl",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMzcDOU6CdW5LAzsAI5DG8bK7gCvBmZRJhxqUcHQN0B3qxsICYjEBoCaT2wBACEaQyj",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+            ),
+        ]
+        for (name, archive, listed, plain) in cases {
+            assert "$name.zip: ${unpacked("a.zip", archive)?}" == "$name.zip: $listed"
+            assert "$name: ${unpacked("a", archive)?}" == "$name: $plain"
+        }
+    }
+}
+
+test "zip: names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str, str)] = [
+            (
+                "name-abs",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CLMAsX6JfmIFV4A3I5MIM25VMLCkkQGqJ8CblQ3EZgRCIyCtApYHANpRC7M=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "name-backslash",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcUlMYgVXAE4lrGAlKTFJIEWMTCLMuE2CgSWNDBBz8WlgRdGgDLMlwJuVjQGshIkhBUh7gBUAAOsFGFw=",
+                "1600000000 sha256-ByJ+qdqmaBgffxuDmTPEUQAsH1beTdqbLCVxCKVjFZo=",
+                "1600000000 sha256-ByJ+qdqmaBgffxuDmTPEUQAsH1beTdqbLCVxCKVjFZo=",
+            ),
+            (
+                "name-backslash-unix",
+                "eNoL8GZmEWFmAIKQZN1AeY5XbkxANgiDBEtiEiu4ArwZmUSYRRhwKYKBJY0MEC0B3qxsICYjEBoCaWWwNADMpguu",
+                "1600000000 sha256-TIi5Se769uZxW+8Ge0POErjwJoG5kzPtOJ8HPpcXObk=",
+                "1600000000 sha256-TIi5Se769uZxW+8Ge0POErjwJoG5kzPtOJ8HPpcXObk=",
+            ),
+            (
+                "name-both-slashes",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CLMCcYl+YkxSBVeANyOTCDNuZTCwpJEBpinAm5UNxGEEQmMgrQpWAAAiuQzV",
+                "1600000000 sha256-7+ry9ZeWrc1rN86H514MrQo1VL6to/1LEMHNQCbMdMk=",
+                "1600000000 sha256-7+ry9ZeWrc1rN86H514MrQo1VL6to/1LEMHNQCbMdMk=",
+            ),
+            (
+                "name-link",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAIoS533bXzAC2TCsnxjgzcgkwozbEBhY0sgAMRJdA7qRMPB/oTLIggBvVjYGsHlMDAlA2hksCQAoDhdT",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "name-link-nfd",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAEQJB0SJq87ZRlagFCtcSU6JfuqZxgBvRiYRZtxGwcCSRgaIwXANOAyGgf8LlSHWBHizsjGATWRiSALSnmBpAGP1GXE=",
+                "1600000000 sha256-mJyDMViPyeN5O9jXSCYaq8Rp9kHq9S9xGM+HSPc6+a4=",
+                "1600000000 sha256-h4Uovt3k3C9+c7wZpn1oMAkAmWM5QON/q3iP9o9prDA=",
+            ),
+            (
+                "name-local",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+UgVXgDcjkwgzbkUwsKSRAawlMcCblQ3EZARCQyCtDJYGALpaC1I=",
+                "1600000000 sha256-doRj/soZGmobkAJdIwv5o9llNDcsUmTLKhW3eRJm/vY=",
+                "1600000000 sha256-doRj/soZGmobkAJdIwv5o9llNDcsUmTLKhW3eRJm/vY=",
+            ),
+            (
+                "name-nfd-plain",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CLMCcYl+6pnGCq4Ab0YmEWbcymBgSSMDTFOANysbiMMIhMZAWhWsAABcgg37",
+                "1600000000 sha256-DnNZftY3nBnrwbaxBJeyOWXPNDtZQ48DvBDVJnHHYLc=",
+                "1600000000 sha256-DnNZftY3nBnrwbaxBJeyOWXPNDtZQ48DvBDVJnHHYLc=",
+            ),
+            (
+                "name-slash",
+                "eNoL8GZmEWEAgZBk3UAGJMAIxPoBKNLyHK/cmIBsEGYG4hL9xAquAG9GJhFm3GbAwJJGBoiJqMrRzUQol4fYEODNysYAVsDEkACkncDSAFI6ES4=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "name-unicode-old",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMz8DKU6FeUFnAyMGa/qJleon94SQVXgDcjkwgzbh0wsKQRRKLrD/BmZQOJMwKhHZA2AKsFABETFnE=",
+                "1600000000 sha256-Kb/pCu9YKNiGv2MsO32O/W9ohYyo3g7ZeWFChSp3GXU=",
+                "1600000000 sha256-Kb/pCu9YKNiGv2MsO32O/W9ohYyo3g7ZeWFChSp3GXU=",
+            ),
+            (
+                "name-zero",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CLMCcYl+IkNSBVeANyOTCDNuZTCwpJEBpinAm5UNxGEEQmMgrQpWAAD+Xgwd",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+        ]
+        for (name, archive, listed, plain) in cases {
+            assert "$name.zip: ${unpacked("a.zip", archive)?}" == "$name.zip: $listed"
+            assert "$name: ${unpacked("a", archive)?}" == "$name: $plain"
+        }
+    }
+}
+
+test "zip: how the contents are packed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str, str)] = [
+            (
+                "bzip2",
+                "eNoL8GZmEWFgYOBhCEnWDZTneOWmDuQxATEzEJfoJzpFZVgaOkaqBUdq252vB4odaGAQYHBQYFBkaNpYrhLcysm0+c33DwHejEwizLhNgoG3jQwQcwO8WdlATEYgNATSHmBpALcCGDg=",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "bzip2-cut",
+                "eNoL8GZmEWFgYOBhCEnWDZTneOWmAuQxATEzEJfoJzpFZVgaOkaqBUdq252vB4odaGAQYHBQYFBkaNpYrhLcysm0OcCbkUmEGbcxMPC2kQFiaIA3KxuIyQiEhkDaFSwNALvkFVw=",
+                "cannot read file from tarball: Truncated bzip2 file body",
+                "cannot read file from tarball: Truncated bzip2 file body",
+            ),
+            (
+                "bzip2-full",
+                "eNoL8GZmEWFgYOBhCEnWDZTneOWmDuQxAjEzEJfoJzpFZVgaOkaqBUdq252vB4odaGAQYHBQYFBkaNpYrhLcysm0+c33DwHejEwizLhNgoG3jQwQcwO8WdkYwAoYGQyBtAdYGgC2Whg2",
+                "cannot read file from tarball: ZIP uncompressed data is larger than the declared entry size (read at least 2, expected 1)",
+                "cannot read file from tarball: ZIP uncompressed data is larger than the declared entry size (read at least 2, expected 1)",
+            ),
+            (
+                "bzip2-more",
+                "eNoL8GZmEWFgYOBhCEnWDZTneOWmCeQxATEzEJfoJzpFZVgaOkaqBUdq252vB4odaGAQYHBQYFBkaNpYrhLcysm0+c33D1VVAd6MTCLMuM2CgbeNDBCTA7xZ2UBMRiA0BNJeYGkAH8sZMg==",
+                "cannot read file from tarball: ZIP compressed data is wrong size (read 39, expected 41)",
+                "cannot read file from tarball: ZIP compressed data is wrong size (read 39, expected 41)",
+            ),
+            (
+                "bzip2-two",
+                "eNoL8GZmEWFgYOBhCEnWDZT4WTDHD8hjAWJmIC7RT3SKyrA0dIxUC47UtjtfDxQ70MAgwOCgwKDI0LSxXCW4lZNp85vvHxDKfqrzLYYpU0BSxj+p4JVBgDcjkwgzbgth4G0jA8T6AG9WNhCTEQgNgXQ+WBoAEvQlcw==",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x9c70f918",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x9c70f918",
+            ),
+            (
+                "crc-bad",
+                "eNoL8GZmEWEAgZBk3UBGIM0ExcxAXKKfWMEVgKJEnuOVG6qSJJASRiYRZtzmwMDbRgaIqega0E2FgSWNyhA7ArxZ2RjACpgYkoC0G1gaAJ7/E70=",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x1",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x1",
+            ),
+            (
+                "crc-bad-deflate",
+                "eNoL8GZmEWFgYOBgCEnWDWQEsliAmAmImYG4RD9x9QMmhgCoIgawInmOV25MKIqSKrgCvBmZRJhxmwQDbxsZIOYiNGA3FQaWNKpC7AjwZmVjACtgYkgC0h5gaQBWlxTg",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x1",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x1",
+            ),
+            (
+                "crc-local-other",
+                "eNoL8GZmEWEAgZBk3UBWIM0ExcxAXKKfWMEV4M3IJMKMUCTP8coNWREMvG1kgGgJ8GZlAzEZgdAQSCuDpQFMHQpI",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x5",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x5",
+            ),
+            (
+                "crc-local-zero",
+                "eNoL8GZmEWEAgZBk3UAQzQTFzEBcop9YwRXgzcgkwoxQJM/xyg1ZEQy8bWSAaAnwZmUDMRmB0BBIK4OlAUpRCkM=",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x0",
+            ),
+            (
+                "deflate-bad",
+                "eNoL8GZmEWFgYOBgCEnWDZTneOXGDOQxATGILtFP/P//f4A3I5MIM25VMPC2kQGiJ8CblQ3EZARCQyCtApYGAIHzDig=",
+                "cannot read file from tarball: ZIP decompression failed (-3)",
+                "cannot read file from tarball: ZIP decompression failed (-3)",
+            ),
+            (
+                "deflate-cut",
+                "eNoL8GZmEWFgYOBgCEnWDZTneOXGBOSBMDMQl+gnrn4Q4M3IJMKMWxEMvG1kgGgJ8GZlAzEZgdAQSCuDpQESqQyz",
+                "cannot read file from tarball: ZIP decompression failed (-5)",
+                "cannot read file from tarball: ZIP decompression failed (-5)",
+            ),
+            (
+                "deflate-empty",
+                "eNoL8GZmEWFgYOBgCEnWDQQyGJgYIIAZiEv0E5kZArwZmUSYcSuCgbeNDBAtAd6sbCAmIxAaAmllsDQA4wQIeQ==",
+                "1600000000 sha256-VcSgp43MntJ9wHSEozpKjPo9X1f0QYAV35tx5LTpitQ=",
+                "1600000000 sha256-sGyGxOEqag3h0gxiBV3uZWZ1NMAOgdYTpDH1hvm6PWA=",
+            ),
+            (
+                "encrypted-dir",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAFgJI1QJAxJgAStJ0Q/wZmQSYcZtDAwsaWSAGArTgMtQhAZluBWsbAxgI5kYkoG0K1geAN33E04=",
+                "1600000000 sha256-4uGkT1Wp2+NYpQrZIHAKKcDB2037XCOv3EuJ8/cCIIg=",
+                "1600000000 sha256-4uGkT1Wp2+NYpQrZIHAKKcDB2037XCOv3EuJ8/cCIIg=",
+            ),
+            (
+                "encrypted-empty",
+                "eNoL8GZmEWFgZGBgCEnWDWRAAsxAXKKfGODNyCTCjFsJDLxtZIBpYGUDMRmB0BBIK4KlAdbKCGI=",
+                "1600000000 sha256-VcSgp43MntJ9wHSEozpKjPo9X1f0QYAV35tx5LTpitQ=",
+                "1600000000 sha256-sGyGxOEqag3h0gxiBV3uZWZ1NMAOgdYTpDH1hvm6PWA=",
+            ),
+            (
+                "full-large",
+                "eNoL8GZmEWFgYOBgCEnWDZTneOXGAuRxAjEzEJfoJ65+wMQQ4M3IJMKMWxkMvG1kgGgK8GZlAzEZgdAQSKuCpQEjxgzJ",
+                "cannot read file from tarball: ZIP uncompressed data is wrong size (read 2, expected 9)",
+                "cannot read file from tarball: ZIP uncompressed data is wrong size (read 2, expected 9)",
+            ),
+            (
+                "full-large-stored",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2JxAzA3GJfmIFV4A3I5MIM25FMPC2kQGiJcCblQ3EZARCQyCtDJYGAMZ8C6g=",
+                "cannot read file from tarball: ZIP uncompressed data is wrong size (read 2, expected 9)",
+                "cannot read file from tarball: ZIP uncompressed data is wrong size (read 2, expected 9)",
+            ),
+            (
+                "full-small",
+                "eNoL8GZmEWFgYOBgCEnWDZTneOXGAuQxAjEzEJfoJ65+wMQQ4M3IJMKMWxkMvG1kgGgK8GZlYwArYGQwBNKqYGkAH54MuQ==",
+                "cannot read file from tarball: ZIP uncompressed data is larger than the declared entry size (read at least 2, expected 1)",
+                "cannot read file from tarball: ZIP uncompressed data is larger than the declared entry size (read at least 2, expected 1)",
+            ),
+            (
+                "size-local-other",
+                "eNoL8GZmEWFgYOBgCEnWDZTneOXGDOQxATGILtFPXP2AiSHAm5FJhBlVGQuSMhh428gA0RTgzcoGYjICoSGQVgVLAwAfyQy6",
+                "cannot read file from tarball: ZIP decompression failed (-5)",
+                "cannot read file from tarball: ZIP decompression failed (-5)",
+            ),
+            (
+                "size-local-zero",
+                "eNoL8GZmEWEAgZBk3UB5jlduDFDADMQl+okVXAHejEwizKiKmIBsJqgiGHjbyADREuDNygZiMgKhIZBWBksDAMGPC5Y=",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "1600000000 sha256-sGyGxOEqag3h0gxiBV3uZWZ1NMAOgdYTpDH1hvm6PWA=",
+            ),
+            (
+                "size-more",
+                "eNoL8GZmEWFgYOBgCEnWDZTneOXGBuQxATEzEJfoJ65+wMRQVRUAVcYAV8aEoiypgivAm5FJhBm3WTDwtpEBYjJCA3ZTYWBJozrEjgBvVpCBQAVMDElA2gssDQBtdxiI",
+                "cannot read file from tarball: ZIP compressed data is wrong size (read 4, expected 6)",
+                "cannot read file from tarball: ZIP compressed data is wrong size (read 4, expected 6)",
+            ),
+            (
+                "size-none",
+                "eNoL8GZmEWEAgZBk3UB2BghgBWJmIC7RTwzwZmQSYcatBAbeNjLANLCygZiMQGgIpBXB0gDcpQh4",
+                "1600000000 sha256-VcSgp43MntJ9wHSEozpKjPo9X1f0QYAV35tx5LTpitQ=",
+                "1600000000 sha256-sGyGxOEqag3h0gxiBV3uZWZ1NMAOgdYTpDH1hvm6PWA=",
+            ),
+            (
+                "zstd",
+                "eNoL8GZmEWFgYIhlCEnWDZTneOXGD+QxATEzEJfoJ2ps1f/LEiHIwFDBte7vS6UAb0YmEWbcOmDgbSMDRH+ANysbiMkIhIZA2gAsDQDZDhGn",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "zstd-cut",
+                "eNoL8GZmEWFgYIhlCEnWDZTneOXGA+QxATEzEJfoJ2ps1f/LEiHIwFDBtS7Am5FJhBm3chh428gA0RzgzcoGYjICoSGQ1gVLAwApAA+W",
+                "cannot read file from tarball: Truncated zstd file body",
+                "cannot read file from tarball: Truncated zstd file body",
+            ),
+            (
+                "zstd-full",
+                "eNoL8GZmEWFgYIhlCEnWDZTneOXGD+QxAjEzEJfoJ2ps1f/LEiHIwFDBte7vS6UAb0YmEWbcOmDgbSMDRH+ANysbA1gBI4MhkDYASwMA2H4RpQ==",
+                "cannot read file from tarball: ZIP uncompressed data is larger than the declared entry size (read at least 2, expected 1)",
+                "cannot read file from tarball: ZIP uncompressed data is larger than the declared entry size (read at least 2, expected 1)",
+            ),
+            (
+                "zstd-two",
+                "eNoL8GZmEWFgYIhlCEnWDZT4WTBHDshjAWJmIC7RT9TYqv+XJUKQgaGCa93fl0pwbiVXWWdkQIA3I5MIM24DYOBtIwPEuABvVjYQkxEIDYG0PVgaAHTIGAU=",
+                "1600000000 sha256-uVXgxok0InhN8iNEU7DkRpfn8YrS8HPT0Gc6hjVnLdA=",
+                "1600000000 sha256-izIZOfItIx0Y2Qaon75ISv4tcGXVEto0h2eCozTando=",
+            ),
+        ]
+        for (name, archive, listed, plain) in cases {
+            assert "$name.zip: ${unpacked("a.zip", archive)?}" == "$name.zip: $listed"
+            assert "$name: ${unpacked("a", archive)?}" == "$name: $plain"
+        }
+    }
+}
+
+test "zip: sizes behind the contents" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str, str)] = [
+            (
+                "late-bad",
+                "eNoL8GZmEWHgAMKQZN1ABiTADMQl+omrHzAxBHizczACuSxAzATEAWBNIADSJM/xyo0JKgPRlFTBFeDNyCTCjDAZpIgFSREMvG1kgNgD04DLVBhY0mgKsSPAm5WNAayAiSEJSEeApQGkOBcQ",
+                "1600000000 sha256-jc6vTO40nDkVEp24Hnm2aFtX8RdAJ/ji/jmwy5bZKl0=",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x1",
+            ),
+            (
+                "late-bad-size",
+                "eNoL8GZmEWHgAMKQZN1ABiTADMQl+omrHzAxBHizc8hzvHJjgQoHgDWBAEgTSIYJyGaCa0qq4ArwZmQSYUaYDNMOUwQDbxsZIPbANOAyFQaWNJpC7AjwZmVjACtgYkgC0hFgaQCBUhhn",
+                "1600000000 sha256-jc6vTO40nDkVEp24Hnm2aFtX8RdAJ/ji/jmwy5bZKl0=",
+                "cannot read file from tarball: ZIP uncompressed data is wrong size (read 2, expected 3)",
+            ),
+            (
+                "late-bzip2",
+                "eNoL8GZmEWHgYOBhCEnWDWRAAsxAXKKf6BSVYWnoGKkWHKltd74eKHaggUGAwUGBQZGhaWO5SnArJ9PmN98/BHizc8hzvHJTB6pgAuIAsLkgADIXJMMElYGYm1TBFeDNyCTCjLAcWTszkkPeNjJAnALTgMtUGFjSGAGxI8CblY0BrICJIQlIV4OlAUweJAY=",
+                "1600000000 sha256-jc6vTO40nDkVEp24Hnm2aFtX8RdAJ/ji/jmwy5bZKl0=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "late-bzip2-two",
+                "eNoL8GZmEWHgYOBhCEnWDWRAAsxAXKKf6BSVYWnoGKkWHKltd74eKHaggUGAwUGBQZGhaWO5SnArJ9PmN98/IJT9VOdbDFOmgKSMf1LBK4MAb3YOiZ8Fc/yAKliAOABsPQiArJfneOXGBGQzwa1PquAK8GZkEmFGuBFZOzOSe982MkBcDNOAy1QYWNJYD7EjwJuVjQGsgIkhCUgvAksDAAFXMWg=",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x9c70f918",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x39685a42",
+            ),
+            (
+                "late-dir",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAFgJBxCClDAgARawkhR9ZoYAb3YOBqhGEAggYGwSyFhGJhFm3IpgYEkjA8QlMA3ILmFCcglCgzLUXcRbEQ5xVYA3KxsDWJKZYQqQrgJLAwA1Hx8y",
+                "1600000000 sha256-k8oKBQFcSQA6M0o1XxyIUFXOOH/qMeRbH3YUfEqLCgM=",
+                "1600000000 sha256-k8oKBQFcSQA6M0o1XxyIUFXOOH/qMeRbH3YUfEqLCgM=",
+            ),
+            (
+                "late-dir-stored",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAFgJB1QJAxJgAStJ0Q/wZudAFg8gYGgSyFBGJhFm3IpgYEkjA8QdMA243IHQoAx3FbFWhEJcFeDNysYAlmRmmAKkK8DSABSOHxc=",
+                "1600000000 sha256-k8oKBQFcSQA6M0o1XxyIUFXOOH/qMeRbH3YUfEqLCgM=",
+                "1600000000 sha256-k8oKBQFcSQA6M0o1XxyIUFXOOH/qMeRbH3YUfEqLCgM=",
+            ),
+            (
+                "late-empty",
+                "eNoL8GZmEWHgYGBgCEnWDWRAAsxAXKKfGODNzoEsHADWwADVIM/xyo0JyGaCa0iq4ArwZmQSYcZtKgy8bWSA2QHRgMtUGFjSaAixI8CblY0BrICJIQmkCSwNAPAIFAc=",
+                "1600000000 sha256-hMT/iEIhrsK2pdvyDHvnIkbKPyYXugoa9UXkYEMnFJY=",
+                "1600000000 sha256-cPLifGet95O0oxB9yrmliOZC1IwE9K7WU9NQYNZg/1g=",
+            ),
+            (
+                "late-empty-deflate",
+                "eNoL8GZmEWHgAMKQZN1ABiTADMQl+onMDAHe7BwgASaoRABYCwiAtMhzvHJjgspCtCRVcAV4MzKJMKOay4RkLgy8bWSA2ALTgMtUGFjSaAyxI8CblQ1iKhNDEpAOA0sDAAQIFCI=",
+                "1600000000 sha256-hMT/iEIhrsK2pdvyDHvnIkbKPyYXugoa9UXkYEMnFJY=",
+                "1600000000 sha256-cPLifGet95O0oxB9yrmliOZC1IwE9K7WU9NQYNZg/1g=",
+            ),
+            (
+                "late-known",
+                "eNoL8GZmEWHgAMKQZN1AeY5XbiwMDAxMQMwMxCX6iasfMDEEeLNzIEsFgDWBAEwTE4qmpAquAG9GJhFm3CbDwNtGBog9MA24TIWBJY2mEDsCvFnZGMAKmBiSgHQEWBoAhm4Zww==",
+                "1600000000 sha256-jc6vTO40nDkVEp24Hnm2aFtX8RdAJ/ji/jmwy5bZKl0=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "late-no-sign",
+                "eNoL8GZmEWHgAMKQZN1ABiTADMQl+omrHzAxyHO8cmMBcpmAOACsAQRAGkAyTFAZiIakCq4Ab0YmEWaEqcjamZFseNvIALEDpgGXqTCwpNEQYkeANysbA1gBE0MSSBNYGgD8uxe0",
+                "1600000000 sha256-jc6vTO40nDkVEp24Hnm2aFtX8RdAJ/ji/jmwy5bZKl0=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "late-none",
+                "eNoL8GZmEWHgAMKQZN1ABiTADMQl+omrHzAxBIAVgQBIkTzHKzcmIJsJriipgivAm5FJhBlhEkgRC5IiGHjbyAAxF6YBl6kwsKRRFWJHgDcrGwNYARNDEpD2AEsDAONrFj8=",
+                "1600000000 sha256-jc6vTO40nDkVEp24Hnm2aFtX8RdAJ/ji/jmwy5bZKl0=",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0x0",
+            ),
+            (
+                "late-none-crc",
+                "eNoL8GZmEWHgAMKQZN1AeY5XbgxQwAzEJfqJqx8wMQSAFYEATBETkM0EV5RUwRXgzcgkwoxqEguSIhh428gAMRemAZepMLCkURViR4A3KxsDWAETQxKQ9gBLAwDPSheW",
+                "1600000000 sha256-jc6vTO40nDkVEp24Hnm2aFtX8RdAJ/ji/jmwy5bZKl0=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "late-size",
+                "eNoL8GZmEWHgAMKQZN1ABiTADMQl+omrHzAxBHizc8hzvHJjAQoxAXEAAU1J2DUxMokwI7QhyzEjGbGkkQFiM/EaTCG2BnizsjGAFTAxJAHpLLA0AA3BGgg=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "late-stored",
+                "eNoL8GZmEWHgYGBgCEnWDWRAAsxAXKKfGODNzqGQmJeikJtflKqjAOICMYiaKWb5WQyoCIQDCBiTVMEF0iLP8cqNCSjABNbCyCTCjNCEbBwzkgFvGxlgLkHVgGwYsoYlje4QOwO8WdkYwAqYGJKAdBVYGgBtGh5z",
+                "1600000000 sha256-/V+7kLL0bExwwD/BwcJN08QYTwFg1MM4X3jzSWA8wek=",
+                "1600000000 sha256-5LwGwPu09jAwALcp5pf2yVGxvC+BCLdi7ktMp5vKSKs=",
+            ),
+            (
+                "late-wide",
+                "eNoL8GZmEWHgAMKQZN1ABiTADMQl+omrHzAxBHizc8hzvHJjgUoxQekAsGYQAGkGqWCCykI0J1VwBXgzMokwI2yAGQNTBANvGxkg9sE04DIVBpY02kLsCPBmZYM4iokhCUgngKUBtnsYdg==",
+                "1600000000 sha256-jc6vTO40nDkVEp24Hnm2aFtX8RdAJ/ji/jmwy5bZKl0=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "late-wide-no-sign",
+                "eNoL8GZmEWHgAMKQZN1ABiTADMQl+omrHzAxyHO8cmOBCjNB6QCwRhAAaQSpYILKQjQmVXAFeDMyiTAjTIcZA1MEA28bGSB2wTTgMhUGljRaQuwI8GZlgziKiSEJSMeApQEtQhfE",
+                "1600000000 sha256-jc6vTO40nDkVEp24Hnm2aFtX8RdAJ/ji/jmwy5bZKl0=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "late-zstd",
+                "eNoL8GZmEWHgYIhlCEnWDWRAAsxAXKKfqLFV/y9LhCADQwXXur8vlQK82TnkOV658QNlmYA4AKwfBED6QTJMUBmI/qQKrgBvRiYRZoQlyNqZkSx828gAsRKmAZepMLCk0QFiR4A3KxsDWAETQxKQTgZLAwD/dh1d",
+                "1600000000 sha256-jc6vTO40nDkVEp24Hnm2aFtX8RdAJ/ji/jmwy5bZKl0=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "late-zstd-two",
+                "eNoL8GZmEWHgYIhlCEnWDWRAAsxAXKKfqLFV/y9LhCADQwXXur8vleDcSq6yzsiAAG92DomfBXPkgIpZgDgAbBwIgIyT53jlxgRkM8GNS6rgCvBmZBJhRtiJrJ0Zyf63jQwQF8A04DIVBpY0+kPsCPBmZWMAK2BiSALSRWBpAKflI8o=",
+                "1600000000 sha256-WKIkQgAZ3bR5VtdFi7Z0U/KZYWHqYtVj0vkKfvphiyA=",
+                "cannot read file from tarball: ZIP bad CRC: 0x46ea081f should be 0xfd2fb528",
+            ),
+        ]
+        for (name, archive, listed, plain) in cases {
+            assert "$name.zip: ${unpacked("a.zip", archive)?}" == "$name.zip: $listed"
+            assert "$name: ${unpacked("a", archive)?}" == "$name: $plain"
+        }
+    }
+}
+
+test "zip: where the files are" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str, str)] = [
+            (
+                "ZIP",
+                "eNoL8GZmEWFgYOBgCEnWDQQyGJgYIIAFiEvyC/SZGQJQ1CgYWJlxAHlsQMwJVZOoV1JRctrj7MmTz5nQlMvO/c3CA+RxQTFIeVFpnl5xRnDYFf9TZy7rn3uArmfX99cH2YE8VrAIRE9OZl629xXtlRqMaIqPfDr+jQXqbph7ikuT9JO8H4HMZWQSYcbtQRh468gA1YquA927MLCkUQXZ8+ja0L0Nt6gxGCUQ0PWhex0G/i9sRwoIdF3oYYBw5BbkEAnwZgV5A2g4KwMfIwPDfbAiAN5wXYM=",
+                "1600000000 sha256-CjxVGbV1mx4EC4JjnS4lVp8eC+4B/PzbOF8HQ/TGUds=",
+                "1600000000 sha256-TPDNk9ohu4oMCPIwufFum8DAGrS9eyLyjsn7Vgubc6g=",
+            ),
+            (
+                "cut",
+                "eNoL8GZmEWFgYOBgCEnWDQQyGJgYIIAFiEvyC/SZGQJQ1CgYWJlxAHlsQMwJVZOoV1JRctrj7MmTz5nQlMvO/c3CA+RxQTFIeVFpnl5xRnDYFf9TZy7rn3uArmfX99cH2YE8VrAIRE9OZl629xXtlRqMaIqPfDr+jYUBAF6oK+8=",
+                "cannot get archive member name: Truncated ZIP file header",
+                "cannot get archive member name: Truncated ZIP file header",
+            ),
+            (
+                "dotdot",
+                "eNoL8GZmEWFgYOBgCEnWDdz+/k4zM5DHCMQgukQ/0ZiFIQBFDe++q1IwNWxgNXp6+knGTGjKZvddyoUpYwFioKJkYzagIkYmEWbcNsLAkkYGiP3oGtCtR2hQgTsGXQ+6WxB6vKEuC/BmBRvGDITTgXQBWB4A0nsnpg==",
+                "1600000000 sha256-Nzhhyquqhq+t5qLYh7e8CYi3EpHKJJ877a7Ht4/4HAQ=",
+                "1600000000 sha256-Nzhhyquqhq+t5qLYh7e8CYi3EpHKJJ877a7Ht4/4HAQ=",
+            ),
+            (
+                "flat",
+                "eNoL8GZmEWFgYOBgCEnWDdz+/k4zM5DHCMWJxiwMASgqePddlUJWkWTMBFTByCTCjNsUGFjSCCIT0ZWjG4lQrgSyIMCblQ3EZQLCOCDtApYEAIVoFy8=",
+                "1600000000 sha256-3eq9iXMh7D74Cb9rhFJnW7FvFdDKvMsses4gZZI07rY=",
+                "1600000000 sha256-3eq9iXMh7D74Cb9rhFJnW7FvFdDKvMsses4gZZI07rY=",
+            ),
+            (
+                "nomode",
+                "eNoL8GZmEWFgYOBgCEnWDdz+/k4zM5DHCMQgukQ/0ZiFIQBFDZDBwMQAASxgNUn6zEA1jEwizLhNgoEGkADIXHQN6MYiNKhALQnwZmWDqGJiSAbSHmB5AGeVFTw=",
+                "1600000000 sha256-82u3f39Y3RtWICIrmi+wih+K7HO0snOpCf0AwYnwuBs=",
+                "1600000000 sha256-82u3f39Y3RtWICIrmi+wih+K7HO0snOpCf0AwYnwuBs=",
+            ),
+            (
+                "none",
+                "eNoL8GZlY8AAAA3zAKc=",
+                "0 sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo=",
+                "0 sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo=",
+            ),
+            (
+                "one-stored",
+                "eNoL8GZmEWEAgZBk3UAGJMACxCX5BfoBKCoUDKzM2IBsEOaEqkjUK6koyUjNycnnQlUsO/c3CxeQDcMgxUWleXrFGcqK+kmZefrFGWg6dn1/fZAVyAZhDqiOnMy8bLAVqEqPfDr+jQnIZkJySXFpkn5SEtBMRiYRZtzegoG3jgxwT6LqQPcmDCxpVEL2NLo2dA/DLWr0R/E+uj50b8PA/4WNSIGArgs9BBCOXIMcHgHerCBvAA1nZeBjZGC4ClYEAIf3Vn0=",
+                "1600000000 sha256-CjxVGbV1mx4EC4JjnS4lVp8eC+4B/PzbOF8HQ/TGUds=",
+                "1600000000 sha256-TPDNk9ohu4oMCPIwufFum8DAGrS9eyLyjsn7Vgubc6g=",
+            ),
+            (
+                "stamped-old",
+                "eNoL8GZmEWGAAEWtZrE7PYxAFggzM3AylOgnhoawMjD+/v//f0UAAaVJYKV/IEoZmUSYcSuGgSWNIBLZFuJ1aoN1IiwN8GZlA8kwAWEJkA4DqwMA/2En8A==",
+                "0 sha256-6e2hQ9eqrFVnHoEfoiTt0A5VKMsPTWZPZDrOTNYyt0A=",
+                "0 sha256-6e2hQ9eqrFVnHoEfoiTt0A5VKMsPTWZPZDrOTNYyt0A=",
+            ),
+            (
+                "stamped",
+                "eNoL8GZmEWGAAEWtZrE7PYxAFggzM3AylOgnhoawArkCcfEVAQSUJoGVMkKUMjKJMONWDANLGkEksi3E69QG60RYGuDNygaSYQLCEiAdBlYHAKCdG0Q=",
+                "1600000001 sha256-6e2hQ9eqrFVnHoEfoiTt0A5VKMsPTWZPZDrOTNYyt0A=",
+                "1600000001 sha256-6e2hQ9eqrFVnHoEfoiTt0A5VKMsPTWZPZDrOTNYyt0A=",
+            ),
+            (
+                "before",
+                "eNpTVtRPyszTL87gCvBmZhFhAIGQZN1AeY5XbkxANggzA3GJfmIFUAkjkwgzbkUwsKSRC6IlwJuVDSTACISGQFoXLA0A7T8OJQ==",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "Failed to open archive (Unrecognized archive format)",
+            ),
+            (
+                "comment",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgzbkUwsKSRAaIlwJuVDcRkBEJDIK0MxLwMxfm5qQrl+UUpxQoB3gBxQxAc",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "comment-long",
+                "eNrtyzEKwkAQBdAkG0Ws00ewFvESNguyghcIuUIKW68reAdnEUt7i/eGz/xipuTUD011mw/XcfM8d9FrUmQ5TvdtyW03pN9HX69H83kpebWutY05xd5HdpcZAAAAAAAAAAAAAAAAAAAAAAAAgL/wBjhIRCo=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "comment-with-end",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgzbkUw8LaRAaIlwJuVDcRkBEJDIK0MxOoMIFGFzGKFkoxUhdS8FB2FxLwUheJ8hdzEvEqF3PyiVIWkypLUYgB2jBiL",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "directory-bad",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAAElSSAljEwizLgVwcDbRgaIqUANnMRoWNKoDLEjwJuVjQGsgIkhCUi7gaUBEa0WcA==",
+                "cannot get archive member name: Invalid central directory signature",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "directory-cut",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAAElSSAljEwizLgVwcDbRgaIqQQ0AADNARLK",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "directory-large",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgzbkUw8LaRAaIlwJuVDcRkBMIOYQYGZbA0AMb4DAQ=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "directory-moved",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAAElSSAljEwizLgVwcDbRgaIqcRqWNKoDLEjwJuVjQGsgIlBA0i7gaUBDY0WLw==",
+                "0 sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "directory-none",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAAElSSAlrGwMYEEmsEI3MAkAM18KkA==",
+                "0 sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "disk",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXgDcjkwgzbkUw8LaRAaIlwJuVjRHIZARCQyCtDJYGAML5C5s=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "hidden",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAAElSYSVJIOUMDKJMONWBANLGhkgFhOvwQ1iR4A3KxsDWAETQxKQzgRLAwDkhxs4",
+                "1600000000 sha256-z1uZxiacrmCUibl+57nuTIGhsmkqWKV/ARokIgIgujk=",
+                "1600000000 sha256-2826Nc6kMkYEr66WVdYB4uFx3MKj8fbgnratknDPzeU=",
+            ),
+            (
+                "inside",
+                "eNoL8GZmEWEAgZBk3cDkpouh+4BsEGYG4hL9xAAUBfIcr9yYgGwmqIJS/YoKLkJKKkFKGJlEmHErgoEljQwQU4nXoAyxI8CblY0BrICJIQlIu4Gl8TutRD8J02noYQADb8FOA4cIsU67D7ED3WlMjCAeAJ6kMTc=",
+                "1600000000 sha256-+hzRmrnjS7u4LeKohl6ZU6XZW3054izxTVWs06Y+3rY=",
+                "1600000000 sha256-joUSQnUry3NqbDnNqduRkGLhaPq7msBZZOY9+dn8EGU=",
+            ),
+            (
+                "inside-last",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+UgVXAIqS/9KvJLOA7Cy4ksQAvGaU6leAzGBkEmHGrQgGljQyQLQEeLOygZiMQGgIpJXB0qQZA3Q9ugZ018PA20ZlmF8g9jIBYRKQXgeWBgB1OST7",
+                "1600000000 sha256-j8YQ+5dxgjZ5WOrkYd0SKuI7zi90ewW2Ypi3xNkk48Q=",
+                "1600000000 sha256-76cpvgR5py6gG/L94BtAx8Ft5x5iIERIVOP4Cot/LAA=",
+            ),
+            (
+                "inside-late",
+                "eNoL8GZmEWHgYGBgCEnWDWRAAsxAXKKfGABWwABVIM/xyo0JyGaCKijVr6jgIqSkEqSEkUmEGbciGFjSyAAxlXgNyhA7ArxZ2RjACpgYkoC0G1g6wJudI7npYug+IHsfmI/PqSX6SQinwsIEWTuyzW/BTgWHELFOfQ+xA92pQowgHgABzjIR",
+                "1600000000 sha256-+hzRmrnjS7u4LeKohl6ZU6XZW3054izxTVWs06Y+3rY=",
+                "1600000000 sha256-joUSQnUry3NqbDnNqduRkGLhaPq7msBZZOY9+dn8EGU=",
+            ),
+            (
+                "order",
+                "eNoL8GZmEWEAgZBk3cDgP4HpTEA2CDMDcYl+oiFXAIqSCetrfGBKWMBK9BONgGoYmUSYcRsEA0saGSDGomtANxahQRlqSYA3KxsDWAUTQzKQdgfLAwAvYBiz",
+                "1600000000 sha256-ZL+q/SvEuNvGYcRYhn9VIaBrleJUIFuRnMehSh3TUrc=",
+                "1600000000 sha256-ZL+q/SvEuNvGYcRYhn9VIaBrleJUIFuRnMehSh3TUrc=",
+            ),
+            (
+                "order-reverse",
+                "eNoL8GZmEWEAgZBk3cDgP4HpTEA2CDMDcYl+oiFXAIqSCetrfGBKWMBK9BONgGoYmUSYcauCgSWNylA96DrQrUboYIA4JMCblY0BrICJIRlIu4OlATkOGLM=",
+                "1600000000 sha256-ZL+q/SvEuNvGYcRYhn9VIaBrleJUIFuRnMehSh3TUrc=",
+                "1600000000 sha256-ZL+q/SvEuNvGYcRYhn9VIaBrleJUIFuRnMehSh3TUrc=",
+            ),
+            (
+                "place-bad",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAAElSSAljEwizLgVwcDbRgaIqcRqWNIoArEjwJuVjQGsgIkhCUi7gaUBDh4WWg==",
+                "cannot get archive member name: Damaged Zip archive",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "place-far",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAAElSSAljEwizLgVwcDbRgaIqcRqWNI4v40RZEeANysbA1gBE0MSkHYDSwMALKAXbA==",
+                "cannot get archive member name: Truncated ZIP file header",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "same-place",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAAElSSAljEwizLgVwcDbRgaIqaRqSArwZmVjACtgYkgC0m5gaQAUsRaP",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "split",
+                "eNoL8DYwCPBmZhFhAIGQZN1AeY5XbkxANggzA3GJfmIFV4A3I5MIM25FMPC2kQGiJcCblQ3EZARCQyCtDJYGAC2ZDJU=",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "split-2",
+                "eNoL8GbnCPBmZhFhAIGQZN1AeY5XbkxANggzA3GJfmIFV4A3I5MIM25FMPC2kQGiJcCblQ3EZARCQyCtDJYGAAuVDEQ=",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "wide",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAAElSSAljEwizLgVwcDbRgaIqcRqWNKoDLEjwJuNTQcqqAuEMMCERidBaTcoDdTHDqJXQPmMYDFWNogeJrD6/0DAwAAAJ20dSQ==",
+                "1600000000 sha256-jc6vTO40nDkVEp24Hnm2aFtX8RdAJ/ji/jmwy5bZKl0=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "wide-no-field",
+                "eNoL8GZmEWEAgZBk3UB5jldu/6GAGShWop9YwRXgzcgkwoyqiAnIBmFmBgR428gA0RLgzcoGYjICoSGQVgZLAwBjGBOO",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "cannot read file from tarball: Truncated ZIP file data",
+            ),
+            (
+                "wide-short",
+                "eNoL8GZmEWEAgZBk3UB5jldu/6GAmYGHoUQ/kZGBg4GJAQIquAK8GZlEmFE1gGRBmJkBAd42gkig9gBvVjYQkxEIDYG0PlgaAP4/E7E=",
+                "failed to extract archive (Malformed 64-bit compressed size)",
+                "failed to extract archive (Malformed 64-bit compressed size)",
+            ),
+            (
+                "wide-sizes",
+                "eNoL8GZmEWEAgZBk3UB5jldu/6GAmUGEoUQ/kZFBgIGJAQJgdAVXgDcjkwgzbo0w8LYRROIwJsCblQ1EMwKhK5A2B4sCAAA2G/w=",
+                "1600000000 sha256-+b9ox0kNGH9tiWBG0miiIkpFuT+6xaThQcyyqsR0u0Q=",
+                "1600000000 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+        ]
+        for (name, archive, listed, plain) in cases {
+            assert "$name.zip: ${unpacked("a.zip", archive)?}" == "$name.zip: $listed"
+            assert "$name: ${unpacked("a", archive)?}" == "$name: $plain"
+        }
+    }
+}
+
+test "zip: what is not as in Nix" {
+    // It cannot read names that are marked as UTF-8, crashes if there is no name, or has other words.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str, str)] = [
+            (
+                "encrypted",
+                "eNoL8GZmEWFgZGBgCEnWDZTneOXGBGSDMDMQl+gnVnAFeDMyiTDjVgQDbxsZIFoCvFnZQExGIDQE0spgaQDDiguc",
+                "cannot read file from tarball: Passphrase required for this entry",
+                "cannot read file from tarball: Passphrase required for this entry",
+            ),
+            (
+                "full-zero",
+                "eNoL8GZmEWFgYOBgCEnWDZTneOXGwgABzEBcop+4+gETQ4A3I5MIM25lMPC2kQGiKcCblQ3EZARCQyCtCpYGAB8ZDLc=",
+                "cannot read file from tarball: ZIP uncompressed data is larger than the declared entry size (read at least 1, expected 0)",
+                "cannot read file from tarball: ZIP uncompressed data is larger than the declared entry size (read at least 1, expected 0)",
+            ),
+            (
+                "link-none",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYl+YgVXAIoSBiQAUZIT4M3IJMKM2xQYWNLIADETXQO6mTDwf6EyzAZWNgawiUwMSUDaBSwNALusE3U=",
+                "the link '/t/l' leads nowhere, which is not supported yet",
+                "1600000000 sha256-FML2EWSsoFEc51lMfmFSZ5johAQV+8KMZQJzJSzraNk=",
+            ),
+            (
+                "lzma",
+                "eNoL8GZmEWFgYuBjCEnWDZTneOUmysAA5DMwMANxiX4iJwsrQywDQwMDgw3TnP9A8AEoHuDNyCTCjFsfDLxtZICYEuDNygZiMgKhIZA2A0sDABfAEiY=",
+                "cannot read file from tarball: files that are packed with lzma, xz or PPMd are not supported yet in zip files",
+                "cannot read file from tarball: files that are packed with lzma, xz or PPMd are not supported yet in zip files",
+            ),
+            (
+                "name-latin",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMDcYn+ywquAG9GJhFm3IpgYEkjA0RLgDcrG4jJCISGQFoZLA0A7ZgMYQ==",
+                "the name 't/�' in the archive is not UTF-8, which is not supported yet",
+                "the name 't/�' in the archive is not UTF-8, which is not supported yet",
+            ),
+            (
+                "name-nfd",
+                "eNoL8GZmEWFg4GBgCEnWDZTneOXGxMDAAMKsQFyin3qmsYIrwJuRSYQZtzIYWNLIANMU4M3KBuIwAqExkFYFKwAAYboOCw==",
+                "1600000000 sha256-DnNZftY3nBnrwbaxBJeyOWXPNDtZQ48DvBDVJnHHYLc=",
+                "1600000000 sha256-DnNZftY3nBnrwbaxBJeyOWXPNDtZQ48DvBDVJnHHYLc=",
+            ),
+            (
+                "name-none",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2EwMEVHAFeDMyiTDjVgEDSxpBZIA3KxuIZgRCPSCtAJYDADETCT0=",
+                "the archive has a file without a name",
+                "the archive has a file without a name",
+            ),
+            (
+                "name-unicode",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CHMw8DKU6CuHGhikmpQWcDIwGntUvCjRP7ykgivAm5FJhBm3NhhY0ggisRoS4M3KBpJkBEJnIG0K1gAAv4IXYQ==",
+                "1600000000 sha256-6rDO7Ha8Dwr5Tx7LWlftzeJtDuwEoQHXzM9Ly9GRTBQ=",
+                "1600000000 sha256-6rDO7Ha8Dwr5Tx7LWlftzeJtDuwEoQHXzM9Ly9GRTBQ=",
+            ),
+            (
+                "name-unicode-nfd",
+                "eNoL8GZmEWEAgZBk3UB5jlduTEA2CDMz8DGU6FeUFnAxMP69Uf2gRD/1TGMFV4A3I5MIM24tMLCkEURiGBDgzcoGkmAEQnsgbQhWDACzdhih",
+                "1600000000 sha256-DnNZftY3nBnrwbaxBJeyOWXPNDtZQ48DvBDVJnHHYLc=",
+                "1600000000 sha256-DnNZftY3nBnrwbaxBJeyOWXPNDtZQ48DvBDVJnHHYLc=",
+            ),
+            (
+                "ppmd",
+                "eNoL8GZmEWFgYEhiCEnWDZTneOXGAuQxATEzEJfoJ1YAQYA3I5MIM25lMPC2kQGiKcCblQ3EZARCQyCtCpYGAG8iDcI=",
+                "cannot read file from tarball: files that are packed with lzma, xz or PPMd are not supported yet in zip files",
+                "cannot read file from tarball: files that are packed with lzma, xz or PPMd are not supported yet in zip files",
+            ),
+            (
+                "unknown",
+                "eNoL8GZmEWFgYPBlCEnWDZTneOXGBOSBMDMQl+gnVnAFeDMyiTDjVgQDbxsZIFoCvFnZQExGIDQE0spgaQDyugw0",
+                "cannot read file from tarball: Unsupported ZIP compression method (77)",
+                "cannot read file from tarball: Unsupported ZIP compression method (77)",
+            ),
+            (
+                "xz",
+                "eNoL8GZmEWFgYIhnCEnWDZTneOVmA+QxATEzEJfoJ/41r4qIYmBgeXZtixsTgyKjGFj46WJGBsYKLiDb3CvwjvGiUxsYGKWY7ugtrZPf9rmWESjOwBIZFeDNyCTCjNt4GHjbyACxLMCblQ3EBBrOYAikY8HSAP3LHcs=",
+                "cannot read file from tarball: files that are packed with lzma, xz or PPMd are not supported yet in zip files",
+                "cannot read file from tarball: files that are packed with lzma, xz or PPMd are not supported yet in zip files",
+            ),
+            (
+                "zstd-bad",
+                "eNoL8GZmEWFgYIhlCEnWDZTneOXGD+QxATEzEJfoJ2ps1f/LEiHIwFDBte7vS4YAb0YmEWbcOmDgbSMDRH+ANysbiMkIhIZA2gAsDQDPfhGF",
+                "cannot read file from tarball: zstd decompression failed",
+                "cannot read file from tarball: zstd decompression failed",
+            ),
+            (
+                "zstd-more",
+                "eNoL8GZmEWFgYIhlCEnWDZTneOUmCOQxATEzEJfoJ2ps1f/LEgEUrOBa9/elUlVVgDcjkwgzbj0w8LaRAWJCgDcrG4jJCISGQNoILA0ANEMSoQ==",
+                "cannot read file from tarball: Truncated zstd file body",
+                "cannot read file from tarball: Truncated zstd file body",
+            ),
+        ]
+        for (name, archive, listed, plain) in cases {
+            assert "$name.zip: ${unpacked("a.zip", archive)?}" == "$name.zip: $listed"
+            assert "$name: ${unpacked("a", archive)?}" == "$name: $plain"
+        }
+    }
+}

@@ -1,0 +1,751 @@
+namespace nix_fetchers.unpack
+
+// Unpacks an archive to a directory: a tar file, compressed or not, or a zip file. A tar file is
+// read piece by piece, since that of nixpkgs is larger than 300 MB. Nothing is written outside of
+// the directory, whatever the archive says.
+
+pub struct BadArchive { pub text: str }
+
+/// How a file is compressed.
+@derive(Copy, Eq)
+priv enum Packing { Plain, Gzip, Zstd, Bzip2, Xz }
+
+/// The contents of a file without its compression.
+priv struct Feed {
+    packing: Packing
+    gzip: std.compress.gzip.Decoder
+    zstd: std.compress.zstd.Decoder
+    bzip2: nix_util.bzip2.Decoder
+    /// How much of the file was read.
+    used: u64
+    /// What is unpacked and still needed: from `at` on, up to `seen`.
+    data: Vec<u8>
+    at: u64
+    seen: u64
+    /// How many bytes came before `data`.
+    before: u64
+    /// Whether there is no more, and what was wrong if that is not because of the end of the file.
+    is_done: bool
+    problem: str
+}
+
+/// How much is read and unpacked at once.
+priv const CHUNK: u64 = 1 << 16
+priv const STEP: u64 = 1 << 20
+
+/// The library that Nix uses unpacks blocks of this size, those of zstd are twice as large. If
+/// something is wrong with a file, then nothing in the last one counts. This is why an archive that
+/// was cut off is never taken for a whole one.
+priv const PART: u64 = 1 << 16
+
+/// An archive does not have more than this in it, so that a small one cannot fill the disk.
+priv const MAX_SIZE: u64 = 1 << 36
+
+priv const BLOCK: u64 = 512
+
+/// Unpacks the archive `file` to `dir`, which must not exist. The result is the time of the newest
+/// file in it, in seconds since 1970. `is_named_zip` is whether the name of the archive says that it
+/// is a zip file, see `zip_reader.blood`.
+pub fn unpack(file: str, dir: str, is_named_zip: bool) -> i64 needs { std.sys.Fs } fails { BadArchive } {
+    std.sys.Fs.create_dir_mode(dir, 0o755) catch { e => fail not_written(e) }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file)) catch { e => fail not_read(e) }
+    let done: Result<i64, BadArchive> = try { .Ok(unpack_data(map.view_of(), dir, is_named_zip)?) } catch { e => .Err(e) }
+    std.ReadMap.close(move map) catch { e => fail not_opened("cannot close '$file': $e") }
+    done?
+}
+
+priv fn unpack_data(data: [u8], dir: str, is_named_zip: bool) -> i64 needs { std.sys.Fs } fails { BadArchive } {
+    let out = Output { dir: dir.clone(), dirs: Set.new(), files: 0, first: "", links: std.BTreeMap.new(), newest: 0 }
+    // Nix takes an empty file for an empty archive.
+    if data.is_empty() { return 0 }
+    if nix_fetchers.zip_reader.is_zip(data, is_named_zip && !is_tar(data)) {
+        unpack_zip(mut out, data, is_named_zip)?
+    } else {
+        unpack_tar(mut out, data)?
+    }
+    out.newest
+}
+
+priv fn not_read(e: std.sys.IoError) -> BadArchive {
+    not_opened("cannot read '${e.path}': ${e.kind.message()}")
+}
+
+priv fn not_written(e: std.sys.IoError) -> BadArchive {
+    BadArchive { text: "cannot write to the cache: '${e.path}': ${e.kind.message()}" }
+}
+
+// What Nix says depends on what it was doing.
+
+priv fn not_opened(why: str) -> BadArchive { BadArchive { text: "Failed to open archive ($why)" } }
+
+priv fn bad_header(why: str) -> BadArchive { BadArchive { text: "cannot get archive member name: $why" } }
+
+priv fn bad_entry(why: str) -> BadArchive { BadArchive { text: "failed to extract archive ($why)" } }
+
+priv fn bad_contents(why: str) -> BadArchive { BadArchive { text: "cannot read file from tarball: $why" } }
+
+// ---- compression ----
+
+/// Something is wrong with the bytes of the archive.
+priv struct Broken { why: str }
+
+priv fn new_feed(file: [u8]) -> Feed fails { Broken } {
+    let packing: Packing = .Plain
+    if std.bytes.starts_with(file, b"\x1f\x8b") {
+        packing = .Gzip
+    } else if std.bytes.starts_with(file, b"\x28\xb5\x2f\xfd") {
+        packing = .Zstd
+    } else if std.bytes.starts_with(file, b"BZh") {
+        packing = .Bzip2
+    } else if std.bytes.starts_with(file, b"\xfd7zXZ\x00") {
+        packing = .Xz
+    } else {
+        let name = if std.bytes.starts_with(file, b"\x04\x22\x4d\x18") { "lz4" }
+            else if std.bytes.starts_with(file, b"LZIP") { "lzip" }
+            else if std.bytes.starts_with(file, b"\x5d\x00\x00") { "lzma" }
+            else if std.bytes.starts_with(file, b"\x1f\x9d") { "compress" }
+            else { "" }
+        if name != "" { fail Broken { why: "$name is not supported yet" } }
+    }
+    let feed = Feed {
+        packing: packing,
+        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_SIZE }),
+        zstd: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: MAX_SIZE }),
+        bzip2: nix_util.bzip2.Decoder.new(),
+        used: 0, data: [], at: 0, seen: 0, before: 0, is_done: false, problem: "",
+    }
+    if packing == .Xz {
+        // This one can only be unpacked at once.
+        feed.data = nix_util.compression.decompress_with_limit(.Xz, file, MAX_SIZE) catch { e => fail Broken { why: e.message() } }
+        feed.seen = feed.data.len()
+        feed.is_done = true
+    }
+    feed
+}
+
+/// Makes sure that the next `n` bytes are there. The result is how many there are if the file ends
+/// before.
+priv fn Feed.fill(mut f: Feed, file: [u8], n: u64) -> u64 fails { Broken } {
+    loop {
+        let left = f.seen - f.at
+        if left >= n { return left }
+        if f.is_done {
+            if f.problem != "" { fail Broken { why: f.problem.clone() } }
+            return left
+        }
+        if f.at > 0 {
+            let kept = f.data.len() - f.at
+            f.data.copy_within(0, f.at, kept)
+            f.data.truncate(kept)
+            f.before += f.at
+            f.at = 0
+        }
+        f.is_done = f.more(file) catch { e => { f.problem = e.why; true } }
+        f.seen = if f.packing == .Plain || (f.is_done && f.problem == "") { f.data.len() } else { f.whole_parts() }
+    }
+}
+
+/// How much of `data` is in blocks that are complete.
+priv fn Feed.whole_parts(f: Feed) -> u64 {
+    let made = f.before + f.data.len()
+    if f.packing != .Zstd { return made / PART * PART - f.before }
+    // The library of zstd looks at the next block before it hands out one.
+    if f.problem != "" && f.problem != CUT_ZSTD { made = made.saturating_sub(1) }
+    std.num.max(made / (2 * PART) * (2 * PART), f.before) - f.before
+}
+
+/// Unpacks the next part. The result is whether that was all.
+priv fn Feed.more(mut f: Feed, file: [u8]) -> bool fails { Broken } {
+    let chunk = file[f.used..std.num.min(f.used + CHUNK, file.len())]
+    match f.packing {
+        .Gzip => {
+            let made: u64 = 0
+            try {
+                let (taken, more) = f.gzip.push_bounded(chunk, STEP, mut f.data)?
+                f.used += taken
+                made = if chunk.is_empty() && more == 0 { f.gzip.finish_bounded(STEP, mut f.data)? } else { 1 }
+            } catch { e => { if !is_gzip_end(e, f.gzip) { fail Broken { why: gzip_problem(e) } } } }
+            made == 0
+        }
+        .Zstd => {
+            try {
+                let (taken, made) = f.zstd.push_bounded(chunk, STEP, mut f.data)?
+                f.used += taken
+                if !chunk.is_empty() || made > 0 { return false }
+                let _ = f.zstd.finish_reuse(mut f.data)?
+            } catch { e => fail Broken { why: zstd_problem(e) } }
+            true
+        }
+        .Bzip2 => {
+            let more = f.bzip2.next(file, mut f.data) catch {
+                nix_util.bzip2.Bzip2Error.Truncated => fail Broken { why: "truncated bzip2 input" }
+                nix_util.bzip2.Bzip2Error.Corrupt => fail Broken { why: "bzip decompression failed" }
+            }
+            !more
+        }
+        _ => {
+            f.data.push_bytes(chunk)
+            f.used += chunk.len()
+            chunk.is_empty()
+        }
+    }
+}
+
+/// Whether an error is one that Nix does not see: it does not look at checksums, nor at what comes
+/// behind the end.
+priv fn is_gzip_end(e: std.compress.gzip.Error, d: std.compress.gzip.Decoder) -> bool {
+    e is .ChecksumMismatch || (e is .BadMagic && d.members() > 0)
+}
+
+priv const CUT_ZSTD: str = "Truncated zstd input"
+
+priv fn gzip_problem(e: std.compress.gzip.Error) -> str {
+    if e is .Truncated { "truncated gzip input" } else { "gzip decompression failed" }
+}
+
+priv fn zstd_problem(e: std.compress.zstd.Error) -> str {
+    match e {
+        .Truncated => CUT_ZSTD
+        .BadMagic => "Zstd decompression failed: Unknown frame descriptor"
+        .Corrupt => "Zstd decompression failed: Data corruption detected"
+        .ChecksumMismatch => "Zstd decompression failed: Restored data doesn't match checksum"
+        _ => "Zstd decompression failed"
+    }
+}
+
+// ---- output ----
+
+/// The directory that an archive is unpacked to.
+priv struct Output {
+    dir: str
+    /// The directories in it that were made here. Nothing else can hold files: something like a
+    /// link could lead anywhere.
+    dirs: std.Set<str>
+    /// How many files came before, and where the first one is.
+    files: u64
+    first: str
+    /// Files that are the same as others: their path and that of the other one.
+    links: std.BTreeMap<str, (str, str)>
+    newest: i64
+}
+
+/// A path as it counts in an archive: nothing in it leads up. Empty is the directory itself.
+priv fn clean(path: str) -> str fails { BadArchive } {
+    let parts: Vec<str> = []
+    for p in path.split("/") {
+        if p == "" || p == "." { continue }
+        if p == ".." { parts.truncate(parts.len().saturating_sub(1)); continue }
+        if is_git_dir(p) {
+            fail BadArchive { text: "adding a file to a tree builder: failed to insert entry: invalid name for a tree entry - $p (libgit2 error code = 14)" }
+        }
+        parts.push(p.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+/// Whether some system could take a name for the directory `.git`. Nix cannot fetch such an archive,
+/// because it keeps the files in a Git repository.
+priv fn is_git_dir(name: str) -> bool {
+    let first = name.byte(0)
+    if first != '.' && first != 'g' && first != 'G' { return false }
+    let low = std.text.ascii_lower_str(name)
+    let at: u64 = if low.starts_with(".git") { 4 } else if low.starts_with("git~1") { 5 } else { return false }
+    if at < low.len() && (low.byte(at) == '\\' || low.byte(at) == ':') { return true }
+    while at < low.len() {
+        if low.byte(at) != ' ' && low.byte(at) != '.' { return false }
+        at += 1
+    }
+    true
+}
+
+/// The directory of a path, which is empty for the outermost one.
+priv fn above(path: str) -> str {
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' { cut -= 1 }
+    if cut > 0 { path[0..cut - 1].clone() } else { "" }
+}
+
+/// Makes the directory `path`, and those that lead to it.
+priv fn Output.add_dir(mut o: Output, path: str) needs { std.sys.Fs } fails { BadArchive } {
+    if path == "" || o.dirs.contains(path) { return }
+    o.add_dir(above(path))?
+    std.sys.Fs.create_dir_mode("${o.dir}/$path", 0o755) catch { e => {
+        if e.kind is .Exists { fail BadArchive { text: "path '/$path' has files in it, but is no directory" } }
+        fail not_written(e)
+    } }
+    let _ = o.dirs.insert(path.clone())
+}
+
+/// Whether there is something else than a directory at `path`, which is in a directory of this archive.
+priv fn Output.has_file(o: Output, path: str) -> bool needs { std.sys.Fs } {
+    if path == "" || o.dirs.contains(path) { return false }
+    let _ = std.sys.Fs.lstat("${o.dir}/$path") catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Makes the directories that lead to `path`. The result is whether something is there that stays, unless a file follows.
+///
+/// Nix gives numbers to files, and among those with the same path it takes the highest. Directories, links and the first file
+/// have the number 0, and then the first one counts. But other threads write its files and links, so that it is luck what
+/// comes first. The same link twice (`target`) is no problem.
+priv fn Output.is_taken(mut o: Output, path: str, target: str) -> bool needs { std.sys.Fs } fails { BadArchive } {
+    o.add_dir(above(path))?
+    if path == "" || o.dirs.contains(path) { return true }
+    let at = "${o.dir}/$path"
+    let st = std.sys.Fs.lstat(at) catch { std.sys.IoError { .. } => return false }
+    if st.kind is .Symlink {
+        let old = std.sys.Fs.read_link(at) catch { e => fail not_written(e) }
+        if old == target { return true }
+    } else if path != o.first { return true }
+    fail BadArchive { text: "path '/$path' comes twice in the archive, and it is luck which one Nix takes" }
+}
+
+/// Nix crashes if something else than a directory has no name.
+priv fn nameless() -> BadArchive { BadArchive { text: "the archive has a file without a name" } }
+
+/// Prepares the place for a file, if it counts. Among several files with the same path it is the last one.
+priv fn Output.place(mut o: Output, path: str) -> Option<str> needs { std.sys.Fs } fails { BadArchive } {
+    if path == "" { fail nameless() }
+    let at = "${o.dir}/$path"
+    o.files += 1
+    if o.files == 1 {
+        if o.is_taken(path, "")? { return .None }
+        o.first = path.clone()
+        return .Some(at)
+    }
+    if o.dirs.contains(path) {
+        std.sys.Fs.remove_tree(at) catch { e => fail not_written(e) }
+        let inside = "$path/"
+        let old: Vec<str> = []
+        for d in o.dirs.items() { if d == path || d.starts_with(inside) { old.push(d.clone()) } }
+        for d in old { let _ = o.dirs.remove(d) }
+    }
+    o.add_dir(above(path))?
+    if o.has_file(path) { std.sys.Fs.remove(at) catch { e => fail not_written(e) } }
+    if o.first == path { o.first = "" }
+    .Some(at)
+}
+
+priv fn Output.add_link(mut o: Output, path: str, target: str) needs { std.sys.Fs } fails { BadArchive } {
+    if path == "" { fail nameless() }
+    if o.is_taken(path, target)? { return }
+    if target == "" { fail BadArchive { text: "the link '/$path' leads nowhere, which is not supported yet" } }
+    std.sys.Fs.symlink(target, "${o.dir}/$path") catch { e => fail not_written(e) }
+}
+
+/// Makes the files that are the same as others.
+priv fn Output.finish(mut o: Output) needs { std.sys.Fs } fails { BadArchive } {
+    for (_, (path, target)) in o.links.entries_cloned() {
+        if target == "" { continue }
+        // Every part of the way has to be a directory of this archive.
+        let at: u64 = 0
+        while at < target.len() {
+            if target.byte(at) == '/' && !o.dirs.contains(target[0..at]) {
+                let what = if o.has_file(target[0..at].clone()) { "has a non-directory parent" } else { "does not exist" }
+                fail BadArchive { text: "path '/$target' $what" }
+            }
+            at += 1
+        }
+        if o.dirs.contains(target) { fail BadArchive { text: "cannot create a hard link to a directory" } }
+        let from = "${o.dir}/$target"
+        let st = std.sys.Fs.lstat(from) catch { _ => fail BadArchive { text: "path '/$target' does not exist" } }
+        if path == "" { fail nameless() }
+        o.add_dir(above(path))?
+        if o.dirs.contains(path) || o.has_file(path) { continue }
+        let new = "${o.dir}/$path"
+        if st.kind is .Symlink {
+            let to = std.sys.Fs.read_link(from) catch { e => fail not_written(e) }
+            std.sys.Fs.symlink(to, new) catch { e => fail not_written(e) }
+        } else {
+            let _ = std.sys.Fs.copy_file(from, new) catch { e => fail not_written(e) }
+        }
+    }
+}
+
+// ---- tar ----
+
+/// What headers of their own say about the next entry.
+@derive(Default)
+priv struct Extra {
+    /// Its path and what it links to. An empty one does not count.
+    path: Option<str>
+    link: Option<str>
+    size: Option<i64>
+    time: Option<i64>
+    /// Whether the contents do not have all bytes of the file.
+    is_sparse: bool
+    /// Whether Nix has a warning about one of them.
+    is_odd: bool
+    /// Which there were.
+    seen: u64
+}
+
+priv const LONG_LINK: u64 = 4
+priv const LONG_NAME: u64 = 8
+priv const VOLUME: u64 = 16
+
+priv fn unpack_tar(mut out: Output, file: [u8]) needs { std.sys.Fs } fails { BadArchive } {
+    let feed = new_feed(file) catch { e => fail not_opened(e.why) }
+    let extra = Extra.default()
+    let is_first = true
+    // Whether the last header was one of the newer format, or can be.
+    let is_pax = false
+    loop {
+        let n = feed.fill(file, BLOCK) catch { e => fail if is_first { not_opened(e.why) } else { extra.bad(CUT_HEADER) } }
+        if n == 0 {
+            if extra.needs_entry() { fail extra.bad("Damaged tar archive (end-of-archive within a sequence of headers)") }
+            break
+        }
+        if n < BLOCK { fail if is_first { not_opened(UNKNOWN) } else { extra.bad(CUT_HEADER) } }
+        let head = feed.data[feed.at..feed.at + BLOCK].to_vec()
+        feed.at += BLOCK
+        if is_zero(head) { break }
+        if is_first && !is_tar(head) { fail not_opened(UNKNOWN) }
+        if !has_good_sum(head) { fail extra.bad("Damaged tar archive (bad header checksum)") }
+        is_first = false
+        if extra.read(mut feed, file, head)? { is_pax = extra.seen & (LONG_LINK | LONG_NAME | VOLUME) == 0; continue }
+
+        let about = std.mem.take(mut extra)
+        let is_gnu = std.bytes.starts_with(head[257..], GNU_MAGIC)
+        if is_gnu || !std.bytes.starts_with(head[257..], b"ustar") { is_pax = false }
+        let name = about.path.clone() ?? ""
+        if name == "" { name = header_path(head)? }
+        let path = clean(name)?
+        out.newest = std.num.max(out.newest, about.time ?? number(head[136..148]))
+        let size = about.size ?? number(head[124..136])
+        if size < 0 { fail bad_entry("Tar entry has negative file size") }
+        if size > MAX_FIELD { fail bad_entry("Tar entry size overflow") }
+        // The place for the parts of a sparse file is empty in other headers.
+        if about.is_sparse || (is_gnu && head[386] != 0) { fail bad_contents("sparse files are not supported yet") }
+        let kind = head[156]
+        let mode = number(head[100..108])
+        let what: i64 = match kind {
+            '3' => 0o020000
+            '4' => 0o060000
+            '5' | 'D' => DIRECTORY
+            '6' => 0o010000
+            'M' => mode & 0o170000
+            _ => REGULAR
+        }
+        // These have no contents, whatever they say. A link to a file can have them once more, but
+        // only in the newer format.
+        let body = if (kind >= '2' && kind <= '6') || (kind == '1' && !is_pax) { 0 } else { size.to_u64() }
+        // Very old programs only say with the last slash that something is a directory.
+        if what == REGULAR && name.ends_with("/") && !about.is_odd { what = DIRECTORY; body = 0 }
+        let target = about.link.clone() ?? ""
+        if target == "" && (kind == '1' || kind == '2') { target = name_of(head[157..257])? }
+        if kind == '2' {
+            out.add_link(path, target)?
+        } else if kind == '1' || about.link is .Some {
+            // Anything with a long link in front of it is one. The order is that in which Nix makes them.
+            let _ = out.links.insert(std.text.replace(path, "/", "\0"), (path, clean(target)?))
+            skip(mut feed, file, padded(body))?
+        } else if what == REGULAR {
+            copy_out(mut out, mut feed, file, path, body, mode & 0o100 != 0)?
+        } else if what == DIRECTORY {
+            if !out.is_taken(path, "")? { out.add_dir(path)? }
+            skip(mut feed, file, padded(body))?
+        } else {
+            fail BadArchive { text: "file '$name' in tarball has unsupported file type $what" }
+        }
+    }
+    out.finish()?
+}
+
+priv const REGULAR: i64 = 0o100000
+priv const DIRECTORY: i64 = 0o040000
+
+priv const GNU_MAGIC: [u8; 8] = [0x75, 0x73, 0x74, 0x61, 0x72, 0x20, 0x20, 0]
+
+/// No entry is larger than this.
+priv const MAX_FIELD: i64 = (1 << 60) - 1
+
+/// How long a name may be, and the records of the newer format together.
+priv const MAX_NAME: i64 = 1 << 20
+priv const MAX_RECORDS: i64 = 1 << 24
+
+/// What is wrong with a header. Nix has other words for it if the name is known already.
+priv fn Extra.bad(x: Extra, why: str) -> BadArchive { if x.path is .Some { bad_entry(why) } else { bad_header(why) } }
+
+/// Whether there was something that only makes sense with an entry behind it.
+priv fn Extra.needs_entry(x: Extra) -> bool { x.seen & (1 | LONG_LINK | LONG_NAME | 32) != 0 }
+
+/// Reads a header that says something about the next entry. The result is whether it is one.
+priv fn Extra.read(mut x: Extra, mut feed: Feed, file: [u8], head: [u8]) -> bool fails { BadArchive } {
+    let kind = head[156]
+    let bit: u64 = match kind { 'A' => 1, 'g' => 2, 'K' => LONG_LINK, 'L' => LONG_NAME, 'V' => VOLUME, 'x' | 'X' => 32, _ => return false }
+    let has_records = kind == 'g' || kind == 'x' || kind == 'X'
+    let is_again = x.seen & bit != 0
+    x.seen |= bit
+    if is_again {
+        if has_records { fail x.bad(if kind == 'X' { "Redundant 'X'/'x' header" } else if kind == 'x' { "Redundant 'x' header" } else { "Redundant 'g' header" }) }
+        x.is_odd = true
+    }
+    if kind == 'A' { fail x.bad("the access rights of Solaris are not supported yet") }
+    let size = number(head[124..136])
+    if size < 0 || size > MAX_FIELD {
+        fail x.bad(if has_records { "pax extension header has invalid size: $size" } else { "Special header has invalid size: $size" })
+    }
+    if size > if has_records { MAX_RECORDS } else { MAX_NAME } {
+        if has_records || kind == 'V' { fail x.bad("a header with $size bytes is not supported") }
+        skip(mut feed, file, padded(size.to_u64()))?
+        x.is_odd = true
+        return true
+    }
+    if size == 0 && has_records { fail x.bad(if kind == 'g' { "Invalid empty pax global extended header" } else { "Invalid empty pax extended header" }) }
+    let all = padded(size.to_u64())
+    if (feed.fill(file, all) catch { Broken { .. } => 0 }) < all {
+        fail x.bad(if has_records { "Truncated tar archive detected while reading pax attribute name" } else { "Truncated tar archive detected while reading metadata" })
+    }
+    let text = feed.data[feed.at..feed.at + size.to_u64()].to_vec()
+    feed.at += all
+    match kind {
+        'L' => x.path = .Some(name_of(text)?)
+        'K' => x.link = .Some(name_of(text)?)
+        'V' => {}
+        _ => x.read_records(text, kind == 'g')?
+    }
+    true
+}
+
+/// Reads records such as `27 path=some/long/name`, with their length at the start. Behind one that is
+/// none, nothing counts, and neither do the names in front of it.
+priv fn Extra.read_records(mut x: Extra, text: [u8], is_global: bool) fails { BadArchive } {
+    let path: Vec<u8> = []
+    let link: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let rest = text[at..]
+        let p: u64 = 0
+        let len: u64 = 0
+        while p < rest.len() && p < 9 && rest[p] >= '0' && rest[p] <= '9' { len = len * 10 + (rest[p] - '0').to_u64(); p += 1 }
+        let is_record = p < rest.len() && rest[p] == ' ' && p + 1 < len && len <= rest.len() && rest[p + 1] != '='
+        let cut = if is_record { std.bytes.find_byte(rest, p + 1, len, '=') } else { len }
+        if cut + 1 >= len { x.is_odd = true; return }
+        let key = std.text.from_utf8_lossy(rest[p + 1..cut])
+        let value = rest[cut + 1..len - 1]
+        if is_global {
+            // Nix does not know such a rule for all files, and does not ignore one that matters.
+            if matters(key) { fail x.bad("Unsupported pax global extended header attribute '$key'") }
+        } else {
+            match key {
+                "path" => path = value.to_vec()
+                "linkpath" => link = value.to_vec()
+                "size" => {
+                    if value.len() > 64 { fail x.bad("") }
+                    let size = digits(value, 10)
+                    if size < 0 || size == i64.MAX { fail x.bad("Tar size attribute overflow") }
+                    x.size = .Some(size)
+                }
+                "mtime" => {
+                    if value.len() > 128 { fail x.bad("Ignoring malformed pax mtime") }
+                    let time = time_of(value)
+                    if time is .Some { x.time = time } else { x.is_odd = true }
+                }
+                "uid" | "gid" if value.len() > 64 => fail x.bad("")
+                _ => if key.starts_with("GNU.sparse") || key == "SUN.holesdata" { x.is_sparse = true }
+            }
+        }
+        if rest[len - 1] != '\n' { x.is_odd = true; return }
+        at += len
+    }
+    if path.len() > 0 { x.path = .Some(name_of(path)?) }
+    if link.len() > 0 { x.link = .Some(name_of(link)?) }
+}
+
+/// What a record can say about a file.
+priv const ABOUT_FILES: [str; 25] = [
+    "atime", "ctime", "gid", "gname", "hdrcharset", "linkpath", "mtime", "path", "size", "uid", "uname", "GNU.sparse",
+    "LIBARCHIVE.creationtime", "LIBARCHIVE.symlinktype", "RHT.security.selinux", "SCHILY.acl.access", "SCHILY.acl.ace",
+    "SCHILY.acl.default", "SCHILY.dev", "SCHILY.devmajor", "SCHILY.devminor", "SCHILY.fflags", "SCHILY.ino", "SCHILY.nlink",
+    "SCHILY.realsize",
+]
+
+/// Whether Nix heeds such a record if it stands in front of a file.
+priv fn matters(key: str) -> bool {
+    for start in ["GNU.sparse.", "LIBARCHIVE.xattr.", "SCHILY.xattr."] { if key.starts_with(start) && key != start { return true } }
+    for k in ABOUT_FILES { if key == k { return true } }
+    key == "SUN.holesdata"
+}
+
+/// The seconds of a time such as `1600000000.25`.
+priv fn time_of(text: [u8]) -> Option<i64> {
+    let is_negative = text.len() > 0 && text[0] == '-'
+    let at: u64 = if is_negative { 1 } else { 0 }
+    let start = at
+    while at < text.len() && text[at] >= '0' && text[at] <= '9' { at += 1 }
+    let seconds = digits(text[start..at], 10)
+    if seconds == i64.MAX || (at < text.len() && text[at] != '.') { return .None }
+    for i in at + 1..std.num.max(text.len(), at + 1) { if text[i] < '0' || text[i] > '9' { return .None } }
+    .Some(if is_negative { -seconds } else { seconds })
+}
+
+priv const UNKNOWN: str = "Unrecognized archive format"
+priv const CUT_HEADER: str = "Truncated tar archive detected while reading next header"
+priv const CUT_DATA: str = "Truncated tar archive detected while reading data"
+
+priv fn is_zero(b: [u8]) -> bool {
+    for c in b { if c != 0 { return false } }
+    true
+}
+
+/// Whether a file starts like a tar file. Later headers do not have to be that good.
+priv fn is_tar(file: [u8]) -> bool {
+    if file.len() < BLOCK { return false }
+    let head = file[0..BLOCK]
+    let kind = head[156]
+    if kind != 0 && !((kind >= '0' && kind <= '9') || (kind >= 'A' && kind <= 'Z') || (kind >= 'a' && kind <= 'z')) { return false }
+    let fields: [(u64, u64); 7] = [(100, 108), (108, 116), (116, 124), (124, 136), (136, 148), (329, 337), (337, 345)]
+    for (from, to) in fields {
+        // Of a binary one there is nothing to see.
+        if head[from] == 0 || head[from] == 0x80 || head[from] == 0xff { continue }
+        let i = from
+        while i < to && head[i] == ' ' { i += 1 }
+        while i < to && head[i] >= '0' && head[i] <= '7' { i += 1 }
+        while i < to { if head[i] != ' ' && head[i] != 0 { return false }; i += 1 }
+    }
+    has_good_sum(head)
+}
+
+/// Whether a header is one: it has the sum of its bytes in it, where that itself counts as spaces.
+priv fn has_good_sum(head: [u8]) -> bool {
+    let said = head[148..156]
+    for c in said { if c != ' ' && c != 0 && (c < '0' || c > '7') { return false } }
+    let sum: i64 = 8 * 32
+    // Some old programs take bytes for numbers with a sign.
+    let signed: i64 = 8 * 32
+    for i in 0..BLOCK {
+        if i >= 148 && i < 156 { continue }
+        sum += head[i].to_i64()
+        signed += if head[i] < 128 { head[i].to_i64() } else { head[i].to_i64() - 256 }
+    }
+    sum == number(said) || signed == number(said)
+}
+
+/// A number in a header: octal digits, or binary with a sign if the first bit is on.
+priv fn number(field: [u8]) -> i64 {
+    if field[0] < 128 { return digits(field, 8) }
+    let is_negative = field[0] & 0x40 != 0
+    let fill: u8 = if is_negative { 0xff } else { 0 }
+    let too_far = if is_negative { i64.MIN } else { i64.MAX }
+    let out: i64 = if is_negative { -1 } else { 0 }
+    for i in 0..field.len() {
+        // The first bit does not count.
+        let c = if i > 0 { field[i] } else if is_negative { field[0] } else { field[0] & 0x7f }
+        if i + 8 < field.len() { if c != fill { return too_far }; continue }
+        if i + 8 == field.len() && (c ^ fill) & 0x80 != 0 { return too_far }
+        out = out * 256 + c.to_i64()
+    }
+    out
+}
+
+/// A number in text, behind blanks and with a sign. What comes after its digits does not count. One
+/// that is too large is the largest there is.
+priv fn digits(text: [u8], base: i64) -> i64 {
+    let i: u64 = 0
+    while i < text.len() && (text[i] == ' ' || text[i] == '\t') { i += 1 }
+    let is_negative = i < text.len() && text[i] == '-'
+    if is_negative { i += 1 }
+    let out: i64 = 0
+    while i < text.len() && text[i] >= '0' && (text[i] - '0').to_i64() < base {
+        let digit = (text[i] - '0').to_i64()
+        if out > (i64.MAX - digit) / base { return if is_negative { i64.MIN } else { i64.MAX } }
+        out = out * base + digit
+        i += 1
+    }
+    if is_negative { -out } else { out }
+}
+
+/// A name in a header. It ends with a zero, or with the field.
+priv fn name_of(field: [u8]) -> str fails { BadArchive } {
+    let end: u64 = 0
+    while end < field.len() && field[end] != 0 { end += 1 }
+    utf8(field[0..end])?
+}
+
+priv fn utf8(name: [u8]) -> str fails { BadArchive } {
+    std.text.from_utf8(name.to_vec()) catch {
+        _ => fail BadArchive { text: "the name '${std.text.from_utf8_lossy(name)}' in the archive is not UTF-8, which is not supported yet" }
+    }
+}
+
+priv fn header_path(head: [u8]) -> str fails { BadArchive } {
+    let name = name_of(head[0..100])?
+    // Only this kind of header has room for the start of a long path.
+    if !std.bytes.starts_with(head[257..], b"ustar") || std.bytes.starts_with(head[257..], b"ustar  \0") { return name }
+    let start = name_of(head[345..500])?
+    if start == "" { name } else { "$start/$name" }
+}
+
+priv fn padded(size: u64) -> u64 { (size + BLOCK - 1) / BLOCK * BLOCK }
+
+/// Up to `n` of the next bytes, but at least one: how many are there.
+priv fn Feed.part(mut f: Feed, file: [u8], n: u64) -> u64 fails { BadArchive } {
+    let there = f.fill(file, std.num.min(n, STEP)) catch { Broken { .. } => f.seen - f.at }
+    if there == 0 { fail bad_contents(CUT_DATA) }
+    std.num.min(there, n)
+}
+
+priv fn skip(mut feed: Feed, file: [u8], n: u64) fails { BadArchive } {
+    let left = n
+    while left > 0 {
+        let part = feed.part(file, left)?
+        feed.at += part
+        left -= part
+    }
+}
+
+/// Writes the next `size` bytes to a new file.
+priv fn copy_out(
+    mut out: Output, mut feed: Feed, file: [u8], path: str, size: u64, executable: bool,
+) needs { std.sys.Fs } fails { BadArchive } {
+    let .Some(at) = out.place(path)? else { return skip(mut feed, file, padded(size))? }
+    if size <= STEP {
+        let there = feed.fill(file, padded(size)) catch { Broken { .. } => feed.seen - feed.at }
+        if there < size { fail bad_contents(CUT_DATA) }
+        nix_fetchers.git_source.write_file(at, feed.data[feed.at..feed.at + size], executable) catch { e => fail not_written(e) }
+        feed.at += size
+    } else {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(at), .CreateNew, if executable { 0o755 } else { 0o644 }) catch {
+            e => fail not_written(e)
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let left = size
+        while left > 0 {
+            let part = feed.part(file, left)?
+            std.sys.Fs.write_all(fd, feed.data[feed.at..feed.at + part]) catch { e => fail not_written(e) }
+            feed.at += part
+            left -= part
+        }
+    }
+    let rest = padded(size) - size
+    let there = feed.fill(file, rest) catch { Broken { .. } => 0 }
+    if there < rest { fail bad_contents("Truncated input file (needed $rest bytes, only $there available)") }
+    feed.at += rest
+}
+
+// ---- zip ----
+
+priv fn unpack_zip(mut out: Output, file: [u8], is_named_zip: bool) needs { std.sys.Fs } fails { BadArchive } {
+    let zip = nix_fetchers.zip_reader.new(file, is_named_zip, MAX_SIZE) catch { e => fail not_unzipped(e) }
+    let data: Vec<u8> = []
+    loop {
+        let found: Option<nix_fetchers.zip_reader.Item> = zip.next(file, mut data) catch { e => fail not_unzipped(e) }
+        let .Some(item) = found else { break }
+        let path = clean(utf8(item.name)?)?
+        out.newest = std.num.max(out.newest, item.time)
+        match item.mode & nix_fetchers.zip_reader.TYPE {
+            nix_fetchers.zip_reader.DIRECTORY => if !out.is_taken(path, "")? { out.add_dir(path)? }
+            nix_fetchers.zip_reader.LINK => out.add_link(path, utf8(data)?)?
+            nix_fetchers.zip_reader.REGULAR => {
+                let .Some(at) = out.place(path)? else { continue }
+                nix_fetchers.git_source.write_file(at, data, item.mode & 0o100 != 0) catch { e => fail not_written(e) }
+            }
+            what => fail BadArchive { text: "file '${utf8(item.name)?}' in tarball has unsupported file type $what" }
+        }
+    }
+}
+
+priv fn not_unzipped(e: nix_fetchers.zip_reader.Broken) -> BadArchive {
+    match e.step { .Header => bad_header(e.why), .Named => bad_entry(e.why), .Contents => bad_contents(e.why) }
+}

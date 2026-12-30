@@ -1,0 +1,1169 @@
+namespace nix_fetchers.unpack
+
+// Tests for `unpack.blood`. The archives come from real programs, or from a script that makes what nobody should. What
+// has to come out is what Nix 2.35.6 says. Every archive is packed with zlib and in base 64.
+
+/// Unpacks an archive. Gives the time of its newest file, and the hash of the files as Nix counts them: if there is
+/// nothing but a directory at the top, that is where they start. Or what is wrong with the archive.
+priv fn unpacked(name: str, archive: str) -> str needs { std.sys.Fs, std.sys.Env } fails {
+    std.sys.IoError, nix_util.FormatError, std.compress.deflate.Error, nix_util.fs_nar.FsNarError
+} {
+    let tmp = std.r#test.TempDir.with_prefix("bnix-unpack-")?
+    defer tmp.close_quiet()
+    let file = "${tmp.path()}/$name"
+    let dir = "${tmp.path()}/files"
+    let options = std.compress.deflate.Options { max_out: 1 << 24 }
+    std.sys.Fs.write(file, std.compress.deflate.inflate_zlib(nix_util.base64.decode(archive)?, options)?)?
+    let time = unpack(file, dir, std.text.ascii_lower_str(name).ends_with(".zip")) catch { e => return e.text }
+    let top = std.sys.Fs.list(dir)?
+    if top.len() == 1 && std.sys.Fs.stat("$dir/${top[0].name}")?.kind is .Dir { dir = "$dir/${top[0].name}" }
+    "$time ${nix_util.fs_nar.hash_fs_path(dir, .SHA256)?.to_str(.SRI, true)}"
+}
+
+test "unpack: hard links" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str)] = [
+            (
+                "hard-before.tar.gz",
+                "eNqT7+ZgAAPmtxdt+ZoNeNoSz9u25k+wbz8j0yrHeOivd6D6tFWr7ih9tOtW1v83ZT17obj52mu1eX3F9csvFW3+covfUu3iK3nflNhfJqv/Pboi+bWgfP9HnVKD30v+pwWafDXY2b675v+/+D/7/te82S8i3Pvu5JNPf/u316szIIED5nKmK2s9GDQYGACLNEDi",
+                "1600000000 sha256-dw7lJna3JG7yNookNLVvWWES3kPCPQCs8imoZWE4QVA=",
+            ),
+            (
+                "hard-chain-back.tar.gz",
+                "eNqT7+ZgAAPmt1ds+Q4Z8LQlnp+jZH7C/7Nxscg6h2aX6iqvI1MYVVS2d+w5/0ijW7e2cJVoaV5wUFbp5etl34I5VX9dr+U71+35a3HnnWdVO6U2u6+OD3m76t5jyay+j77/Fp6vP+XZEzzfp+38/xqrKiaZlbdc9x5//vf9//+PmoQff/8xh+3+/6z3r2z3nbz/fNr+f49lbOoZ4OBAfQXD5Xk7pjBoMDAAADpdUfU=",
+                "path '/t/y' does not exist",
+            ),
+            (
+                "hard-chain.tar.gz",
+                "eNqT7+ZgAAPmt1ds+Q4Z8LQlnp+jZH5i/uUzMksLmDm+L3fxcWXiPKmr9H6zxakk7/g5z47GRFwJqopdk21/PCb46o8984M6HnX9zVDanj1b/1zuxVfipvazv1e0WK3cd9J+7efzkUdZP59M+fGnv32v+oF5s+xnfv+x57/+//qrCnp5Hy159/0/O/9sdc3U+lc/b9ufO/iZnQEO/rRb300pkmfQYGAAAF1VTx4=",
+                "1600000000 sha256-DWzZpJGJPmz0ifkv3ZT6DRRf0cu7gzLLUANXR1ifo04=",
+            ),
+            (
+                "hard-dir.tar.gz",
+                "eNqT7+ZgAAPmt5d9uQ4ZCLQ9jPwustPxn9rZSq15DsoVNZcvhZovMlp74ftNlRRj+ZrJz47GvMjSPH0z9/xTuWLf0Me/7JYJHBX9naHUXz0779xbw1fypvWm9xv0f11f8mV/+zP9Z8bPgtyv+v9aP+vo0X1znj30u/8/xe5x7f/M2/Xn/v5n/5xS9Ovf/MMXORkQ4MD6uDUrykUZNBgYABHnTYI=",
+                "cannot create a hard link to a directory",
+            ),
+            (
+                "hard-missing.tar.gz",
+                "eNqT7+ZgAAPmt5d9uQ458LQ9XGPrmmcw+aetv21Tn4Lt3q07Xrm5LGrdd17tcM6ng+5uAuWFF7NjnydZX9/+dF7Vxuv13hddVtebTLxd6iN+NX7NrcWC595Zz1u6Lcjuxf7o04vMDtlUt1vX/J/8u+/73+Vv/z6PcVlcbWRZ8//75f3CDEjggTS/WEmdP4MGAwMAD6hC+g==",
+                "path '/t/zz' does not exist",
+            ),
+            (
+                "hard-over.tar.gz",
+                "eNqT7+ZgAAPmt9ds+Q4Z8LQlnp9zyPzE/MtnCiYXsXB8Xx7i45rk4BU18XukTOpG1deTY+aaPBdXfb5Vb1tpbXtI0sYP/+Yv4l+082+GUn/13PxVtlGygaXFn+XWL/VLi/8mv/23/0mX2s8nU378ne9f7d9gG1qee+/x8j/pn+4fbv3D/1bi5/8d/7sqL154bCFp858BDv4dF97o5B/KoMHAAADutEu4",
+                "1600000000 sha256-wZ97jn1i1kLPOCD8NjWB/diA/vuBPg1Md5n9xBZizjs=",
+            ),
+            (
+                "hard-parent.tar.gz",
+                "eNqT7+ZgAAPmt1f28h5y4GlLvO7zkPed/TpJVR4HxuP/Wjpeca2Y0/DJrtf/+o1L6rvZC8XFr92KEk+Ovb8yYtuse/+D+zy3/OxX+7Tj+89lu1xXx185/ObeY9FXIa/b/3yeUa8ZarLLX639/P+aW9VMb1a2Z++w+P5j3//Hf7en+JrkFs7h2/efAQEe/LdlDDuyMoRBg4EBAD0SSWY=",
+                "1600000000 sha256-fveu5DyAc6owIjv8RuMrUqC4aQ5C30S65GOT+DyWmyQ=",
+            ),
+            (
+                "hard-size-later.tar",
+                "eNrtlbEOAiEMhjv7FLyBFCidHPRN0JjccmoUEx5fcrkJ4whe0n5LSZeS/PnaDP2xFSZaaqWtyxs9Ow649iNGB4YG/A3er5yedSTI5JHKkPxjCL/zR2rzj7VliubfHfTmcp/n6y0fyg4UaeR92sD+d63/nhmMVf+7c1Tphfs//f/+f/nPFi0YHLGchPs/qf/C/T9v0P96/0nv/whO6r+iKIpIPvttSNg=",
+                "1600000000 sha256-+hoo+fi34/Wb4l8ap2kqX3VjpFuny06EjoysUx1Pqck=",
+            ),
+            (
+                "hard-size-mixed-2.tar",
+                "eNrtlk0KwjAQhbP2FHOCptP8rQR1ay9RRVSkrWiEHt9Q3FhxmbSQ920mzGYCjzfzvIhPGXDGjDUwreOblauc5k/fsq0EmQR/E6+nbx5hpMiTezMk0d9q/V9/NlP9bWjRAP2jw4qOfdueOr8eVgLkhpfNAvZ/NfW/ck5QCf9HZwvTZ00hC7mp++5cX7vbXPe/1N/+5zES0D6Z/4mw/0Ge+l/mz/+/91+HlUCM+59A/8MS9VfOIP+lYIf8BwAAWfIG5dlYwA==",
+                "1600000000 sha256-+hoo+fi34/Wb4l8ap2kqX3VjpFuny06EjoysUx1Pqck=",
+            ),
+            (
+                "hard-size-mixed.tar",
+                "eNrtlk0KAjEMRrP2FLnB9D8rF3qTKjJuRkUr9PiWYVZFl62F5G1Ssmnh46VJ0B5VIO/XWqjretaWDDm99YMOBtB3eBu8Xyk+y5XAk0fMXfIPzv3OX/s6/1BamCX/5miL5/uyXG5pn3cgcCNNcYD5b2r/LRGgEv+bcxDpmfs//////+K/Mz39R+Sa/yz+M/f/OqL/5BWg7rGcMPc/Tach5z952f96cJT5LwiCwJIPzXpV8g==",
+                "1600000000 sha256-Rb/9j0b1/TckIH23qD3BrJ9VG8fnOwe9LGY9S7AU7HE=",
+            ),
+            (
+                "hard-size-pax.tar",
+                "eNrt1rEOgjAUheHOPgVPQHtLSycT3Rx9hUZJXNAEMSE+vYSYGIhxgxD7f0tJF4bDuZdWq9mZXvB+OHvTc3iWItjg5H1fWicq82oBj3sbm/6VKk25zvXuGLtDFc9VM1/+X3L/5C9+9C0YMVb6/Dvyn50U2elW19W13XYbhdS0Oi4y/0vnfsx/O53/RXAqM/R/dntKn3j/L6vo/2j/mzL4oDJZYjjRfyTd/+ca97+znv2/BH76AQAAAAAAAAAAgP/xAlOMTAk=",
+                "1600000000 sha256-sIq/3ARVG37Uno2LEm4QnyX9pGuZRbk7g0F5KyEOQKc=",
+            ),
+            (
+                "hard-size-ustar.tar",
+                "eNrt1DEOgCAMBdDOnoIbQIHSWW+ik7Pi/W2IE5sDhIS+pYQFkp/+DO05wURlinqWMwb2HPG7T5g8GOrwN3juvF/yJMwp232A/H2df2AG4zT/5tYF1MSyPbvsf4rxx/6zQwcGe5TT9P1/DJi/9D9p//ewaf8rpdSUXoH2NlE=",
+                "1600000000 sha256-+hoo+fi34/Wb4l8ap2kqX3VjpFuny06EjoysUx1Pqck=",
+            ),
+            (
+                "hard-size.tar",
+                "eNrt1TsOwjAQRdGpWcXswH9PzVLSUQcjIVaPFVGgFHSxgnxPM9bI3ZOfm5PD+c5K2Wa3n9s5JIuWw2dfow+iRQZ43NuyqsqkmluG5F9z/pF/3OefUhb15H+460UwseZup3j/339Bv23BRMOIcpq+/1+n7P9a6P8RnvQ/AAAAAAAAAAAAAAB/7w3qMzYx",
+                "1600000000 sha256-sIq/3ARVG37Uno2LEm4QnyX9pGuZRbk7g0F5KyEOQKc=",
+            ),
+            (
+                "hard-through.tar.gz",
+                "eNqT7+ZgAAPmt1ds+Q4Z8LQlnp9zyPxEvXHxlKIWoSVy+xcmnWKYrLni/WaLU0ne8988OzLnfZZm9dtju/Y7r9r47MOv+Yv4Fx2tM5l4fO/Z7lfmUX8XPUv7LHc+YPmc+0/kj/8JPrXoXo2RZe2/66cvCj/wOHv3THXNvf8f/11/sTrjxfGTa48dnlvzn5EBDg78v83gqKo6m0GDgQEAK+BPug==",
+                "path '/t/a/x' has a non-directory parent",
+            ),
+            (
+                "hard.tar.gz",
+                "eNqT7+ZgAAPmt1ds+Q4Z8LQlnp+jZH6i3rh4ShGL0Dv/jhm7FijtdH1SO80lMudl9901K4pjT1bOuftNplzeW+Pk/vvTH+yZseb+rBOLt33NOyO4tC5w8+qq3vM/23P/GYoZ+u01nmn3//XTN3wFy9LyX5nGOe9dsiX9//QnR34oT7v85PP9nND1H13/3fz+V/7LZfX66Oay3r8/p/9jPvbndf25k5/ZGWDgg/0896fdHQwaDAwAEhdbMw==",
+                "1600000000 sha256-vwRLqubsckbCe5DPzSrPLxbVW51Q+A5GrNJTyfurJOM=",
+            ),
+        ]
+        for (name, archive, want) in cases { assert "$name: ${unpacked(name, archive)?}" == "$name: $want" }
+    }
+}
+
+test "unpack: several entries with the same name" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str)] = [
+            (
+                "dup-dir-children-file.tar.gz",
+                "eNqT7+ZgAAPmt1d9uQ4rCLQ9jPwucu9Ava3/ugtRJz5mO4Xrlij2aJ78nSNibmxwJn3zonOlps//vrE7//ddMq/pz+/VnOe6T/5a22kjn7tT2njxFfusayuv32iLCvpl+P+D6X+Zoy/K1abP/19lvYtZZuVN17/sEif+i5z4r7nt5/pTpmyf9lt8quf69P/Wr3+rr0vc+C8h/Nu+Of0/IwMU+D1l3f5HYz2DBgMDAKuzUvs=",
+                "1600000000 sha256-34m1BPmXe/+FoG3MJ5eyP7bg92ATkSoedF5Juu6bJa4=",
+            ),
+            (
+                "dup-dir-file.tar.gz",
+                "eNqT7+ZgAAPmt9fOch424GlLnGvdav5hvsz5yaJR7EZ1dy8EM7WyTWH5ZCcuGa8iIL+i0lB8V9SpoN2lsfcMr4eY1v1vF1m0I8l+1okvWY8v71SOig38fHDP8fSVza/6/y4/+89bLN1+5p26/58fv+EsWPbM/bOc9af5myf9V3b5VJ9t+/+Z+IO+3/7C3+UZ4ODPU95lek8dGDQYGAA530Z7",
+                "1600000000 sha256-34m1BPmXe/+FoG3MJ5eyP7bg92ATkSoedF5Juu6bJa4=",
+            ),
+            (
+                "dup-dir-link.tar.gz",
+                "eNqT7+ZgAAPmt1cduZgMeVofrrF1zb9gNtnvvHH4BS65+1Y7ihwcPdzn/L+9pGTygeYlroXTd0Wditp9fde+zyFbo+r+nZ+1qeWR/awTXy9NK+ZQjvq7SGxydb/7is03Z/8pnVw/U+WHv1r7+f9lt6qZ3qw8evQvU83G/743/zt/+XO3uube/9t/NnteEGR/8OAnMwMc/Dss+z3rtgqDBgMDAEG2Ttc=",
+                "1600000000 sha256-j7GYtUgXdeY796ENynNIx8hsEg4TGFKBiZ2bnxALg4k=",
+            ),
+            (
+                "dup-dir.tar.gz",
+                "eNqT7+ZgAAPmt1es+ZoNBFwvrtzM9f5A/R65TSwSKtP4HVdqBLlIORT4J58+2/PlyfK4M62hq0utw38X7z5+J0j74+97SwWOhv6+6rIs8PfBncpusRN/3as5pn5l3RT5n8tr/1mKFx6sMa6s+ff59RveArWl/+X//r+6/2z6n6v/p/6zZ/rLzwAH3zcwhBmo6jBoMDAAACe+RNM=",
+                "1600000000 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "dup-emptydir-file.tar.gz",
+                "eNqT7+ZgAAPmt1d9uQ4rCLQ9jHwucu/AfsN56uEZOl9+bF24WmQXRw/n2985IubGHw6mf07SK9k65e2bb8/L+ncuW/Xxr91ygaOiv6+6vMuOzjvXK1Hqepb9s+T6gPSr+j+X9//xFkvfP/NP7b/+l294C5Y9E/8s/8Dhf/ai/+0vfs4+b3Hhv6X2X3unJf8ZGWDggboNY1ToiiwGDQYGANnyS3o=",
+                "1600000000 sha256-34m1BPmXe/+FoG3MJ5eyP7bg92ATkSoedF5Juu6bJa4=",
+            ),
+            (
+                "dup-file-link.tar.gz",
+                "eNqT7+ZgAAPmt1cO8h5W4GlNnG/NKt1wsKVyk5P30r77KqdWerzlFDL9X85YuHGpetzXS7ERU+ZsL/5YmVfuqyp2+W9tl+PRp/9Wd9rIl+6zNk+6Ihkqv+t8hPPcM/ueyM/+Uyx0vd54Z82/9bcvSj/wuHr+bvqff/99/8+etcNiEYPev//nJ9Zf/q8p+de+6dJ/Bjj4IH7v1kyr3QwaDAwAQXBLwA==",
+                "1600000000 sha256-34m1BPmXe/+FoG3MJ5eyP7bg92ATkSoedF5Juu6bJa4=",
+            ),
+            (
+                "dup-first-again.tar.gz",
+                "eNqT7+ZgAAPmt9cduZoNBFofRn4X2dl4MiXp3GPRWyJVf5ZdmtrqxL3Y6V++cOHkxuOTN/o+0ivbOuXrm23Pf80pupr18m/dtRkqIv8vurzbvi3G+cbjVcZZlx/VHde+cvON979dZ+3TJwvcVZ/88HN9TN88BvdF/5O/x7/8f+Hcxf/9f88Hvd//7iOjxJ7/tvXf7Rvsv9UHf6tngIEH6f4sjyPvMWgwMAAAM9NWLA==",
+                "1600000000 sha256-ZL+q/SvEuNvGYcRYhn9VIaBrleJUIFuRnMehSh3TUrc=",
+            ),
+            (
+                "dup-first-file.tar.gz",
+                "eNqT7+ZgAAPmt5dt+Q4Z8LQlnp+jZH5i/uU5y2UYm648Ng/xkZXQsnT9UivmHpnzcvNs8eKFq5fmbL19/a1ssW/o4+f1Xopd2t8Wd+6Zl1tnYb7oqn5Wndn9Buaf2Ur/Fav+PbO9t9BvVfwn/99/isMKD9YY7az597HsG4tF8Ofyz3Lt7/YX/FfWuWPPAAd/WkXZL3f4MGgwMAAA+VdEmA==",
+                "1600000000 sha256-JsU+xc1F5xi1AM8KJU3CaW2KxQgHDSXrgYbRYYhRRJU=",
+            ),
+            (
+                "dup-link-file.tar.gz",
+                "eNqT7+ZgAAPmt9ccuZgVeVofrqnmyl9w0WJe+roLUS8+Zrevs7rg6pi+4v/2zh2eCjYbq17qmag+X2s2v9Q6W2vjjH3vp0uExLyzn3Xib9j11cXKUXMDvy6s7r8eJL5Z/3f/7r/PVdb9TzH6+09++mL1AxNXxe/+/kPxv6bkT3nHk/+vnJv4/+7/81ue2vdVMKidt2eAgYb/H1l858x6zKDBwAAAIsJNWQ==",
+                "1600000000 sha256-34m1BPmXe/+FoG3MJ5eyP7bg92ATkSoedF5Juu6bJa4=",
+            ),
+            (
+                "dup-link-same.tar.gz",
+                "eNqT7+ZgAAPmt1d9uZgMedoerrF1zb9w3+e8sdzBlQ8+yrKH82lwvOyone/rbc5ZsyQz7kxraOjdc1df77ybvG7ltB8184M6Hl3ZZzrx9aVn3cW2Xn8XPWuu7HVfEayZ/8l/9x/T7s3vfdrO/y+z2sUss/LnzT3Hnv+8//e/qljhyuPsBj/+TP7/4uf8s9k1G/8Xh32r539TzwADD+rvMP7X5m9k0GBgAAAdIlG+",
+                "1600000000 sha256-WqZUAbFRVxLPFt99b9kbX9Xspm8ZQAfj8lOv3toc6WE=",
+            ),
+            (
+                "dup.tar.gz",
+                "eNqT7+ZgAAPmt9d8uZoNBNoeRlZ33VH4/8wmbmHvhcfXvcKjYkTUuirn+zqZGX/46LhKtDQvsCju/NFvMe/tpgVM+r+v/2ClYWS96cSfkcvbDXXdYgO3+tUeU79iuLT5z2G9/zJHX+Sr3X3+X+rcPYb0VWVB8z+6/0/2+bKf1f//7mur/h//v1/+r/6X/a0O/xkZoKDhdgVzzqbCbAYNBgYAHqxKmA==",
+                "1600000000 sha256-9cnWojcWweqU9OATXxZUZ/Y9+dvVn5mUR9B7FNa5SRo=",
+            ),
+        ]
+        for (name, archive, want) in cases { assert "$name: ${unpacked(name, archive)?}" == "$name: $want" }
+    }
+}
+
+test "unpack: bzip2, and more than fits into memory at once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str)] = [
+            (
+                "bz2-bad.tar.bz2",
+                "eNoB8wAM/0JaaDkxQVkmU1l8oessAAFKW4DLsGgB/4ABzHZt30AMiDAA+M2GUgDQACMIwADQj1FTyYU0ABpoZAD1AEUkJNMGptDTQaDUwAPm+3tTdEoytb+UjBSQoSlLAgNAwANd4sn0E05VVVVVVVVVVdKL6zqpCJGXnVSvVaFs99f85X+xFsiiHA4xqgAHOPEuu5Sm/kSiBshoB0WQLe8KrIct4Y5tJ4NMiwRFgK9yIyOVEjCQsnPYMDbgaapUiKqBc68G20RvPGiPutpbGi6Uhbp8l0m8lzhDhKB2ISeYvFLDl0NDdQCkB6IfEA+i7kinChIPlD1lgHfpaMk=",
+                "Failed to open archive (bzip decompression failed)",
+            ),
+            (
+                "bz2-cut.tar.bz2",
+                "eNoBlgBp/0JaaDkxQVkmU1l8oessAAFKW4DLsGgB/4ABzHZt30AMiDAA+M2GUgDQACMIwADQj1FTyYU0ABpoZAD1AEUkJNMGptDTQaDUwAPm+3tTdEoytb+UjBSQoSlLAgNAwANd4sn0E05DGQW8VwFTZNKL6zqpCJGXnVSvVaFs99f85X+xFsiiHA4xqgAHOPEuu5Sm/kSiBshoBzJBQLw=",
+                "Failed to open archive (truncated bzip2 input)",
+            ),
+            (
+                "bz2-large.tar.bz2",
+                "eNrllH1MU1cYxk/rrdAboAV6N/y+MqRwcRuUgqBztlWxjBaL9MJQggVEUNGAUccc6m21gg4inxMZYmsbdqkw1A6/olKoCsjHChHnpsswkqAJc4hu08nojlTdMtHs/92/Tm7O+77Pc35PXsnKDEGQOME3NiGmMvshY2/JTaqNEgF7P5ikAjMBAgJB5+w5/BrNOp0tQ5HRo2tzZZZHflUeuq90KjuvvCasgqqP71V7NMzWIrKh1J6jRVVXniRu2Tb29J6CCFogdCYED7tpbNrZ9KRpJNMw9Xzq3Dsf6ZRbW93CTKyIrhNKtCB0w1Uam7VfHQMrQubdz1lzMFygGL3MWnNInrbwxPFrrJ3TcYadophLRC5In6IlHTdhA5jkgoaOt5HoJUxiZinqxcqALBIdQ/WJLEVNiuakrObkbk4KxWxy4wK7RcTwxicz1x8Vpha9qGiAXYYwSSM86UzYKCY5DbuMoPrFjtcIKstuBXyOM9jVj4Ni7iRGiDLwUBuhzUH1Sc3KgLuENgXVJ2joOFh8htDuYim+Fiv9K3R1pf51F7ONQxSfg4BFw1wgzWdQlSYvGVR8HiqG1x9hkhMsRR3soiDRW5ikCf7GTbxORVxk2fXkLyr2UTOiJGDWY2fgswRY5KSL72Y4FBq8QWhzUf3HcKjKhNGEdhOqXw27QEtr/QJ8rm7wfhrM6ffMUwPOKAI8vIHK17TXM/yl1YuwkKEMCCTRa+NuG/pNGHQUzMNK0kJK7mDvcl2ExymnMSZgu4NAT3Ixuwoqg91/g3PgeC6JwuvrUf0q+HuYRKGjQ/vRdkFlF9uOZTmtsIkm2RkAyae82Cb9nm5YAa9/5njffEK7FtWvhE8MBT8mtNCRzEH4hpdbBbLU+J8Iq8ZBnX1B2HxYsqOCmTX8D8J0cjAUPDIxpJ0wHRo61gF4eWZmCGN13iuAP4WCVRNDYrwArLPe0IEG656/AdOFXgMvKxy2nwm+O56MZ55zNbTCQViWNj3bwra2vEKYSccfJ9E/3kT4/ap1C3C2tXkiwnDWDjhf/DrCRSt/NfUjg9ozrsUI4IyJAJ9iDADRbuBimcNrr+l1BTabH4Dfilr+PZrqKfqhcOHy2kiXgFUMJxQ3p6QcEFx0vs3y/H7GASLnw5GR3mOGBUEtjUa0cMQqUcfkJYX4CkvKDGZzlU65zRrvFp7VESmim0X0QJ9Np0xuL1HHXNIpMxVEcPipTzb9curnH3PTn/w/89Oy7DFCnaU3WrYAHOwaBgwB4AAm8AJxszFXd5eCq9ur9WJDxG5ciJIyBNjebszoXn7Mo3pYXpoYK1Sjl//sus7isuTzB7VSIrhPSsy73VSO09a5p2tZERceNEuJ0CtSQvCd3KgxJOD0I2mtcwlw1jt1pidtrW9yaPh8qHMRFT1zwiX1PIavXVJRBcpvRIG9La9ZUs9jiE8YYSF/lLTMiBK/YUnBUwWhzXg1wgdVqvkq97eK3rykOse3ev2/llRHR/E5FdLZdGuylAIa4GQHwJMLHgBcTLFUoXr5FACYha4w/jyT7J1YedAU4/Yv7/uHATO/DjG2eWSuNaCHI9U+gw3RR9q+TcRubnTd711gthz1az2ldV9W3bTUPeKD3PQjzHyDR76h+9ywcemUzb3FvJyBGF5mDC97683fc0//ZJ868/Kt4miez3ukrE/0F5Xq7YY=",
+                "1600000000 sha256-eQHInlBJ8Wd5rJ7SqBL6yPpqbKvg6Fr54QFKC9uuoxQ=",
+            ),
+            (
+                "bz2-multi.tar.bz2",
+                "eNoBYQGe/kJaaDkxQVkmU1mPM0dGAACpW5DLkGgB/4ABzHJt3kAABAyIMAC5rDVABoyBiAZAAyCVU03kgIMAExNMAmBVU9ITUaeRMNI9Q2TUbICfmWEWam6vzE0WPUKSA36OFEp4isUmvhbKooCCbX/WGRSW+MsWa6E/o9j3gTTfZfhhj5AFZ2cBq1AoWkIGNg24L3CgYqCI0XOjv1FkRcUUogcZ7yX10fPPp8aM5+vVLSci8qzio9BQPjMbIOWNcMEgD8XckU4UJCPM0dGAQlpoOTFBWSZTWcZumucAAADfgMmwQAD/gAQAAMB0IN8ABAggAJINqSMmQEDAT1PKCSQ1JpsjUxGE00adPp3LqkywENOFogHGQA9CsCYpYNgQ7KIAMgak1woraRwnsEIoaatagiyvcPLVUjXXYg0SDh7YJpJiUojvA0WtEpm1aKf6sBxQeXKpSU7FUfiJH8XckU4UJDGbprnAE2mUMA==",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "bz2-trailing.tar.bz2",
+                "eNoB9wAI/0JaaDkxQVkmU1l8oessAAFKW4DLsGgB/4ABzHZt30AMiDAA+M2GUgDQACMIwADQj1FTyYU0ABpoZAD1AEUkJNMGptDTQaDUwAPm+3tTdEoytb+UjBSQoSlLAgNAwANd4sn0E05DGQW8VwFTZNKL6zqpCJGXnVSvVaFs99f85X+xFsiiHA4xqgAHOPEuu5Sm/kSiBshoB0WQLe8KrIct4Y5tJ4NMiwRFgK9yIyOVEjCQsnPYMDbgaapUiKqBc68G20RvPGiPutpbGi6Uhbp8l0m8lzhDhKB2ISeYvFLDl0NDdQCkB6IfEA+i7kinChIPlD1lgG1vcmXZGGoA",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "large-cut.tar",
+                "eNrt0bERgzAQRUGVog5AnITscmjBxv2bYRwxTiFhf3I7l751SKdv3NZb2++2491dok+9lt9/nsaScksX7PNel1fO6aZbh+WS/nOt//qXiBqxxT70j1ZTHvU/v02Zora5P55ERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERER0N30BgFXSDA==",
+                "cannot read file from tarball: Truncated tar archive detected while reading data",
+            ),
+            (
+                "large.tar.gz",
+                "eNrt2dsrQwEAx/HhxR6ILFJzTUkit1xyCUcJMUmm3MqSSEjTpgm5JR4U4mFqUW7lEpm9mCmFWJ0R44xt1nGZu3J3ypEH/gbp9+n7X3y9euw532ztbvRJle0hvBbLtKz7OFE0WtErOnLRRuvoqC55uqTN9eq1xpQaGf4gPdntWLsuqOcfUAZyP+BgZHBRLSAUyfw1bvzddmNPaOHimFxAsblbNYwgZmj4aEHCkCLuvIqlJf2dhetTKyvOAAAAAAAAAAAAAAB/xY5GqAsPMjIWzY5qPEdPGUi9U84sEVQhU9R5EnFlql4mzFy6fPWpKT5eVd6ztOBeU2UyN18aWff3Tm9fAAAA+OdGy5VihcX6keexUb/UpF0I6xi4zs4wmCZeyOSb31EeMZSYAilPxgQPebY9YcPLvOVRq5NJF/O1Ns9uzbK2fKq7VVr96DjH9WvvAgAA+NeCA63bM89ixn1q72KZ3G0YNOjEROzp+eFrUZbPuH/wiWqa5tNCM1vybtfnl/aTWu2Qtzl2xnnL5HwBWeky6g==",
+                "1600000000 sha256-eQHInlBJ8Wd5rJ7SqBL6yPpqbKvg6Fr54QFKC9uuoxQ=",
+            ),
+        ]
+        for (name, archive, want) in cases { assert "$name: ${unpacked(name, archive)?}" == "$name: $want" }
+    }
+}
+
+test "unpack: archives that are empty, broken or none" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str)] = [
+            (
+                "bad-gz.tar.gz",
+                "eNqT7+ZgAAPmt9fPczU5CLAVnLc96vb9Tul/237vxkkZL6Rs69aFtLQvSTK58b48cM+ZQ8fP9O2zXM5paPcfL5D/qfi/5v36eRvcOK5qfFWrNz55P2uh8DHO819EKv8d3bhq1tlbyxu2tvzL/111X7TENO35/hPL/uavcfqvn7jdNzZyeWyjpMDSC/9DI+drZJ+5/3/yX/+CzJxDRq+OqnTs+e/8L/a9x39Gu/v/105h+v1fSO6n9SGpz3//F/2frfNkvc63/64Wd34Hcv+tzzzF/JT1w9E/12U+yzPAwAN1844v1rIMGgwMAOnzj9g=",
+                "Failed to open archive (gzip decompression failed)",
+            ),
+            (
+                "bad-sum-first.tar",
+                "eNrt1k0KwjAQBeC49RQR9+Y/OU+DQoullSYVj28tLiSLgkhSoe/bpHT7eDMT+xsjO5IVnzhj5neSvvO3UE46Ld7/rdGcUEMKGEOsBkrJRsUp/+oUHzFz/lbrhfxtkr8zwhDKkX929aVt+z2BDfd/GLtTqFec/0Km/bdOo/8lHA/MNx0LNWbAZvvfNt019/23vP+T+09wZR2hMvdhgv7P+YfRs/+6/51SAvd/yfz9qv3/2P9WvvLXDvd/ER57f/P7/943Z5a5/1/Of8Mx/wEAAAAAAAAAAAB+8gQcKXI/",
+                "Failed to open archive (Unrecognized archive format)",
+            ),
+            (
+                "bad-sum.tar",
+                "eNrt1r0KgzAUBeDMfYqU7uY/eR5DC0pFi8bSx6+VDiWDICVxyPmWiOvh3HvD8GAkMb5wxqzvIn7Xb6GcdFp8/1ujOaGGZDBPoR4pJYUKS/41C6+QOH+r9Ub+NsrfGWEI5cg/uebWdcOJQMH9H+e+mpoD57+Qcf+t0+h/Dpcz823PpgYzoNj+d21/T33/be//6P4TXFlHqKyrtIcJ+r/mP82epc5/3/3vlBK4/3Pm7w/t/8/+t/KTv3a4/7Pw2PvF7//n0F5Z4v7vnP+GY/4DAAAAAAAAAAAA/OUNGilyPw==",
+                "cannot get archive member name: Damaged tar archive (bad header checksum)",
+            ),
+            (
+                "cut-data.tar",
+                "eNrt0c0NgCAMhuGO0g2g0B8dhxUU95cQTxqPEBP7Xfqk17cGGL7YZiL9tt1vN2VLxnT9NUUCFJiwY69lQ4SfroYypb8yv/QnUnr0z5wBo/cf34ZSZlFbVpfL5XK5XF/XCXbOrz0=",
+                "cannot read file from tarball: Truncated tar archive detected while reading data",
+            ),
+            (
+                "cut-gz.tar.gz",
+                "eNqT7+ZgAAEm5jfXHLNaDEQaHq6p7rrjkLwosz/5tvAZiwuPzTtme5U3i736nn/P3cz4Q8WDS62HX0eXyly/eev8Vc3rC6dt2evvPN9J5jCn7bvTNd2GMVuWzva/+T/kVP5vf8vpc25vKv99Pplz4/b/j8snt8UcW7lvn+AoGAWjYBSMglEwCkbBKBgFo2AUjIJRMApGwSgYBaNgFIyCUTBYwMX94ReMde/+frj/4vZlQddu3jp/TSBonbNuZvX8Ijlnm9Tt/b+N7iftefVvf9ydA1vf/3/s/35/zr379S/v/pf82aagNApGwSgYBaNgFIyCYQ4WpW8tmf/wxa8w2eOl2+rObDJqnfI6wPvWveXfzju9gU+Um0x3cBkFLl/u2snODuBwZhTxfSty88AKx+cbCxi/itdXN0fc7GqqyPvMt55TpaVjFIyCAQMAkaK1fw==",
+                "cannot read file from tarball: Truncated tar archive detected while reading data",
+            ),
+            (
+                "cut-head.tar",
+                "eNoryS/QZ6AxMAACc1NTMA0E6DSYbWhsbmRuYggVNzM1MWBQMGWgAygtLkksUlBgGKGgBBj/iXolFSU0jn8zExM88W+GFv/mpoamDAoGo/FPc5CRmpOTz0VbOwCN0B9t",
+                "cannot read file from tarball: Truncated input file (needed 506 bytes, only 94 available)",
+            ),
+            ("gzzero.tar.gz", "eNqT7+ZgAANmZgYYAAANoAC5", "0 sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo="),
+            (
+                "long-text.tar.gz",
+                "eNrLyy9RSMxTSCxKzsgsS9VRSCotUcjJz0tPLVIoyQBJKCTl5Cdnc+WNqhtVN6puVN2oulF1o+oGrToAbiq8UQ==",
+                "Failed to open archive (Unrecognized archive format)",
+            ),
+            (
+                "members.tar.gz",
+                "eNqT7+ZgAANm7ZP6F9IXGBowMBUHBxvwsrwwmZGbkZOXkpfEIWpubGqYEGCwdOthhwVbdqhs9HBslAvjdQtg6vnvsndSl5DULcauEGNhYZuP+W1i/58ta1vGw8VmUiIs0zPhBzvDkqd5Ci+YGRjk4Xa9vRrL3WQgwvYg9ru22N3d/Nvn3l8sotHZJn/x/HnPQE8lkcknvu+ceabb2GLPc4NvcWUaXVnGH4X/xUXPdbk7NXBy62rF6pS3Bd+OLZ/iZSw6WW1x3vcnJwz0Dtu+XJh9a8mzms6g/RnbRTPjutQO80Sozv+vpN+vmP0jwDp52ef79fufxJ+8IfjYqvOWt/Sn1JyvP7//zd8V0rLG0Pr/8b/TRY53FUp/Cix/8f/Cf5OE3p9/7N/WL6/9zxv55r/qkhu/Vz/7XL/uU+0J1g8H/2wX+izPAAMPtMPNzWzkJVQYGAAljpbX",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "no-end-blocks.tar",
+                "eNrtlrsKwzAMRT33K1y6109Z3xPTQkJDUmKn9PObhg7FQyCDncE6i4zXw5VuHJ+CZUYuIMA6F9K5vpVBjVb9/h1YyTiwAswhNhPnrFLi4r+5xnfM7N9Zu+HfJf4RFDAuyX922nvfjydGVJz/aR6uoT1w/yud5t+hpfyX4HIWvhtEaGkHVJv/vhseufvf9v1P+p+SxiHjOncxofyv/sPsRW7/+/o/GqOo/5f07w/N/9/9d/rr3yL1/yJ4uvvV3//X2N1E5vzv3P8gaf8X4QOWPHI+",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "no-end.tar",
+                "eNrtlrsKwzAMRT33K1y6109Z3xPTQkJDUmKn9PObhg7FQyCDncE6i4zXw5VuHJ+CZUYuIMA6F9K5vpVBjVb9/h1YyTiwAswhNhPnrFLi4r+5xnfM7N9Zu+HfJf4RFDAuyX922nvfjydGVJz/aR6uoT1w/yud5t+hpfyX4HIWvhtEaGkHVJv/vhseufvf9v1P+p+SxiHjOncxofyv/sPsRW7/+/o/GqOo/5f07w/N/9/9d/rr3yL1/yJ4uvvV3//X2N1E5vzv3P8gC+//D+Orcj4=",
+                "cannot get archive member name: Truncated tar archive detected while reading next header",
+            ),
+            (
+                "none.tar",
+                "eNrtwQENAAAAwqD3T20ON6AAAAAAAAAAAACANwMoAAAB",
+                "0 sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo=",
+            ),
+            (
+                "none.tar.gz",
+                "eNqT7+ZgAAPmtwcZeYH0oQXf/XP5zBcwwECDOfOse7LqDBoMDADT1wkK",
+                "0 sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo=",
+            ),
+            (
+                "text-gz.tar.gz",
+                "eNqT7+ZgAAPm06f1Az3OBHvoeJ07oeP9lIlBZO32TfxAGQCm2woe",
+                "Failed to open archive (Unrecognized archive format)",
+            ),
+            (
+                "text.tar.gz",
+                "eNrLyy9RSMxTSCxKzsgsS+UCACvoBU0=",
+                "Failed to open archive (Unrecognized archive format)",
+            ),
+            (
+                "trailing.tar",
+                "eNrt1r1ugzAUhmHPvQpX3WMb/HM9WI0CKoIKTNTLL0UZIoZIUWVn4H2WD7F+Oj4njd9KZKZXwbktV/vcvk0dqmDN7b93VgvpRAHLnJpJSnFQae2/OaWflLl/b+2D/v2u/+CME1LTf3btue/HN4EDz/+0DKe5feH7b6r9/Ptgmf8SPt5V7AY1t7wBh53/vhu+ct9/j/f/7v4zuvZByCr3YcL8b/3PS1S5+3/u/g91bbj/S/YfXzr/d/vfV3/928D9X0Rk7x9+/1/H7lNlnv8n33+nef8BAAAAAAAA4F8uzRSby5kgCIIoFL92JZ9k",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "trailing.tar.gz",
+                "eNoBFgHp/h+LCAAAAAAAAAPt188KgkAQBnDPPcVG99x1/z2PS4GSaOgaPX6uVISHpGI02O93UbzMwsfMjr45pwkxPrBaj8/B9Dm+C2kzq8T9u9GKJ0xTHyzoO5+3jC1R6h/5If9876+esEYI1Sj1Jn8zyd9qoRPGCc/0FHn+xbGqms3ap4C1hP5v+3rfFXQ1Zue/yKb9b6xC/y9ht01dWaddgRkQpdD/VVmfKGvM3/+T/U9waWzCMurFJIi8/0P+Xe9I/wE+3/+tlAL7/xIe+TvCGvP9/3L/myzkryz2/0U43PtRC/1/acoD5QXwxfzXHPMfAAAAAAAAAAAA4Cc3iPQ7HQAoAABnYXJiYWdlIGJlaGluZCB0aGUgZW5kb5KJvA==",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            ("zero", "eNoDAAAAAAE=", "0 sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo="),
+            ("zero.tar.gz", "eNoDAAAAAAE=", "0 sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo="),
+        ]
+        for (name, archive, want) in cases { assert "$name: ${unpacked(name, archive)?}" == "$name: $want" }
+    }
+}
+
+test "unpack: archives that were cut off or changed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str)] = [
+            (
+                "damaged-one-bad-end.tar.bz2",
+                "eNoBgQB+/0JaaDExQVkmU1k3eacLAACT+4DJkAAQQAD/gAADYkSeAAQIIAB0EpAhiAMRppoJJQ09Rpo0AAPtbYzuIJARcEiAyQhpTeIQJYuUiEMLxcSossMcQUCJEnTECTkwGEaCshtGjYbsm8fiQFoS1K39sVLlnXLkRED8XckU4UNA3eacLEwnM0w=",
+                "Failed to open archive (bzip decompression failed)",
+            ),
+            (
+                "damaged-one-bad-end.tar.gz",
+                "eNqT7+ZgAAEm5rcXrbkaDARcL66MdS1LEPoc6c910EnA5F08Z5jmGyGB95n3DN6eXWyyPP/i703bq07nLstYbHzePiLXpfLlA5uiW1MnzT+V/OqSvcX3S/ZX/qovd838Zb79zOtdvEwMSOBBs16pwvEkBg0GBgADzzGm",
+                "1600000000 sha256-lYm+o5HTptO6iNGG6L41EMhGGyh2L9gt5P7stJH8gqI=",
+            ),
+            (
+                "damaged-one-bad-end.tar.zst",
+                "eNrT2Kr/lyUilpnhCHOJPoMBEJibmgJJBkNjcyNzE0MDAzMjA0MGBdPS4pLEIgWFEv1EkCIzExMzYxMDBgWDjNScnHwuQYY/TB8Y+DIYuHRmcEkEcCuUN7Qce58mVdHHkNEsanL8TGUmWzaDRZjeY2FJJvnr15cDADn1IgU=",
+                "Failed to open archive (Zstd decompression failed: Data corruption detected)",
+            ),
+            (
+                "damaged-one-cut-end.tar.bz2",
+                "eNoBfgCB/0JaaDExQVkmU1k3eacLAACT+4DJkAAQQAD/gAADYkSeAAQIIAB0EpAhiAMRppoJJQ09Rpo0AAPtbYzuIJARcEiAyQhpTeIQJYuUiEMLxcSossMcQUCJEnTECTkwGEaCshtGjYbsm8fiQFoS1K39sVLlnXLkRED8XckU4UJA3bMlMZ0=",
+                "Failed to open archive (truncated bzip2 input)",
+            ),
+            (
+                "damaged-one-cut-end.tar.gz",
+                "eNqT7+ZgAAEm5rcXrbkaDARcL66MdS1LEPoc6c910EnA5F08Z5jmGyGB95n3DN6eXWyyPP/i703bq07nLstYbHzePiLXpfLlA5uiW1MnzT+V/OqSvcX3S/ZX/qovd838Zb79zOtdvEwMSOBBs16pwrEkBgBuyzF9",
+                "Failed to open archive (truncated gzip input)",
+            ),
+            (
+                "damaged-one-cut-end.tar.zst",
+                "eNrT2Kr/lyUilpnhCHOJPoMBEJibmgJJBkNjcyNzE0MDAzMjA0MGBdPS4pLEIgWFEv1EkCIzExMzYxMDBgWDjNScnHwuQYY/TB8Y+DIYuHRmcEkEcCuUN7Qce58mVdHHkNEsanL8TGUmWzaDRZjeY2EJJnkA1fkfrw==",
+                "Failed to open archive (Truncated zstd input)",
+            ),
+            (
+                "damaged-one-cut70.tar.bz2",
+                "eNoBWgCl/0JaaDExQVkmU1k3eacLAACT+4DJkAAQQAD/gAADYkSeAAQIIAB0EpAhiAMRppoJJQ09Rpo0AAPtbYzuIJARcEiAyQhpTeIQJYuUiEMLxcSossMcQUCJEnTECRcdHv8=",
+                "Failed to open archive (truncated bzip2 input)",
+            ),
+            (
+                "damaged-one-cut70.tar.gz",
+                "eNqT7+ZgAAEm5rcXrbkaDARcL66MdS1LEPoc6c910EnA5F08Z5jmGyGB95n3DN6eXWyyPP/i703bq07nLstYbHzePiLXpfLlA5uiW1MnzT+V/OqSvcX3S/YAZy8meg==",
+                "Failed to open archive (truncated gzip input)",
+            ),
+            (
+                "damaged-one-cut70.tar.zst",
+                "eNrT2Kr/lyUilpnhCHOJPoMBEJibmgJJBkNjcyNzE0MDAzMjA0MGBdPS4pLEIgWFEv1EkCIzExMzYxMDBgWDjNScnHwuQYY/TB8Y+DIYuHRmcAEAZi8UYQ==",
+                "Failed to open archive (Truncated zstd input)",
+            ),
+            (
+                "damaged-one-more.tar.bz2",
+                "eNoBhQB6/0JaaDExQVkmU1k3eacLAACT+4DJkAAQQAD/gAADYkSeAAQIIAB0EpAhiAMRppoJJQ09Rpo0AAPtbYzuIJARcEiAyQhpTeIQJYuUiEMLxcSossMcQUCJEnTECTkwGEaCshtGjYbsm8fiQFoS1K39sVLlnXLkRED8XckU4UJA3eacLG1vcmUdpjT+",
+                "1600000000 sha256-lYm+o5HTptO6iNGG6L41EMhGGyh2L9gt5P7stJH8gqI=",
+            ),
+            (
+                "damaged-one-more.tar.gz",
+                "eNqT7+ZgAAEm5rcXrbkaDARcL66MdS1LEPoc6c910EnA5F08Z5jmGyGB95n3DN6eXWyyPP/i703bq07nLstYbHzePiLXpfLlA5uiW1MnzT+V/OqSvcX3S/ZX/qovd838Zb79zOtdvEwMSOBBs16pwrEkBg0Ghtz8olQAzqczWA==",
+                "1600000000 sha256-lYm+o5HTptO6iNGG6L41EMhGGyh2L9gt5P7stJH8gqI=",
+            ),
+            (
+                "damaged-one-more.tar.zst",
+                "eNrT2Kr/lyUilpnhCHOJPoMBEJibmgJJBkNjcyNzE0MDAzMjA0MGBdPS4pLEIgWFEv1EkCIzExMzYxMDBgWDjNScnHwuQYY/TB8Y+DIYuHRmcEkEcCuUN7Qce58mVdHHkNEsanL8TGUmWzaDRZjeY2EJJvnr15fn5helAgDGSSO3",
+                "Failed to open archive (Zstd decompression failed: Unknown frame descriptor)",
+            ),
+            (
+                "damaged-some-bad-end.tar.bz2",
+                "eNpzisowNHSMVAuONCu8XcygrfS74eQEhgYHhv8PGOSTXeYxsHQEsM4KviBgMiVoqcrDlcrmv5atWvBVioGBmaeHcxnLiaSMA21XVP4GX5kqlausONlnJo+RgdoMYcXOxYwiJ139rxwJ+OTwlWfesit/vq+yYdkbGiC/9O7d0PDXM2dOLy9/99zyXLGxsfE15up73/f+TAMChmrdbbfzQKzo3G13zgDBttu5C8SBisz3vq9+/Hrdrtdrzpw5t/NcMVD/mTOnVq3ZvUFvpZbCo3v6edf3132fV/ns6/XY0nKg4gV6QFNSgdpBpjACBe7Hll6P+Xze9vf3t7e7c7fdfvr09ZwHGu2rNNqbvxxhqmLQ2KVlVLg2Ozg4avP2PouPj4/PPijApMDiwNEgyKDE4MLQwSjA3CdTgCbEpMAug6Jk2fcjs65cmbfSdK2vZ9rWlStt1gtlCrwIcerq2KHE9Hd5YyD/jhUtogI/RAUe76vyt3xUeV74UrV/5txSoLuvx9bu2z9Jo70xkO9uaWGx8bGK1cZ6EuZGDCtaJoQ47+dmDXC5GMhfX2h7JPgOi/zrG6wulm9vb5xxetozyRzuXE+Fk+IbVrRu4TTWOWnjH3nkWeX55Bu+227n33ymuipVdWvIsqCQNTMF+xLOKwbyOJdlSahuamyK1noge9TF4O4sC9VNyzhzFjZFW1zj3OVzQNjwVEhFwcObNx8+mJ277d6dqKhlASqaU6YtXZWaXntQVqPjjD7HjN2aLkcDC7xTD+pOZ3jMe3OH6qZHtawuht2b0hhm9q0MXM5mOCsDrPtW1CIPT67UrKhlLOmlIQxAwHLmjI8DY8mKy7wSZ01AjsxTunTVwHKmQcHbmbeZT4o4qxv5Ab139xbrqlWrVnbOmNG1CqjrqZbJi8sLIYb+/pQs9NFFkFPRR/Ojvsi3vp2ChqK5Ablbt51UmXO7hEF3p0PYaZWnWjY2khfO87Pczt327VGubpCPSqtA87b0HNtPxU+/MNy9m7vV0rw87HbARZuLLhaP+0QeODKXl8oCJcJuq9xa8aXKwtjffaHZ7dy9534aH9nqKDRJZKVeeo7xvADdrU63Q6y5OvLeLYjO2hDi9HTF97t3g24HbDtpuTPdeA885L7fYAADtkuLfU0u+4L9Wv0GJDLJU2VSOauL3aJF8vVXRJw//vsjz7RIHphA+uwKXZyfhIDQgSbLhNiTIg+dHW4ezz0DAMWetI4=",
+                "cannot get archive member name: Truncated tar archive detected while reading next header",
+            ),
+            (
+                "damaged-some-bad-end.tar.gz",
+                "eNqNlFloE1EUhmsFLRTRB/VBxaEI4gZxLwg6iBtIpWLVVhBSEX2wYJQKwY1bkFJQS31QqhaMRaqotbFutFUY10QoMlRsx9ZlEKnRJHXAOBMz03uPZyaxyTSLDeG7w5+5y/nPf8OdKcgzP/njhz6VHpi6Z9aEL7uOn+5cqyvSav/h5o6CglWf5aKOpZU75xduE7a8bNlQqKy7HmBHjkabZrvDRrfopzQyKEaOLfKvhJjRXhIZ7HLWGGqExfzqsdhVN7l8ju39wHrIk6DANYa2g1twOa94BNJ1hNNisIpCAHoBPnyMlKqeetp4k22FDf2kjX9HdmjO4GRVPk8lfR1174M7+FNzWJC4IJlnNKBWug80vhf2h4VHsAQunaDRm6wC+t/z8Ex3+Fhsch9ZoYnkLmtqJ+yUKtfTCNcKiy2pzpL4WhrQ+D5cQmY3dMdmuM33OX8QnJmb8nekhM9DpFV4CwOwHXb8IKpfX0gduHk2zkR+GVG8tEEt152GJyjMp15WQVpgkM/Ea8jdo/SH0M42QxWUUXcL9HIh729heKKNLmRdBh2pWVUOkVuwVXdSc6FutCTOjcgOm2JnFeylF5iEdnEpdo0Yktu6pF1lll12Q3LTtKtYl9/izvJZ1giH8BiNUDkm1ifeN4/Ns56TdJPIS2S6psQCuuM5i3ESmaaJ0MGa7hLmV+VaGuHbYIol1VkSf5I2aLwEczEpfl3ciKVL8aJz02nyPT4PkTahB0uvgFffiRpIlJ6Nhchxxj/FS0Us3WlwIWEGJmV3IhHpbEZWjtIfQic21Wxb8TXo9SRykUqHmYtwuu4ykyJZZ2+Fg78FvTphZJy1yBqbYqfEAtbZG1Quxa4RQ3Jbl7TrhWWX3ZDcNO2KxuSL5uyysW2XZADZn6j5zRg6Facx7IAiI9kpvNMlPhG0YbRMgRDGbKYAc+CrORTjUEi9CuQbOET5U+ikZJCnzCdDNwYO5z3Cnvmi1iW/3wNBa032IjsZs0mGJ967PrIE73dn4k6nE3f6lpajZF7Ks+TFdQKynia59bK0rX0KvM54jn+sgmorN35dSb1gf6gwlu4lI7PHyur/8jk6q8awq8TselH265CRSgQZjlcNy3Manso1yNe2ovFvrdyq4ReXnSLy3ogyAPGWPW4LdWX8/nxjTFqw/oGSV5Of9xdnhY8v",
+                "1600000000 sha256-uHbwYNZLrSqjKLeYqFTIGMuy/hOsD0C5lXR7ncxVmzI=",
+            ),
+            (
+                "damaged-some-bad-end.tar.zst",
+                "eNoBqARX+yi1L/0EWAQgAOZYNROwaTlLR2v2sKJSypSkTLGlSQR3OgAsACwAEtGS87iooY8vDmmwKwsEDpStQOAAgHBwQGCwAMP4It+2CRwCAhIGDgoLDjBw/UaZTtCwzZ5tMwgcAvxuFnl82+JwTc/CIhm5WERCKpRJsCgmHg6JiAZjURZ15rdFIlpuZY0089sSY9wx9u7Im+PujUU19XJJRbVYqyIaOpmEgkqkUdHMfDwyMR3O5iz6/Pfl8T59XWl0+rrSaNt2+rrSaMt3+PrMxyMT07ZtW5IkSU5tQ5vP74++PcotAYHiqPFBNkk6MQciUYIUKHkSQCAIPIJAAkHwCsEKwRqCKgGgP2WJgFbJ0V5ys4+UNsnRJgnNJKFNIrRJSrNIaJMIbZLQjCRmizhtktFMEtokQpukNIuENonQJgnNJKGNRMwWOc0ko00itElKs0hokwhtktBMEtokQhtJzCxy2iRGm0RLG5ATidlK1mwlNbOSmq1kzVZSM7mSAWRn7CQDyM/YSAaQ1GgD1kRmthI1W0nNrqRmK1mzldTMSmqmkwwg/6UNkF0sztOdzmg6QdOpXqdJEyBVaQNCZaUJkFRpA34h1jiT2dMESDJtQBRLVxMg1UAbkFJHc21ADCxrAiRl2gAh0tMESJW0AQtLpwmQamkDSCFiTYBUSRvQikzTCZ1OdZ1WmgBJlTbApiJpAqSatAEpAY3xdK9Tuk7Uda7XKU1nazrR65SmszXOcBbvqW5ntp2x7XS/U/vO3He+36ltZ285Q9m8p7qd2XbGttP9Tu07c9/5fqe2nb3tDGdznu50RtMZmk71OqXrTF3nep3SdLbGGc7iPdXtzLYztp3ud2rfmfvO9zu17ewtZyib90w1AbJo3ZEBQpo8ZICIJh8ZIKOJRwbIaKIjA0Q06cgAEU06MkBG+8jPFnnabmSAnCYDGSBDk4kMkNHkIwMkNJnIABlNJjJARpOJDJDRZCIDhE4bkJNVTYDcGf/AGXzcs3kAaEYOyGzkGJmFHJHZkAMyAzlGZiEHZBbksNAGhAzi/NyH+7qffbmv+9mPtHokaAOwAHn+7st93c9+3N/97EeaPTS0Ac+APH/34f7uZz/u6z72476aCUTwZz/36T72cZ/uYx/3qZlAgl/2c1/3YR/3dR/2cV/NCCT4sy/3dR/7cF/3sQ/31Uwggj/7uU/3sY/7dB/7uE/NBBL8MrQBWcidRWRnSoRnFNGzjPAsRnqmkURTiJnFyM4eJM8swrMa6dlG9mwjPbuRnm1kzzZStO+xZhMZs5HM7JHU7CRrtpKaXUnNVrJmK6lZ/NeAE4AFbLJ3T/4Amnvyl9XgsFFgiDqmPeD8+50neATt9IegOfyz+hSAA/Lo9j1FogHFBABgdC9mMjcyMjEyMjIzX6jQXQPghb3WEvj//3+C/mb9oTE2YhoJtBJqQEAjgUYCGgk0JNCSQFMJMRuRhoSaEGgk0EiIRgKtBLQk0EhES5I0G3ktJJqSaEmilUQrCU1JtJJoSeC0AZEbGUCmaQOiH9NKoikJrSRaSbQk0ZZEKyltJNpJXLORaSXRlkQrEa1ktJJocJMMIAcoBWjd3kZ2YCao",
+                "Failed to open archive (Zstd decompression failed: Data corruption detected)",
+            ),
+            (
+                "damaged-some-cut-end.tar.bz2",
+                "eNpzisowNHSMVAuONCu8XcygrfS74eQEhgYHhv8PGOSTXeYxsHQEsM4KviBgMiVoqcrDlcrmv5atWvBVioGBmaeHcxnLiaSMA21XVP4GX5kqlausONlnJo+RgdoMYcXOxYwiJ139rxwJ+OTwlWfesit/vq+yYdkbGiC/9O7d0PDXM2dOLy9/99zyXLGxsfE15up73/f+TAMChmrdbbfzQKzo3G13zgDBttu5C8SBisz3vq9+/Hrdrtdrzpw5t/NcMVD/mTOnVq3ZvUFvpZbCo3v6edf3132fV/ns6/XY0nKg4gV6QFNSgdpBpjACBe7Hll6P+Xze9vf3t7e7c7fdfvr09ZwHGu2rNNqbvxxhqmLQ2KVlVLg2Ozg4avP2PouPj4/PPijApMDiwNEgyKDE4MLQwSjA3CdTgCbEpMAug6Jk2fcjs65cmbfSdK2vZ9rWlStt1gtlCrwIcerq2KHE9Hd5YyD/jhUtogI/RAUe76vyt3xUeV74UrV/5txSoLuvx9bu2z9Jo70xkO9uaWGx8bGK1cZ6EuZGDCtaJoQ47+dmDXC5GMhfX2h7JPgOi/zrG6wulm9vb5xxetozyRzuXE+Fk+IbVrRu4TTWOWnjH3nkWeX55Bu+227n33ymuipVdWvIsqCQNTMF+xLOKwbyOJdlSahuamyK1noge9TF4O4sC9VNyzhzFjZFW1zj3OVzQNjwVEhFwcObNx8+mJ277d6dqKhlASqaU6YtXZWaXntQVqPjjD7HjN2aLkcDC7xTD+pOZ3jMe3OH6qZHtawuht2b0hhm9q0MXM5mOCsDrPtW1CIPT67UrKhlLOmlIQxAwHLmjI8DY8mKy7wSZ01AjsxTunTVwHKmQcHbmbeZT4o4qxv5Ab139xbrqlWrVnbOmNG1CqjrqZbJi8sLIYb+/pQs9NFFkFPRR/Ojvsi3vp2ChqK5Ablbt51UmXO7hEF3p0PYaZWnWjY2khfO87Pczt327VGubpCPSqtA87b0HNtPxU+/MNy9m7vV0rw87HbARZuLLhaP+0QeODKXl8oCJcJuq9xa8aXKwtjffaHZ7dy9534aH9nqKDRJZKVeeo7xvADdrU63Q6y5OvLeLYjO2hDi9HTF97t3g24HbDtpuTPdeA885L7fYAADtkuLfU0u+4L9Wv0GJDLJU2VSOauL3aJF8vVXRJw//vsjz7RIHphA+uwKXZyfhIDQgSbLhNiTIg+dHG4CAKnYso0=",
+                "cannot get archive member name: Truncated tar archive detected while reading next header",
+            ),
+            (
+                "damaged-some-cut-end.tar.gz",
+                "eNqNlGtIFFEYhrtACRL2o/pR0SBBdIPtLgQ1RGkghpGVBsEaUj8S2qJg6cYJQoRK7EdhJbRJWFTmZmGoBdN1N5AYjHSy2xBhW7trA20z2854ztc3s5u7415yWZ4zvDvn8r3fe5Y7mzfB/EyaPPypfP+MPXOnfNl1/Ez3Bl2R1vkPtXTl5a39LBd2rajeuSh/m7DlRWtxvrLxRoAdORptnucOG72in9LIkBg5ttS/BmJGR1lkqMd5ylAjLOZXj8WuucmV86zmA+sjj4MC1xTaDm7B5bzqEUjPEU6LwVoKAegH+PAxUq56GmjTLbYVigdJO/+W7NCcwQJVvkAlfSN174W7+FNLWJC4IFloNKJWvhc0vh/2hYWHsBwun6DRW6wKBt/x8FR3+FisYICs1kRyjzV3EHZalRtohGuDZZZUb0l8HQ1o/AAuIbObuqMU7vADzh8EZ+am/B0p4fMwaRPewHvYDjt+ENWvL6EO3Dwb5yC/jCpe2qhW6k7DExQWUS+rIq0wxGfideTuMXondLBSqIUK6m6Ffi7k/S2MTLXRhazPoCM1q8phchu26k5qLtSLlsRZguyyKXbWQg29yCS0i0uxa9SQ3NYl7aqw7LIbkpumXUW6/AZ3ls+xJjiIx2iC6nGxIfG+eWye9Z2km0VeIrM0JRbQHc9YjJPITE2ELtZ8jzC/KtfRCN8O0y2p3pL4k7RR4yVYgEnx62IJli7Fi85Np8l3+DxM2oU+LL0KXn4naiBRejbmIyca/xQvFbF0p8GFhNmYlN2JRKSzBVk9Ru+Ebmyq2bai69DvSeQilQ4zF+F03WUmRbLO3gYHfgv64YSRcdYhT9kUOyUWsM7eqHIpdo0aktu6pF3PLbvshuSmaVc0Jl8yZ1eMb7skA8jBRM2vx9GpOI0RBxQayU7hnS7ziaCNoGUKhDBmcwSYD1/NoQiHfOpVYJKBQ5Q/jU5KBnnCfDL0YuBw3kPsmS9qXfIHfRC01mTPs5Mxm2R44r0bIMvxfncn7nQ6cadvaTlK5qUyS15cJyDraZJbr0zb2qfAq4zn+MdaOGzlxq8rqRfsDxXG071kZPZYWf1fPsdm1RhxlZldL8x+HTJSiSDD8aphVU7DU7ke+cpWNP6tVVo1/OKyU0TeH1XeQ7xlj9pDPRm/P18b0xZv6lQm/AW5346u",
+                "cannot get archive member name: Truncated tar archive detected while reading next header",
+            ),
+            (
+                "damaged-some-cut-end.tar.zst",
+                "eNoBpQRa+yi1L/0EWAQgAOZYNROwaTlLR2v2sKJSypSkTLGlSQR3OgAsACwAEtGS87iooY8vDmmwKwsEDpStQOAAgHBwQGCwAMP4It+2CRwCAhIGDgoLDjBw/UaZTtCwzZ5tMwgcAvxuFnl82+JwTc/CIhm5WERCKpRJsCgmHg6JiAZjURZ15rdFIlpuZY0089sSY9wx9u7Im+PujUU19XJJRbVYqyIaOpmEgkqkUdHMfDwyMR3O5iz6/Pfl8T59XWl0+rrSaNt2+rrSaMt3+PrMxyMT07ZtW5IkSU5tQ5vP74++PcotAYHiqPFBNkk6MQciUYIUKHkSQCAIPIJAAkHwCsEKwRqCKgGgP2WJgFbJ0V5ys4+UNsnRJgnNJKFNIrRJSrNIaJMIbZLQjCRmizhtktFMEtokQpukNIuENonQJgnNJKGNRMwWOc0ko00itElKs0hokwhtktBMEtokQhtJzCxy2iRGm0RLG5ATidlK1mwlNbOSmq1kzVZSM7mSAWRn7CQDyM/YSAaQ1GgD1kRmthI1W0nNrqRmK1mzldTMSmqmkwwg/6UNkF0sztOdzmg6QdOpXqdJEyBVaQNCZaUJkFRpA34h1jiT2dMESDJtQBRLVxMg1UAbkFJHc21ADCxrAiRl2gAh0tMESJW0AQtLpwmQamkDSCFiTYBUSRvQikzTCZ1OdZ1WmgBJlTbApiJpAqSatAEpAY3xdK9Tuk7Uda7XKU1nazrR65SmszXOcBbvqW5ntp2x7XS/U/vO3He+36ltZ285Q9m8p7qd2XbGttP9Tu07c9/5fqe2nb3tDGdznu50RtMZmk71OqXrTF3nep3SdLbGGc7iPdXtzLYztp3ud2rfmfvO9zu17ewtZyib90w1AbJo3ZEBQpo8ZICIJh8ZIKOJRwbIaKIjA0Q06cgAEU06MkBG+8jPFnnabmSAnCYDGSBDk4kMkNHkIwMkNJnIABlNJjJARpOJDJDRZCIDhE4bkJNVTYDcGf/AGXzcs3kAaEYOyGzkGJmFHJHZkAMyAzlGZiEHZBbksNAGhAzi/NyH+7qffbmv+9mPtHokaAOwAHn+7st93c9+3N/97EeaPTS0Ac+APH/34f7uZz/u6z72476aCUTwZz/36T72cZ/uYx/3qZlAgl/2c1/3YR/3dR/2cV/NCCT4sy/3dR/7cF/3sQ/31Uwggj/7uU/3sY/7dB/7uE/NBBL8MrQBWcidRWRnSoRnFNGzjPAsRnqmkURTiJnFyM4eJM8swrMa6dlG9mwjPbuRnm1kzzZStO+xZhMZs5HM7JHU7CRrtpKaXUnNVrJmK6lZ/NeAE4AFbLJ3T/4Amnvyl9XgsFFgiDqmPeD8+50neATt9IegOfyz+hSAA/Lo9j1FogHFBABgdC9mMjcyMjEyMjIzX6jQXQPghb3WEvj//3+C/mb9oTE2YhoJtBJqQEAjgUYCGgk0JNCSQFMJMRuRhoSaEGgk0EiIRgKtBLQk0EhES5I0G3ktJJqSaEmilUQrCU1JtJJoSeC0AZEbGUCmaQOiH9NKoikJrSRaSbQk0ZZEKyltJNpJXLORaSXRlkQrEa1ktJJocJMMIAcpBWgD1SSo",
+                "cannot get archive member name: Truncated tar archive detected while reading next header",
+            ),
+            (
+                "damaged-some-cut70.tar.bz2",
+                "eNpzisowNHSMVAuONCu8XcygrfS74eQEhgYHhv8PGOSTXeYxsHQEsM4KviBgMiVoqcrDlcrmv5atWvBVioGBmaeHcxnLiaSMA21XVP4GX5kqlausONlnJo+RgdoMYcXOxYwiJ139rxwJ+OTwlWfesit/vq+yYdkbGiC/9O7d0PDXM2dOLy9/99zyXLGxsfE15up73/f+TAMChmrdbbfzQKzo3G13zgDBttu5C8SBisz3vq9+/Hrdrtdrzpw5t/NcMVD/mTOnVq3ZvUFvpZbCo3v6edf3132fV/ns6/XY0nKg4gV6QFNSgdpBpjACBe7Hll6P+Xze9vf3t7e7c7fdfvr09ZwHGu2rNNqbvxxhqmLQ2KVlVLg2Ozg4avP2PouPj4/PPijApMDiwNEgyKDE4MLQwSjA3CdTgCbEpMAug6Jk2fcjs65cmbfSdK2vZ9rWlStt1gtlCrwIcerq2KHE9Hd5YyD/jhUtogI/RAUe76vyt3xUeV74UrV/5txSoLuvx9bu2z9Jo70xkO9uaWGx8bGK1cZ6EuZGDCtaJoQ47+dmDXC5GMhfX2h7JPgOi/zrG6wulm9vb5xxetozyRzuXE+Fk+IbVrRu4TTWOWnjH3nkWeX55Bu+227n33ymuipVdWvIsqCQNTMF+xLOKwbyOJdlSahuamyK1noge9TF4O4sC9VNyzhzFjZFW1zj3OVzQNjwVEhFwcObNx8+mJ277d6dqKhlASqaU6YtXZWaXntQVqPjjD7HjN2aLkcDC7xTD+pOZ3jMe3OH6qZHtawuht2b0hhm9q0MXM5mOCsDrPtW1CIPT67UrKhlLOmlIQxAwHLmjI8DY8mKy7wSZ01AjsxTunTVwHKmAQD8Oi84",
+                "Failed to open archive (truncated bzip2 input)",
+            ),
+            (
+                "damaged-some-cut70.tar.gz",
+                "eNqNk11IFFEUx8ughH2wh+oho0GCSAq2ghKEGEI0EENJLQNhDbGHhCwSliy5gohQyfZQbCW0iVhY5uqDsUowfboPEoPSOprVICGr+8E+rDPLznjv6czs5rqai/Pwu5f/fNx7fvcMdz97m3Fl7Qj/Kr+258qBnfOX79wbPatFpDPemz2e7OzC33Ke52TdxXzLBeH8l75iS6TopZ813451H7SH9AnRS2l0QYy2HPOehrg+XBZdGLO16UqUxb1KS/yFnTx7yOrn2CR5HxA4Z7AK7EKT7blLIGPNnBqHQgp+8AHM/YyWK64u6uxnFVA8Swb576RatQVyFPkRlbQiam+At3irJyRIXIAc0R2YlTeAyvvgakh4Byfg6V0a62c1MDvDw0fNOs7iOdPklCqSIdY9TFi7InfRKDcAx82o04z4DupX+Wn8hMxeadZSeMNP25YIvpmZ8iJSwnmYDAhT8AOqoHqJKF7tKLXi4psxFzm/mripQ7mk2XRXQMinblZD+mCB/x97kbXr8hEYZqXQCJXU3gc+LuheFlZ2pbEJ2fmfHKmaVYbJa6jQbNT40AQqSbAE6UlL0tkI9fQxk1AXt0bXqpDM6lK6Kk1d6UIy09BVoMlTuLL8gDnhBm7DCXVbYlfyeWPbPJtspedEXiL71Ejcr1k/sTgnkb2qCB7WPUSYV5E7aJQfhN1m1GlGfCt1qLwEh7FTvJpYgqVLiaIz02ZwBudhMihMYuk18HWRKP5k6ZvRgtyu/0vcVMTSbToXFPZjp9QmO2Ije5B16/IRGMVDNY6toBd8rmRfrKXV6IvQxrzJ6BTJ3PsAXF8WtFtJkQl2INvSknRKzG/u3aFwa3StCsmsLqXrs6krXUhmGrpicfmJ8Xbl1pZL0Y+cTdb8bQsnlaC+YoU8PXVS+E+XjYugrqCyCASxzXIFOAR/jKEABwt1RyBLxyHGt6NJSScf/gImPdLB",
+                "cannot get archive member name: Truncated tar archive detected while reading next header",
+            ),
+            (
+                "damaged-some-cut70.tar.zst",
+                "eNoBQgO9/Ci1L/0EWAQgAOZYNROwaTlLR2v2sKJSypSkTLGlSQR3OgAsACwAEtGS87iooY8vDmmwKwsEDpStQOAAgHBwQGCwAMP4It+2CRwCAhIGDgoLDjBw/UaZTtCwzZ5tMwgcAvxuFnl82+JwTc/CIhm5WERCKpRJsCgmHg6JiAZjURZ15rdFIlpuZY0089sSY9wx9u7Im+PujUU19XJJRbVYqyIaOpmEgkqkUdHMfDwyMR3O5iz6/Pfl8T59XWl0+rrSaNt2+rrSaMt3+PrMxyMT07ZtW5IkSU5tQ5vP74++PcotAYHiqPFBNkk6MQciUYIUKHkSQCAIPIJAAkHwCsEKwRqCKgGgP2WJgFbJ0V5ys4+UNsnRJgnNJKFNIrRJSrNIaJMIbZLQjCRmizhtktFMEtokQpukNIuENonQJgnNJKGNRMwWOc0ko00itElKs0hokwhtktBMEtokQhtJzCxy2iRGm0RLG5ATidlK1mwlNbOSmq1kzVZSM7mSAWRn7CQDyM/YSAaQ1GgD1kRmthI1W0nNrqRmK1mzldTMSmqmkwwg/6UNkF0sztOdzmg6QdOpXqdJEyBVaQNCZaUJkFRpA34h1jiT2dMESDJtQBRLVxMg1UAbkFJHc21ADCxrAiRl2gAh0tMESJW0AQtLpwmQamkDSCFiTYBUSRvQikzTCZ1OdZ1WmgBJlTbApiJpAqSatAEpAY3xdK9Tuk7Uda7XKU1nazrR65SmszXOcBbvqW5ntp2x7XS/U/vO3He+36ltZ285Q9m8p7qd2XbGttP9Tu07c9/5fqe2nb3tDGdznu50RtMZmk71OqXrTF3nep3SdLbGGc7iPdXtzLYztp3ud2rfmfvO9zu17ewtZyib90w1AbJo3ZEBQpo8ZICIJh8ZIKOJRwbIaKIjA0Q06cgAEU06MkBG+8jPFnnabmSAnCYDGSBDk4kMkNHkIwMkNJnIABlNJjJARpOJDJDRZCIDhE4bkJNVTYDcGf/AGXzcs3kAaEYOyGzkGJmFHJHZkAMyAzlGZiEHZBbksNAGhAzi/NyH+7qffbmv+9mPtHokaAOwAHn+7st93c9+3N/97EeaPTS0Ac+APH/34f7uZz/u6z724y41fvQ=",
+                "Failed to open archive (Truncated zstd input)",
+            ),
+            (
+                "damaged-some-more.tar.bz2",
+                "eNpzisowNHSMVAuONCu8XcygrfS74eQEhgYHhv8PGOSTXeYxsHQEsM4KviBgMiVoqcrDlcrmv5atWvBVioGBmaeHcxnLiaSMA21XVP4GX5kqlausONlnJo+RgdoMYcXOxYwiJ139rxwJ+OTwlWfesit/vq+yYdkbGiC/9O7d0PDXM2dOLy9/99zyXLGxsfE15up73/f+TAMChmrdbbfzQKzo3G13zgDBttu5C8SBisz3vq9+/Hrdrtdrzpw5t/NcMVD/mTOnVq3ZvUFvpZbCo3v6edf3132fV/ns6/XY0nKg4gV6QFNSgdpBpjACBe7Hll6P+Xze9vf3t7e7c7fdfvr09ZwHGu2rNNqbvxxhqmLQ2KVlVLg2Ozg4avP2PouPj4/PPijApMDiwNEgyKDE4MLQwSjA3CdTgCbEpMAug6Jk2fcjs65cmbfSdK2vZ9rWlStt1gtlCrwIcerq2KHE9Hd5YyD/jhUtogI/RAUe76vyt3xUeV74UrV/5txSoLuvx9bu2z9Jo70xkO9uaWGx8bGK1cZ6EuZGDCtaJoQ47+dmDXC5GMhfX2h7JPgOi/zrG6wulm9vb5xxetozyRzuXE+Fk+IbVrRu4TTWOWnjH3nkWeX55Bu+227n33ymuipVdWvIsqCQNTMF+xLOKwbyOJdlSahuamyK1noge9TF4O4sC9VNyzhzFjZFW1zj3OVzQNjwVEhFwcObNx8+mJ277d6dqKhlASqaU6YtXZWaXntQVqPjjD7HjN2aLkcDC7xTD+pOZ3jMe3OH6qZHtawuht2b0hhm9q0MXM5mOCsDrPtW1CIPT67UrKhlLOmlIQxAwHLmjI8DY8mKy7wSZ01AjsxTunTVwHKmQcHbmbeZT4o4qxv5Ab139xbrqlWrVnbOmNG1CqjrqZbJi8sLIYb+/pQs9NFFkFPRR/Ojvsi3vp2ChqK5Ablbt51UmXO7hEF3p0PYaZWnWjY2khfO87Pczt327VGubpCPSqtA87b0HNtPxU+/MNy9m7vV0rw87HbARZuLLhaP+0QeODKXl8oCJcJuq9xa8aXKwtjffaHZ7dy9534aH9nqKDRJZKVeeo7xvADdrU63Q6y5OvLeLYjO2hDi9HTF97t3g24HbDtpuTPdeA885L7fYAADtkuLfU0u+4L9Wv0GJDLJU2VSOauL3aJF8vVXRJw//vsjz7RIHphA+uwKXZyfhIDQgSbLhNiTIg+dHG4ezz2Tm1+UCgCcQ7ZA",
+                "1600000000 sha256-uHbwYNZLrSqjKLeYqFTIGMuy/hOsD0C5lXR7ncxVmzI=",
+            ),
+            (
+                "damaged-some-more.tar.gz",
+                "eNqNlH9IG2cYx52FTpBi/+j2Ry09ZFDmOsjadROE9hidDsRhqXU6EGIR+0elS1uFMNvyCkWErWL/2HCtsEyKHd2c0RZF3eDa2SYFKYdlelW3HqW4tEnsQdO7LHe+79PnLtHkzI8Zwuc9vrn3x/N9vm+4bwvyzE/+lpV/ak7uOL5r65Mvz30z+YmuSAf9ZwYmCgrKH8slE/ubvigtPCp8fnewolA5fD3A2r+O9u92h40Z0U9pZFmMdLzv/xhixmh1ZHnK2WmoERbzqx2xn9zk6mXWvMRmyR9BgesLHQO34HL+6BHIVDunxaCcQgDmAJb+jtSonh7ad4MdgYoFMsz/Reo0Z7BIlb+jkn6YulvgN/xpICxIXJC8a/SiVtMCGj8HJ8LCOOyDK+dp9AZrgIVHPNzRHT4WK5onH2kiGWH9o4RdVOUeGuGG4ANL6rYkvosGNH4el5DZz7qjCn7l553PCc7MTfkZUsLnFTIkPIRFOAZ1z4nq1/dSB26ejcXIJ+uKl/aq9brT8ASFUuplDWQQlvlMvIZs3KCPwSirglaope5BmONC3lfC6ps2upDdGXSkZlW5Qn6BI7qTmgvNoCVxViInbIqdrdBMv2cS2sWl2LVuSG7rknbVWnbZDclN064yXX6IO8uXWB+cxmP0QdOm2JN43zw2z2Yv0M9EXiJva0osoDv+ZDFOIm9pIkyw/hHC/KrcRSP8MGy3pG5L4i/QXo2XYA8mxa+LlVi6FC86N50mH+HzChkWZrH0Brj3jKiBROnZWIh8w1hTvFTE0p0GFxJ2YlIaE4lI5wCyaYM+BpPYVLNtZddgzpPIRSodZi7C6brLTIpknX0Ivnol6G0JI+PsQnbaFDslFrDO3qtyKXatG5LbuqRd05ZddkNy07QrGpN/MGfXbm67JAPIhUTNDzbRqTiNVQeUGMlO4Z2u9omgraJlCoQwZsUCvANPzaEMh0LqVSDfwCHKX0QnJYPcZj4ZZjBwOG8ce+aLWpf81iwErTXZdHYyZpMMT7x382Qf3u/JxJ1OJ+70b1qOknmpz5IX13nIeprk1h+mbe1T4H7Gc6yxFdqs3Ph1JfWC/UeFzXQvGZnjVlb/L58bs2qsuqrNrpdkvw4ZqUSQ4XjVcCCn4ak8hLxvKxr/1uqtGl5y2Skib64rixBv2e/DoamM3xcPjG3vfTqm5HXm551ynW15DaizkOM=",
+                "1600000000 sha256-uHbwYNZLrSqjKLeYqFTIGMuy/hOsD0C5lXR7ncxVmzI=",
+            ),
+            (
+                "damaged-some-more.tar.zst",
+                "eNoBrART+yi1L/0EWAQgAOZYNROwaTlLR2v2sKJSypSkTLGlSQR3OgAsACwAEtGS87iooY8vDmmwKwsEDpStQOAAgHBwQGCwAMP4It+2CRwCAhIGDgoLDjBw/UaZTtCwzZ5tMwgcAvxuFnl82+JwTc/CIhm5WERCKpRJsCgmHg6JiAZjURZ15rdFIlpuZY0089sSY9wx9u7Im+PujUU19XJJRbVYqyIaOpmEgkqkUdHMfDwyMR3O5iz6/Pfl8T59XWl0+rrSaNt2+rrSaMt3+PrMxyMT07ZtW5IkSU5tQ5vP74++PcotAYHiqPFBNkk6MQciUYIUKHkSQCAIPIJAAkHwCsEKwRqCKgGgP2WJgFbJ0V5ys4+UNsnRJgnNJKFNIrRJSrNIaJMIbZLQjCRmizhtktFMEtokQpukNIuENonQJgnNJKGNRMwWOc0ko00itElKs0hokwhtktBMEtokQhtJzCxy2iRGm0RLG5ATidlK1mwlNbOSmq1kzVZSM7mSAWRn7CQDyM/YSAaQ1GgD1kRmthI1W0nNrqRmK1mzldTMSmqmkwwg/6UNkF0sztOdzmg6QdOpXqdJEyBVaQNCZaUJkFRpA34h1jiT2dMESDJtQBRLVxMg1UAbkFJHc21ADCxrAiRl2gAh0tMESJW0AQtLpwmQamkDSCFiTYBUSRvQikzTCZ1OdZ1WmgBJlTbApiJpAqSatAEpAY3xdK9Tuk7Uda7XKU1nazrR65SmszXOcBbvqW5ntp2x7XS/U/vO3He+36ltZ285Q9m8p7qd2XbGttP9Tu07c9/5fqe2nb3tDGdznu50RtMZmk71OqXrTF3nep3SdLbGGc7iPdXtzLYztp3ud2rfmfvO9zu17ewtZyib90w1AbJo3ZEBQpo8ZICIJh8ZIKOJRwbIaKIjA0Q06cgAEU06MkBG+8jPFnnabmSAnCYDGSBDk4kMkNHkIwMkNJnIABlNJjJARpOJDJDRZCIDhE4bkJNVTYDcGf/AGXzcs3kAaEYOyGzkGJmFHJHZkAMyAzlGZiEHZBbksNAGhAzi/NyH+7qffbmv+9mPtHokaAOwAHn+7st93c9+3N/97EeaPTS0Ac+APH/34f7uZz/u6z72476aCUTwZz/36T72cZ/uYx/3qZlAgl/2c1/3YR/3dR/2cV/NCCT4sy/3dR/7cF/3sQ/31Uwggj/7uU/3sY/7dB/7uE/NBBL8MrQBWcidRWRnSoRnFNGzjPAsRnqmkURTiJnFyM4eJM8swrMa6dlG9mwjPbuRnm1kzzZStO+xZhMZs5HM7JHU7CRrtpKaXUnNVrJmK6lZ/NeAE4AFbLJ3T/4Amnvyl9XgsFFgiDqmPeD8+50neATt9IegOfyz+hSAA/Lo9j1FogHFBABgdC9mMjcyMjEyMjIzX6jQXQPghb3WEvj//3+C/mb9oTE2YhoJtBJqQEAjgUYCGgk0JNCSQFMJMRuRhoSaEGgk0EiIRgKtBLQk0EhES5I0G3ktJJqSaEmilUQrCU1JtJJoSeC0AZEbGUCmaQOiH9NKoikJrSRaSbQk0ZZEKyltJNpJXLORaSXRlkQrEa1ktJJocJMMIAcpBWjd3kZtb3JlFWMoXA==",
+                "cannot get archive member name: Truncated tar archive detected while reading next header",
+            ),
+        ]
+        for (name, archive, want) in cases { assert "$name: ${unpacked(name, archive)?}" == "$name: $want" }
+    }
+}
+
+test "unpack: headers that say something about the next entry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str)] = [
+            (
+                "global-comment.tar",
+                "eNrt1DEOwjAMBVDPPYVvQJzEcZcOHCWqgKkEQSr1+ATUKRJjKqT4LY6yePj6fsQNWjNF8P47i3oaYxnIiRVP+39gYcAbHGB95fgsK6FP5HBOy3K552kbRrymNNEAqhf5gB2fUgvz7/6Xd9V/ChaQtf/t8z/FP8jf1vk7EUCj+Td31mOvlFJdegNx1y6B",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "global-each.tar",
+                "eNrt1DEOAiEQheGp9xTcQAYYprLwKGRjrFY3Libr7UXdisSSjQnvayA0VP+b00qt2SKG8DmL+rSWhdir08DbexQNZC60g8eS0718SX1ib8bbNJ2v+bgOBL3JO/zxjlpFfvdf7lX/HB0ZQf/Nzdh/7P93/5/Y/w73/5D+YP9d3b9XJWPRf3MnRA8A0KUXC0Q+dA==",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "global-empty.tar",
+                "eNrt0S0OgDAMgNFqTrEbsL+2mqNUYQmMhOMzFtQcYgvJ+kybmopvkwtasxnFWGZWz7K7wJ6je++ERGBW6OA8kuz5JYwpdfjxRGXEL/0deTCo/dv3n+UH/X3dPzCDsdq/uWUCpZRSA7oBNVsoMA==",
+                "cannot get archive member name: Invalid empty pax global extended header",
+            ),
+            (
+                "global-end.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUKKfOAji3wg9/o3NzRkUDEbjn+bAkYthFIxgUJBYQZf8b2Zigjv/G5qi539TcxMGhfTR/E9zYGiskJyfm5uaV2JbMVoUjDwAACiILGs=",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "global-path.tar",
+                "eNrt1DEOgCAMBdDOnoIb2CLQODh4FCYdiWLi8UXjROIIMaFvKWHp8PMb/AmlYeKMeWaST0QioIE1G3r/nWUEtUAFxx79llZCm0YVfFynswPRolhhx11qtva7/+md9Z+cBmWl/+Xz7/0P8td5/gMzKJT8i5vl8AshRJMu3dEq8g==",
+                "cannot get archive member name: Unsupported pax global extended header attribute 'path'",
+            ),
+            (
+                "global-size.tar",
+                "eNrt1DsKgDAMBuDMnqI3MOkrODh4lA4ibuIDxNNbxangWBGab0npkuHnzxR2yA0jb+09o3QiEgEZ1mzp+feOEdQAH9iWNcxxJZSpUct49K2uQJRo/WDHVWp27r3/8Z30n7wG5aT/+fOvww/y12n+hhkUSv7ZdXL4hRCiSCc/diq6",
+                "cannot get archive member name: Unsupported pax global extended header attribute 'size'",
+            ),
+            (
+                "global-sparse.tar",
+                "eNorSKxgoDUwAAIzExMwDQTotIGBkRGDobG5kbmJIVTczNTciEEhnYEOoLS4JLEIaCXDyASGFgrufqF6xQWJRcWpehW2hlwMo2AEgRI62AHK1OamprjzP5CNlv8NzYD533Q0/9M+/vUTB0H8Y5T/xubmDAoGo/FPc+A4Wt6PglEwCkbBiAQAUsItfg==",
+                "cannot get archive member name: Unsupported pax global extended header attribute 'GNU.sparse.x'",
+            ),
+            (
+                "global-time.tar",
+                "eNrt1D0KgDAMBeDMnqI3sOlfJgeP0kHEQRCt4PGN4lRwrAjNt6R0yfB4WeIBpWkWnLsny6fWaAEtGXL4/AdPBtQIH9i3FFdeCXVCVHOa5qHDBkR90gc7rlKT9+/953fWfwzcfy/9L59/G3+Qv8nzt0SgtORfXC9nXwghqnQC2+UrRw==",
+                "cannot get archive member name: Unsupported pax global extended header attribute 'mtime'",
+            ),
+            (
+                "global-twice.tar",
+                "eNrt1DEOwyAMBVDPOQU3KAaMpw49CqqiTGmjhko5fmnVCSkjUST+W4xYPHx9L2mj1mwRQ/jNop7WshB7dRr4/x9FA5mJDvBec3qVldQn9ub+nOfxka/bQNCbBf1H/9H/buUDdnxLrSL7/S/vqv8cHRlB/9vnf0knyN/V+XtVMhb5N3fD0QcA6NIHDG4+cw==",
+                "cannot get archive member name: Redundant 'g' header",
+            ),
+            (
+                "global-uid.tar",
+                "eNrt1DEKgDAMBdDMnqI3MKlt4+LgUQqCuIla8PhWcVIcW4TmLYEsGT4/s98hNYycMdeMnhOREKhhzYbuvbOOQY2QQVg3v8STUKZWhWnoqAJRpC3DjbPUbO13//HVf3IalJX+p8+/9j/IXz/zbzj+f5T8k+vl8wshRJEOwNcqRA==",
+                "cannot get archive member name: Unsupported pax global extended header attribute 'uid'",
+            ),
+            (
+                "global-xattr.tar",
+                "eNorSKxgoDUwAAIzExMwDQTotIGBsSGDobG5kbmJIVTczNTciEEhnYEOoLS4JLEIaCXDyARGpgrBzh6ePpF6FYklJUV6pcWpRXoVtoZcDKNgJIASOtgBytTmpqa48z+QjZb/Dc2A+d90NP/TPv71EwdB/Buhx7+xuTmDgsFo/NMcOI4W9KNgFIyCUTAiAQB6Yy/w",
+                "cannot get archive member name: Unsupported pax global extended header attribute 'SCHILY.xattr.user.x'",
+            ),
+            (
+                "long-end.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUKKfOAji3wg9/o3NzRkUDEbjn+bAkYthFIxgoKevp+/gk5+X7pOZl03D/G9mYoIn/5ug5n8gZWjGoOBDt/yvoDBS479Ev2I0E4xgAAA7SSvU",
+                "failed to extract archive (Damaged tar archive (end-of-archive within a sequence of headers))",
+            ),
+            (
+                "long-gnu.tar.gz",
+                "eNoBJwHY/h+LCAAAAAAAAAPt2M1qwzAMAGCd+xR+gjry73X35SUKW7vSkMHmwR5/bhmDhLaBBcsu0ndJycWuZUkoSUNxXRa9vzyz+fPyG2000eHv+2A6BOXLbw3g6zPtPpSiWKpFW73VT/37eOiP46nQGjfi/hd/a+LkLuTbEn0E1RfazwTz+Cf9soJ+XUHvi6l9qo+DIv7npA7O3an/flr/LZoQQHUUB8A8/4dc+je1NyGqaaH/m2v934N6LrSfCeb5f2hS7VPhI+mh+BrL/X82/1njnAVlKK4a8/xvof6jk/mvlqTfCNT+l+IWivgv138zr/+IVuY/Ct8y/LHWQv+/+v03yPxHQb7/8pb7f/EB8B/zX+cRFFJcTub5L4QQQgghePkBmBKccAAoAAD5SZ1H",
+                "1600000000 sha256-W2/SiweH2IAfamefccGsmjKu5Ilphjst5ae3KPqi8mQ=",
+            ),
+            (
+                "long-pax.tar.gz",
+                "eNoBOwHE/h+LCAAAAAAAAAPtmE1qwzAQhbXOKXSCyDP6cTeFLrPsFQxxk1KTllQBH7+uaWtsmgYaNBHofRsZbUZ49N74ORqVnGqg9n5cB5br+Ey25trR135gR0r79EdT6vQem+NQUqJWhqzN2jw8Nv2mbbbtMU2NM33/6b9187tQUcXESvdpjjOn8P4zO/3WxP19NNsrMO0VmKdkrG79fnNHou2fog7O/eH/fu7/liwHpUU0Wbj+u9fDDiIplxzmP0/eMM1/j/kvAQWnu+fDy/gNsMsS2FNCoumS17g8/xf5z7KvrNIscbsK138O/k8B+e9WEPF3/tsLAC/PDIm2X/Z/Xvo/eYv8J0EPRRZNDvPf/pb/Aua/BMx3U/7DP+DiGOZ/8gD4j/xHREqTxH0sXP8AAAAAAKAsPgA1KQqiACgAAEqjnhk=",
+                "1600000000 sha256-W2/SiweH2IAfamefccGsmjKu5Ilphjst5ae3KPqi8mQ=",
+            ),
+            (
+                "long-twice.tar",
+                "eNrt1jEKhDAQBdCp9xRzAmNikmndPpewWkRQcLOwxzfINlrYGRbmv2ZCmgQ+HybT/dpCQthncZ772XbixNvffbTREYcKf6PPOw9reZJ0akxj+rTMrzTO0435R+8v8vfH/MuwkThVy59ZafyUzZdAL/Qf/Qe9shn+YP9z5/2vEyFuq/Vf7/73fKADAAAabU7+PUU=",
+                "1600000000 sha256-aHkhiKzCKF6amwzwWDEZlUZerwL9Sae9PD6NwsJ9pMo=",
+            ),
+            (
+                "pax-end-zero.tar",
+                "eNrt1D0KwCAMBeDMPYU30PiXqUOP4tZR2hQ8fkU6CR0tBfMtkSwKjyfDeKaiENqs+tnO6MiSx2cfMVpQ4YO3wXVyOuqVMCfW6Qf52z5/RwTKSP7DbQuIieVUPul/9P69/+j7/se6UkX6PxxalRPvK+siP4EQQkzkBl4jK9I=",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "pax-end.tar",
+                "eNrt1D0KwCAMBeDMPUVuoPEvU4cexa2jtCl4/Ip0EjpaCvotkSwKj6dAf7pg7+ss2lnPZNmwo2cfKBhA/8Hb4DolHuVKGJOo+IP8TZu/ZQbUM//utgWmgaWYP+l/cO69/+Ta/oeywjz73x0ZTFH2VVSeP8GAbgviK9I=",
+                "failed to extract archive (Damaged tar archive (end-of-archive within a sequence of headers))",
+            ),
+            (
+                "pax-global.tar.gz",
+                "eNoBUgGt/h+LCAAAAAAAAAPt18tOg0AUBmDWPgXGPcwMc2kXJi679BUYGIRIoeFi+vhlrEYlqUTTQZP5vw1kNofk9D9zGsVR/PCYHncmzU0XOEHOLj0Jkfzj3Z5TQhUPwic3n/PV2A9pN5Vfo9Y/JFiYtfu9aYb7bUaMEXmR0o00lJjCbLVIBBFaipyxbDOdkyI3N3/9zXA9Q3uIXdewoVZCXM7/9E4TxRSnb+dSTo9QuP4wy/P82/6n0XAcHNY4j3j+Tf/lrP/Tr0UE4So98bz/panrFhPdWzb/3dhEfemuxuL8p2yef5Vw5H8Nd7exrpq4LzEDvGTzX1fNs8say/f/bP+jhDMVhMz1YmJ5nn/b/37UTv8D/Hz/V4mi2P/X8N5/7bDGcv4/3f+Sve7/Cfb/VWjc+16z+X9pq9zlBfCL+S845j8AAAAAAAAAwFWcAAaBsQwAKAAAPUGuHA==",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "pax-time.tar.gz",
+                "eNoB1AAr/x+LCAAAAAAAAAPt1D0OgkAQhuGtPQUnYP/ZysTS0itgpLCgwTXh+AIhIZhoYrGrkfdplkAxE2a/iVIkpwbB++kcPJ/Ts7bBBKfn95VxWhQ+fWtC3G+x7oaSOWr9oFKW8nCq+2NTX5ouTY0Xc1/mb8LqLiitjHai6NO0s7bx+RtbtPHaNntdzb8/lMHvvt0WMomyTl5jvFWVc2/2v1n2v572vw1eFFkyufH890R906I8J6/xUf6VHfPvhs/kPwPyDwAAAAAAAAAAAPyPB9ezHH0AKAAAAiRn2Q==",
+                "1600000007 sha256-buNXuUrSKrDEzZjDIa/sBGjzALLb5/sRX+C47SKJRg8=",
+            ),
+            (
+                "pax-twice.tar",
+                "eNrt1rEKgCAQBuCbewrfoM7Umxp6FLfGqAvs7ZNoEhqNwP9bTm5R+PlBpfqGTLy/Z1bO+8yjWHH87AMHS8Z/8DY6do1bvpLatMb0Sf7Buff82ZX5h7wyCflXx9asUZdJ+9QRoP/of6P9P9H/Bmkff/D/s2X/RxEyA/pf3YzWAwA06QLSFz1C",
+                "failed to extract archive (Redundant 'x' header)",
+            ),
+            (
+                "pax-unicode.tar.gz",
+                "eNoB9wAI/x+LCAAAAAAAAAPt10EKwjAQBdCsPUVO0CTTtMGF6NKlVwhYsFhENEJv4jVcufAU9UbWIkgr6iq1mP82Kd3MwHQyUyeYd7JmkqQ5a92zeVaxIaPV431KWjGe+E+NscPe2V0dso9YAxSJSMwWtpxndpnt/MR4U/dn/SlufQtSSVKS8dJPOm2B11+N+da61cSJ67E6V6fqMvp1StAjJ6Y1vzHuTZ1q/eH+p+79n5JhvJeeDLz/c7R70IYx/5PX+U+Y/30gxYt8s252AGwA4XGi8B7j+/zv/v8ZKWPGyf9qEnz/AwAAAAAAAAAAAADA/7kBZciFQAAoAAAjXXpl",
+                "1600000000 sha256-F6C6ugofsVbST7i07y0oVqE7jiPPT0kL7rihgne9R5M=",
+            ),
+            (
+                "record-bad-size.tar",
+                "eNrt1LEKAyEMBuDMPkXe4DSnBgeHPoqFQjscHG0KPn7luEno6FF6+ZZIFoWfX4HxbMMhbLPp53Z2MxN7t++jiwQYDngbvF9Snu1KOKe11EPyj95/z99zn3+kln/V/Icji4s8llt2cQ8jGUe4FrlnmapJCUu+GlD/SabyA/8/9f2fmQGt9n+4i1ZbKaVO6QOW3TJI",
+                "1600000009 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "record-bad.tar",
+                "eNrt1D0OgCAMBeDOnoIbaMtPJwePwuZotCYcX0KcSBwhJvRbSlggeTwE2lsy9r7MrJ5ljZaJHb77AQOB8R3uBvcl8cxHwpiOmLrkH5z7zh9DnX9+AGCS5t8ckjmi7KvMaUoTqMHIHH/w/1Pdf8sMZtH+N7dp55VSakgP0u8sWA==",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "record-empty.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUJBYQZf4NzMxISX+zQzMGRQqRuOf5qBEP3EQ5H8j9Pg3NgfGv8Fo/NMcOHIxjIJRMApGwSgYgQAAl0EoPQ==",
+                "cannot get archive member name: Invalid empty pax extended header",
+            ),
+            (
+                "record-first-bad.tar",
+                "eNrt1D0KgDAMBeDMnqI30PQvk4NH6eZYNEL19BbRRXGsCM23JHRp4fHKUF6XkXPHzO7z2NGQJovnuUevQbkP3gbLzGHKV0KdYkif5O+tfc/fPPL3mPNPkn9x26Zi4LHnNjWor31tQFSB2/CD/1/f+2+IQHXS/+IGaboQQlRpB5RrL/I=",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "record-no-end.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUJBYQZf4NzMxwR3/Rkbo8W9maMygUDEa/zQHhkYKBYklGbYl+hVcZgqJtknJDKNgBIES/cRBUP5j5H9jc3MGBYPR/E9z4Mg1mgdGMgAAcr0tiQ==",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "record-no-equals.tar",
+                "eNrt1DEKwzAMBVDNOYVukEi2palDj6J06RhaFXz8mtAppaNDwXqLjBYbPt8O/S2NlrLP5jj3MyVlzfTZCwkDlhPeBq+n26NdCWParJ6Sv+T8O3/mY/5CCbBG/t0R42Z+v/hcJ0FbbxOEgfhsf/D/f/U/qQIu0f/urtH3EEIY0hum9y1W",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "record-no-name.tar",
+                "eNrt1DEOgCAMBdDOnoIbSCvQycGj4ORotCYcX0KcSBwxJvQtJV0g+fkItGcz9r7MrJ7ljBMTO3z2AQOB8R+8Da5T4pGvhD7tMX2Sf3DuPX/COv+AOf+k+TeHZPYo2yxjGryZ1wFUT2SMP/j/qe7/xAzGav+bW7TwSinVpRtICSzM",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "record-short.tar",
+                "eNrt1D0OgzAMBWDPnMI3ADs/nhg4ipk6otaVcnwi1ImKMQgp/hZHXhLp6cWgvamSlI5ZnedxpiAskX77TJkB0w1vg+/H9F2vhD5tWm7JP8d4nT/zOf9MAbB4/s0R46b2mm0sA6PO6wCuIzbqA/7/v/4HEcDJ+9/c4n13zrku7QVTLSw=",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "volume-end.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUKKfOAji3wg9/o3NzRkUDEbjn+bAkYthFIxgUJafQ5f8b2ZiQkr5b2poyqAQRrf8r6AwUuMfADFRKAE=",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+        ]
+        for (name, archive, want) in cases { assert "$name: ${unpacked(name, archive)?}" == "$name: $want" }
+    }
+}
+
+test "unpack: odd names, links, times, sizes and types" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str)] = [
+            (
+                "link-both-2.tar",
+                "eNrtlr8OwiAQh2/2KXiCwlH+TCbqal8CHdRoamMx6eN7aVysLg7QJty3HGGB5Pi4X4T0KMJbO1ZiWsc11l57g+99h06DsBnuBs8+hgcdCWUSZVhA//W0/7X3IBT3PznbFTAFE+Uhi//OmP/8t+x/Dnbsf9F0YZjff/2V/xwiiIH9Tw46cbu01y7E85qyIP8GhVHJSm6ae3tq6BXMNv/Np/9UkOb/Ppv/QnD+Y8rs/3EB+V/9zP/I859hGCYZL2MpWbA=",
+                "1600000000 sha256-+GEvuQqjXJ2TdDa7GcSbR7y7248oqe656TZKVPIdmeY=",
+            ),
+            (
+                "link-both.tar",
+                "eNrtlzsOwjAMQD1zipygidN8JiRgpZcIDIBApaJB6vGxKhYKC0PSSvFbHGVJJOv5EyE9ivDWjpGYxvGMtdfe4PveodMgbIa/wbOP4UFPQplEGRaQfz3Nf+09CMX5T852BUzBRHnI4r8z5j//Lfufgx37XzSVrOSmuben5tJeZ/PffPpPAcn/fTb/heD6z5RIF4b5+7/+2v8cIoghm//l9n904kaVvwvxvKZdkKeB4ur/cQHzv/o5/yP7zzAMk4wXtsBZsA==",
+                "1600000000 sha256-1y6689sdHu2g9rjbFASmJm8/OaR37PY5AxRCTQ0OV30=",
+            ),
+            (
+                "link-long-dir.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUKKfOAji3wg9/o3NzRkUDEbjn+bAkYthFIxgoKevp+/gk5+X7pOZl03D/G9mYoIn/5ug5n8gZWjKoOBNt/yvoDBS458e5f8oGMzxn0KX+h9//sdo/5kYjLb/RsEoGAWjgKYAAN2zOQk=",
+                "1600000000 sha256-AO9dCq4ulyQ3J6tq/l6K/Hdirr8mCZo5XWcIoWdSi5E=",
+            ),
+            (
+                "link-long-empty.tar",
+                "eNrtlD0KAkEMRlN7ipxgZzJ/abV2LzFYiAgr6Hh/w7LVVlrMICSv+cI0E3jka9AfL3DOawr7XGeKHDjR9l6oBMA8YDd4v1p9ypegk+bqH/gPe/+RGdCb/+6cDmAoZnKTO86P5TrflnvH+y8pfd//EkSA52H3j6jVf3OXIf3/k39fcpT+D3WUf739bxiGXj40yDhj",
+                "1600000000 sha256-sppwDoYRNjPwclqoOeiPjwLbe+kqtgWqfOwedDXZapA=",
+            ),
+            (
+                "link-long-file.tar",
+                "eNrt1cEKgzAMBuCc9xR5Amtr01yd1/kS7jJEcLDV918RL8rw1iA03yXFi4Wfv4mQX50w0TqT41zPtmHH3m7fgw0OkATuBss3Dp/0SyhTNMMF8nfH/BtmwFrzz+5+A1WwylSm7d/zqx/nKWP/g/cn/ff7/qdhCfAh1n/EUvOXeP/VlfN/iuz/8/7/2f+k+19Cp/tfKaWK9APbHTlZ",
+                "1600000000 sha256-P1p3BKvFneBK9gjFpwsHzNn1EjuwCGLAmdAE1wnh9ZU=",
+            ),
+            (
+                "link-pax-empty.tar",
+                "eNrt1bEOAiEMBuDO9xS8gVegdHLQN8FJo7lcTkzu8SUXJ6IjnAn/t5R0gaT5aaL6xkxFtpqVdTuzU6ueP/3AwZKRBm+j1zPFJV9JfUqH+Afzt+X8nSqZEfOv7jQQdGyOa5P8B+9/55+lzH/ILbMi/9WxM4/bdJ9juh7xFfS4/y/75//b/hfs/xbOCD0AQJfeclE6Bg==",
+                "1600000000 sha256-kOSF/aQrHz109ClP8wL6IRfuQoCx1eTXCm5X7iWW6YQ=",
+            ),
+            (
+                "link-pax-file-missing.tar",
+                "eNrt1bEKAjEMBuDMPkXf4C69Npkc9E3qpChyaIQ+vuVwOnVsFfp/S0qXFsKfGNU3FhrjUot1Xc48qdfAr3th8eRig7/R427pVp6kPtmQ/qD/ft3/SZXciP5Xt9sQdGxOuUn+JYTv+fdv81+YyWXkvzoWdzldz3Oy49aGjGnQ3f4//D7/n/Z/xP5vYY/EAwB06Qk07zsc",
+                "path '/t/x' does not exist",
+            ),
+            (
+                "link-pax-file.tar",
+                "eNrt1TEOwjAMBVDPnCI3oE4Te2KAm4SpCIQqSKUen6jqFGBMWin/LY6yJJL17UjldYl6v9Qkr8uZe7XqeL0XFkvGV/gbTe8YXulJalM8hh303+b971XJdOh/cecDQcPGMFfJvzj3P//2a/4LM5kZ+S+OxTxuz/sY4nBKuwDToLn9f90+/7/2v8f+r+GCxAMANOkDUCI7BQ==",
+                "1600000000 sha256-P1p3BKvFneBK9gjFpwsHzNn1EjuwCGLAmdAE1wnh9ZU=",
+            ),
+            (
+                "link-pax-hard.tar",
+                "eNrtljEOwjAMRT1zCt+gdZrEEwPcJLCAWqEKjNTjEyqmMDEkVLLf4ihLIlnP/gL16TMcwlozZV3PNLBjT5/7SNEBhgZ/g+dD0j0/CTqRLm2g/67s/8AM2Fv/q3PYgaEY6U5N/I/e/+Z/MP9bcDT/VTOn5f/+u6/8F4kAF/O/OhRxut7GOclln7OgTQN1+/+8gf1f+s/vSIDUIpwo998wDL28AH79SVA=",
+                "1600000000 sha256-1y6689sdHu2g9rjbFASmJm8/OaR37PY5AxRCTQ0OV30=",
+            ),
+            (
+                "link-pax-soft.tar",
+                "eNrt1zEOAiEQBdCpPcXcYIFlmMpCb8LaaDRmo5js8SUbK6wswE34r4HQQDL5DCSqz2Qqso5ZOa5zO6pTbz/rwQZHLA3ORq9nio+8JfUpDXED9Xdl/UdVYoP6V3fYEXQsDVOT/Afvf8u/IP8tHJH/rs1x+X/+bSjznx+AxAvyX531fLvcr3NM533EXdBh/z9toP9//f/EG2I3If8AALW8AXZXSBk=",
+                "1600000000 sha256-ZbRt1WQomp4kWA0wJcnXkD8Wy/lXpMl7Fl0BB61qZwU=",
+            ),
+            (
+                "link-zero.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMoKevp+/gk5+X7pOZl03D+DczMcET/8ao8Q+kDE0YFLzpFv8KCiM0+hkSGZIYRsHIBSX6OXQp//Hnf4zy38TAnEHBaLT8HwWjYBSMApoBAChZKy8=",
+                "1600000000 sha256-ZhVImpwLD8UgXEo6ZT4UQEUtl0U99v4iDoGVTo3W7DY=",
+            ),
+            (
+                "modes.tar.gz",
+                "eNoBJgHZ/h+LCAAAAAAAAAPt2UlOxDAQQFGvOUVuYJeH+DxcAYzE8bHTLFAjhLyoalD9t0mrNxXJ+s40YlCXJhG5jtP98fotpede5fP/U84SjqZ/aiG8vY7nl+OwGPUXjZjUZ/yw7l/WP9+vfy4tHPpnFtyv//vTo88AjzTi2pl1/b7/f+u/pkL/Fujft9l/0u7s6n/v+l96p38L9O/b6l97RrptAFv9C/2boH/fZv/qM26Nb93/50L/JujftxHPWpVnrKjXlJ3n/yL0b4H+fRuxm/Tfd/vn/Z8J+vdtxNqb8ofW2fQ1ZKP/lrn/N0H/vs3r/6Q7Y13+15Cd/ivf/03Qv28jZvUXACvwzef/JvRvgv4BAAAAAAAAAAAAAAAAAPh/PgAxlJ5yAFAAAB2oobs=",
+                "1600000000 sha256-R7e9RDc4o0pwfTbBNdHXGcmsVRD6EEuqkcxy/xMcePk=",
+            ),
+            (
+                "name-both-2.tar",
+                "eNrt1k0KwjAQBeBZe4o5QZNJ87MSdJ9LZKUi1KIj1NsbiquAy0Zh5ttMyKaBx2PKsD1bpRDWWbVzPdOYXPL0uY8UHWDo8DZ4Prjc6ydBprksXfKP3n/Pn3ybf6xXuGj+myOHc+Hzns1rB0qcwQzmkG/TKV+m66/6b5v+10ERMHfrP6LU/NksWgLB2JQ/+P9z7f4fUwK03fovd/8fdesrpZRIbxWNPUQ=",
+                "1600000000 sha256-aHkhiKzCKF6amwzwWDEZlUZerwL9Sae9PD6NwsJ9pMo=",
+            ),
+            (
+                "name-both.tar",
+                "eNrtlj0KwzAMRjX3FDpBHDn+mQrt7kt4SkshDa0L6e1jQpd6aCabgvQWGS02fLwPJ6hPn/HWbjNTzu1Mg9fe0GfvyGlA2+Bt8Hqm+MhXAk861alTuE9juE63ivk7Y37kb77zz4McYGiWPyLT+CGpBQS+zLF+/rv+kyn73+UVLs3859v/pHGO6XJM6n0QGzj2f/yD/58u/R+8B+zF/+qcxXpBEASWrBmNPUQ=",
+                "1600000000 sha256-FheCko9H2tV0uQEztThxwwJRPjJYSLz0czZfCDMo/kg=",
+            ),
+            (
+                "name-long-empty.tar",
+                "eNrt1D0KgDAMBeDMniInsKZ/WXXvJZxEBAWt97eIiw5uFqH5lle6tPBIInyvSdi5M5NnnmcyrNnSde/Ja0CX4W+wb7Ff05NQplrVqg3LPIRxnj7s31v70j/d+09BBjBk6x8RhChQVP0P9r9+7n/DDNhkm/9y939XyQwIIUSJDoRCKrM=",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "name-pax-empty-later.tar",
+                "eNrtlkEKAjEMRbP2FDnBdNJpGzeC7nuJrlSEcdAKc3zL4MYRdNUiJG+Tkk0Ln/dphvr0BfZ+mYX1XM40sGVHr32gYAF9g7fB457TrVwJMulMZ/bxOh7jebxUzD849yV/955/GRQAY7P8EYXGD9nMoMhlSvXz/+k/ffR/KCucm/kvt/+3OKV82m3UBKn9n/7g/2fX/g/MgL36X52Dmq8oiiKSJwOrO/U=",
+                "1600000000 sha256-aHkhiKzCKF6amwzwWDEZlUZerwL9Sae9PD6NwsJ9pMo=",
+            ),
+            (
+                "name-pax-empty.tar",
+                "eNrt1D0OgCAMBeDOnqI3kP+6OHgUNkeimHB8CXHCOEJM6LeUdIHk5RGhPZGRtWVm9SxnqUmRkc/eSacAbYe3wXVGf+QrYUzBpy75O2O+85ev/F1eYeL8m1sw+LivE7Ahxdn/4P9Xdf81EaDg/je3cfMZY2xIN4sYKoQ=",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "name-pax-twice.tar",
+                "eNrt1D0KgDAMBeDMPUVvYNO/TA4epZujaIR6e4sIguJYEZpvSejSwuOVoT5TUAjHLO7z2NGRJY/necRoQYcP3gbrwmkuV0KbppQ/yT96/56/e+QfseSfJf/q0Oop8dhzl9W1bwpEE7hLP/j/7b3/jgi0kf5XN0jThRCiSTvqWS9h",
+                "1600000000 sha256-FheCko9H2tV0uQEztThxwwJRPjJYSLz0czZfCDMo/kg=",
+            ),
+            (
+                "name-pax-zero.tar",
+                "eNrt1DEOgCAMBdDOnoIbaBHo5OBRujkarQneXkKcSBwhJvQtJSyQfD4C9U0JeZ9nUs68xpksOXz3AwYLxje4G1yn8JGOhD7tHJvkH5z7zh9DmX96AGCi5l8dOrOzbIuMEe4BVGdk5B/8/7bs/0wEZtL+V7dq55VSqksPjU8sUQ==",
+                "1600000000 sha256-aHkhiKzCKF6amwzwWDEZlUZerwL9Sae9PD6NwsJ9pMo=",
+            ),
+            (
+                "nfd-binary.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUJBYQZf4NzMxwR3/Jsbo8Q9MAAwKFaPxT3NgZKiQkVKUnJFYVJxaYuvk6ecYFMllaKJQkFiSYVuin3qmkYthFAxfUKKfOAjKfyP0/G9sbs6gYDCa/2kOHEez9ygYBaNgFIxIAACTHDPJ",
+                "1600000000 sha256-Vwpuu8XbNCL0/JhZj2M1iSIUwnqnW3MX/yRnIOHs+So=",
+            ),
+            (
+                "nfd-hangul.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUJBYQZf4NzMxwR3/Jqbo8W9mZMCgUDEa/zQHxuYKBYklGbYl+g9bGh62LnzYtkLhUctqhYe7Zp9ZrPBqQwNQgIthFAxXUKKfOAjKfyP0/G9sbs6gYDCa/2kOHEcz9ygYBaNgFIxIAAAdWjuc",
+                "1600000000 sha256-TkbRd9unXukLCnbbFPWKNwOrHEpvXn3SgiXB1GFN9VE=",
+            ),
+            (
+                "nfd-header.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUKKfeqaRDvFvZmKCJ/6N0OLf3NDQlEHBYDT+aQ4cuRhGwSgYBaNgFIxAAABQvBuo",
+                "1600000000 sha256-sr0Flidx0yo4kL0P/wF+1lR4Tu4l4OOfr8eqZDNJsQI=",
+            ),
+            (
+                "nfd-link.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUJBYQZf4NzMxwR3/Rkbo8W9maMygUDEa/zQHhhYKOZl52QWJJRm2JfqpZxq5GEbBCAIl+jkDn/8xy38TA3MGBaPR/D8KRsEoGAU0AwAKCS51",
+                "1600000000 sha256-grT09EEDlDrqngqQaZbAB5dmc2tvgfAypReX0rH7Heg=",
+            ),
+            (
+                "nfd-long.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMoKevp+/gk5+X7pOZl03D+DczMcET/2ao8Q+kjAwYFHzoFv8KCiM0+hlK9FPPNDKMgpEb/4mDoPw3Qi//jc3NGRQM6Jb/R27578g1mgdGwSgYBaNgJAIA9M8tCw==",
+                "1600000000 sha256-Vwpuu8XbNCL0/JhZj2M1iSIUwnqnW3MX/yRnIOHs+So=",
+            ),
+            (
+                "nfd-order.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUJBYQZf4NzMxwR3/xubo8W9mZMigUDEa/zQHxoYKBYklGbYl+olnpp5puLZOofBM+5nFCg+WzlA428LFMAqGNwDG+yAo/43Q87+xuTmDgsFo/qc5cBzN4qNgFIyCUTAiAQD9Azbx",
+                "1600000000 sha256-3Bra8C/alApzbDsXSptkjVnGkknWeLpIBhWyTzivVHU=",
+            ),
+            (
+                "nfd-pax.tar",
+                "eNrt1LEKgCAQBuCbewrfIM/Umxp6FIegUeoC196vh0qiSWg0Au9bTlwUfn8Z6tMZOXfPrJz3GgcyZPHZ9+gNKPfB3WDfOKz5SGhTDOmT/L217/mjL/PPDwBUkvyrQ6ti4GXkfj6PDkRjuA8/+P9N2f+BCJSW/lc3SeeFEKJJFw9hLRI=",
+                "1600000000 sha256-Vwpuu8XbNCL0/JhZj2M1iSIUwnqnW3MX/yRnIOHs+So=",
+            ),
+            (
+                "size-binary-minus.tar",
+                "eNrt1D0OgCAMBeDOnsIb8FNaZr0JHkHx/EqIiYozONBvKWGB5OU1Qn068UR5JuXMZ4PeemeuezZsYaQGf4N9i2FNT0KfogpN8mfnPvkfD6/8DSIyjFryr24aQHQsquW3/t/r35b7Hz1J/1uYpf9CCNGlE8tUMdk=",
+                "failed to extract archive (Tar entry has negative file size)",
+            ),
+            (
+                "size-binary.tar",
+                "eNrt1D0OgCAMBtDG0VNwA34Ls94Ej6B19+gSYkLEGRzoW0oaEki+tATtqSQg5prUNZ+1DSY4/fS99gYEdvgbnAfFPT0JYyIZu+Tvnfvkf5Ur0zt/RHQgFOff3DIDGxjJ7bf5L+vf1PvfBuT572Hl+WeMsSHdWsQmag==",
+                "1600000000 sha256-wZ97jn1i1kLPOCD8NjWB/diA/vuBPg1Md5n9xBZizjs=",
+            ),
+            (
+                "size-huge.tar",
+                "eNrt1D0OgCAMBtDOnsIbQPmd9SZ4BMVZb64NmhhxBgf6lpIyQPKljVCeJN7aVEle0xm1V97g3XfoFPS2wt9gXWKY6UloUxShSv7OmE/+O91tx+WVP6I2lL/k/IsbOmANi2L6bf6f9a/y/a+95fmvYeT5Z4yxJp21pC3Y",
+                "failed to extract archive (Tar entry size overflow)",
+            ),
+            (
+                "size-minus.tar",
+                "eNrt1FEKgCAMBuA9dwovEDp1+lw3sSPUun8igWTP2YP7XiZDUPjZGL5nskhUatbWckYXbfR49wMGC4o6/A3Og9Oen4QxsU5d8g/ev/Kfsd555k+EBpSR/D+3TCAGxnr7bf7r+rft/neRZP57WGX+hRBiSBdgvyY+",
+                "failed to extract archive (Tar entry has negative file size)",
+            ),
+            (
+                "size-pax-bad.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUJBYQZf4NzMxwR3/hobo8W8GFFKoGI1/mgNLheLMqlTbCi6GUTASQYl+4sDnf8zyH8hjUDAYzf90iP+kQRD/Rpjxbzoa//QATqMF/ygYBaNgFIxIAAA1AzhW",
+                "1600000000 sha256-fDqnVVj0STVfbkToIvIS+7KXlvMXbTuj5UNjissQba4=",
+            ),
+            (
+                "size-pax-long.tar",
+                "eNrt1b0KwyAUBeA75yl8g3r9u1OH9k0sZOgWGgOhT18JnZJ2KtoEz7dccVE4HE1Uns7E+2Vm67ms2YoRx+/9wMGQ8hXuRtOY4iMfSW0a4lwl/+Dc1/yZzTr/wJbUjPyLE6fG+7M/6x+ZjuCA0inu4P3f9N+KkNLof3EX9Lbx/t/+/v9/7L9H/2u4ov8AAE16AVC9RJs=",
+                "cannot get archive member name: ",
+            ),
+            (
+                "size-pax-minus.tar",
+                "eNrt1b0KwyAUBeA79yl8gdBc/+6UoXkTAxm6lcZC6NNHQidJRm3A8y3KXRQORyOV1yfi3L4m+brv2YgWy7+5Z69JuQp3o88SwzsdSW16hbVK/t7a8/zZ5Pn7NFIr8i+OWS3P7zx0fCNoT7yHC7z/Ou+/ESHVo//FPVD7xvs//f//P+q/Q/9rGNF/AIAmbRiHOL4=",
+                "cannot get archive member name: Tar size attribute overflow",
+            ),
+            (
+                "size-pax-over.tar",
+                "eNrt1b0KwyAUBeA79yl8g/p/ydAheRMDHbqVxoL06Sshk6TdtKGeb7nionA4Gqk+mbFz68zKua6VYc1WbfteeU3CNbgbPZcYHvlI6tM9pCb5e2s/52+5zN/rnH9C/tWZQSy31/UyfHUi+E/xHA7w/uuy/4aZhET/qxtR7c77P//+/9/rv0P/W5jQfwCALr0B4b8/Hw==",
+                "cannot get archive member name: Tar size attribute overflow",
+            ),
+            (
+                "size-pax-space.tar",
+                "eNrt1bEKwyAQBuCb+xT3Bs1d1JsypG9ioUO30lgIffpI6CTtqA34f4tyi8LPr4nqGzLzfl+zct33Mpqak888SFBi3+Bu9FpSfOYjqU+PuDbJPzj3O39xZf4hj3hF/tWJ8nJ/3yZWPhF0J53jAd5/Lfs/mhEP6H91M1rfef+v////v/Xfo/8tXNB/AIAubVyLONU=",
+                "1600000000 sha256-kOSF/aQrHz109ClP8wL6IRfuQoCx1eTXCm5X7iWW6YQ=",
+            ),
+            (
+                "size-pax.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUJBYQZf4NzMxwR3/hobo8W8GFFKoGI1/mgNLheLMqlRbIy6GUTASQYl+4sDnf8zyH8hjUDAYzf80B46jGX+E5/+kQZD/jTDzv+lo/qcHcBrN/6NgFIyCUTAiAQDFzzhb",
+                "1600000000 sha256-wZ97jn1i1kLPOCD8NjWB/diA/vuBPg1Md5n9xBZizjs=",
+            ),
+            (
+                "time-bad.tar",
+                "eNrt1D0KgDAMBeDMnqI3sOlPMjl4lA4ODoJohR7fUpwKjhWh+ZaULC08XiO0pzP2vsysnuWMlg07fPaEZED5D94G1xnDka+EPu0hfZI/OfeeP/o6f8orlST/5tCqLa7bMiGlAURv4hh+8P+buv+WGZSW/jc3S+mFEKJLN7PILAg=",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "time-big.tar.gz",
+                "eNqT7+ZgAAPmtxetuRoMBFwvaq6JcS1LEPoc2R99gWOa3t0fK3V0WlY8sD3bYmDAH5e1xGKu6/vtM+c+/2aWu+XizMf2EbkuPz9ddDmmWLo3yH/Or0VXSo7mr1nK9lzv13aj96uv7nsf27Go5GPKp9//lv96y8KADN5FMbyzX/OJQYOBAQBOED2q",
+                "17179869184 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-minus.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUKKfSJf4NzMxwRP/Rgy6oKiHqzc1NzBkUDAYjX+aA0cuhlEwCkbBKBgFIxAAAJyyGRs=",
+                "1600000000 sha256-Oa5hnH1C0ek0aLNO10jQKFnzoNMm+KEdsNHt8nOFxk0=",
+            ),
+            (
+                "time-neg.tar.gz",
+                "eNqT7+ZgAAPmtxet+RwcRFofRkcffZMQ1/b1BpPyxuLWpoWKXK0pE37sf3bv3ZwnLro3Zy7hS9x98mfe/z2ze75ekwpUrDeduK/bd/UV4cB4kdLJtsmyO7ROd/+9W/jf8O37Gt1TKflq++/Xa9zLY0AGD9axyry8P5NBg4EBABs8OIE=",
+                "0 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-old.tar.gz",
+                "eNqT7+ZgAAPmtxcd+ZocBFgOWP7u+svYveGH3L4F2Y8+u/a3FBhEmmx8ZVT82m9X2cWYuBivyvtHf+X9CY4vWnJpX9SRv2HPs73cXf4uunX2rHHcYr/HOzb/r9z7f0K7x87KzT9+/5Vfnm/OAAN2X1msphUGMWgwMAAAyQU4fQ==",
+                "0 sha256-Kz7d0+VY3MRwGN0zhI0EyhGWl7cwkPeJHRYdUObZb5k=",
+            ),
+            (
+                "time-pax-bad-part.tar",
+                "eNrt1DEKxCAQBdCp9xSeIKujzrDFFjmKRYoUQtg14PEjkkpIaQg4rxmZRuHzTdCfLtj7Oot21rOxjOzMuSdDCMrf8DbY/yn8ypUwpi3kW/In567zR27zJ9SgsuTfHVoV0xqXr6EzjM/k8wvEGNI7POD/x7b/lhmUlv53N0vVhRBiSAfItS30",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "time-pax-empty.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUJBYQZf4NzMxwR3/hobo8W8GFFKoGI1/mgNLhdySzNxUWy6GUTASQYl+4iAo/43Q87+xuTmDgsFo/qc5cBzN+KNgFIyCUTAiAQD/cCr2",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "time-pax-long.tar",
+                "eNrt1LEKgCAQBuCbewrfIM9Ob2roURwaGoIoAx8/kSahUQu6bzlxUfj9DVCfTtjaPJNy5jUObJjw3nfoDCjb4G5wHsHv6Uj4p83HJvk7osf8DVKZf3oAoKLkXx2SVmtY1nnEt3Ugmgu9/8D/b8r+D8ygtPS/uklaJ4QQv3QB1FdEDQ==",
+                "cannot get archive member name: Ignoring malformed pax mtime",
+            ),
+            (
+                "time-pax-over.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUJBYQZf4NzMxwR3/phjxb2ZowqBQMRr/NAcmBgq5JZm5qbaWeAEXwygYlqBEP3EQlP9G6Pnf2NycQcFgNP/THDiO5uxRMApGwSgYkQAAIUox1Q==",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "time-pax-plus.tar",
+                "eNrt1LEKgCAQBuCbewr3hrpLPRoaehSHhgYhysDHT6JJaDQC71tOXBR+fwOU1ydszD2TfN5rHJhY47Nv0RIo88Hd4DyC29ORUKfNxU/yt1q/508mzz89AFBR8i+OUPmw+mVq0T5pjA2IWoTO/eD/p7z/AzOoXvpf3CxlF0KIKl0Eci1F",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "time-pax-space.tar",
+                "eNrt1LEKgCAQBuCbe4p7g7pLPRoaehSHhoYgyqDHT6JJaFQC71tOXBR+fwPk10Vi7TOjdD5r6oXF0LvvyDGgLXA3OI/g93gk1GnzV5H8nTHf+bNN848PAPDS/LNjwjUs6zwiuTeNoQFVi9D6H/z/nPa/FwHstP/ZTVp2pZSq0g2Wxi06",
+                "1600000000 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "time-pax.tar",
+                "eNrt1D0KgDAMBeDMnqInUNOfBAcHj9LBwUEQreDxLSIIimNFNN+SkqWFx2uA9MqIndtmdJ7bGQ1rtrjvCUmDcg+8DeYp+DFeCf80+OWR/Mna+/ztJX9CA2qR/JMzWvWh69saaQ+jyqtDBuLTQuFf8P/rc/8NM6hS+p9cIw0XQohfWgEzmC+3",
+                "1600000009 sha256-KkOlSXKGadT4FcgZWfS4kOUwk4gKxD0Njh1fTRCWO5M=",
+            ),
+            (
+                "time-tab.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUKKfSJf4NzMxwRP/RgychiYwDjARmBmD4t9gNP5pDhy5GEbBKBgFo2AUjEAAAJY7GlA=",
+                "1610612737 sha256-Oa5hnH1C0ek0aLNO10jQKFnzoNMm+KEdsNHt8nOFxk0=",
+            ),
+            (
+                "type-d.tar",
+                "eNrt1D0KgDAMBeDMniI36F/a7uIlHBVPoPX+luJUwc0gJN+SkqWFx2uB79kqx9hm1c92diH7TO7eJ5c8YGR4G5xHWfZ6JchUzMaSfyJ6yZ/6/EOKgBNb/ohC44d5ASVYMesP+u8f/c+1/5at/3L//3HQDiillEQXcP4oYw==",
+                "1600000000 sha256-NA4YdSkvEH1ERL0c4a4/p5gBxvYhcENL1MApX44fKY8=",
+            ),
+            (
+                "type-dir-size.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUKKfQpf4NzMxwRP/Rujxb2JgMhr/9In/pMEY/8bmpgwKBqPxT3PgxMUwCkbBKBgFo2AEAgBafCey",
+                "1600000000 sha256-NA4YdSkvEH1ERL0c4a4/p5gBxvYhcENL1MApX44fKY8=",
+            ),
+            (
+                "type-link-size.tar",
+                "eNrt1DsOgCAQBNCtPYU34LtsrTfB2krx/hJiRWcBIWFes4QGkslsovZ0JsxlZvUsZ+PEijfffTDB0sod/kbPneKVn6Q5JRUHyN/W+TsRWjXyb25bCCaW1Nml/8H7P/1nzvvfRvS/ff7HiPk7Yez/HnbsfwCAKb0YADW9",
+                "1600000000 sha256-pAH8q5Abjn8R5E+nwShNJW8HmWnp/GAah1xaYXaTNks=",
+            ),
+            (
+                "type-m-dir.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUKKfS4f4NyE1/k1MgfHvOxr/dIj/JLrkfzMTEzzxb4Qe/8bmpgwKBqPxT3PgxMUwCkbBKBgFo2AEAgDiTCfb",
+                "1600000000 sha256-cLo3E1ELGMF5vKDY+hHSyAJ6Qhn1qQMJY/Dhqp8j3H0=",
+            ),
+            (
+                "type-m-file.tar",
+                "eNrt1DEOgCAMBdDOnoIbQIHCrLuH0N1F6/0lxInFOJSFvqWkCyQ/HwZ5rshEdRbtrGcM2eeI7z5h8mCow9vgvng7y5UwJraHfP74lb9v84+EYFbNX9w8gRoY273L/59i/NP/kAmM0/6LW7T/Sik1pAc2Sigk",
+                "1600000000 sha256-dRJv+ddtjT3k0NZsZwz6UXo83/8v+FJJnjVurPtvlKM=",
+            ),
+            (
+                "type-m.tar",
+                "eNrt0z0OgCAMBeDOnoIb8NfCrLuH0N1F6/1tiBODG8SEfksbFpq8PIb2nMhEZYp6lt3HHDL69z35FMBQh9vgvng75UsYE9ujS/4J8SP/UOePSGBWzb+5eQI1MLb7H/sfs/Tfaf+bW7T/Sik1pAcqHigj",
+                "file 't/m' in tarball has unsupported file type 0",
+            ),
+            (
+                "type-n.tar",
+                "eNrt1LsNgDAMBFDXTOEN8nPiGgZgBxiAAsz+RBEVBR0Rkv0aR24S6XQR+J6vOOc2q+ds55A4MoV7X0KJgLnD2+A8ZNnrlaCTuK1L/oXoJf/4zJ88A87d8kdUGj+MAxjFxK1/7H/iDOi79V/v/z9Z/40xRqULy8AoAw==",
+                "1600000000 sha256-Vj5n+FxLtUQKiih1dz+gc4Mdy4N895hAmJKmdHOwmI4=",
+            ),
+            (
+                "type-odd-slash.tar",
+                "eNrtlsEKwjAMhnP2KfIEy9o1zVU89yUUQUSYoBV8fMvYxQm7LQjJd/lLLy18/CEVtqdvCPOUjWVO5zBIlBTm+xxyBGSFv8HrWY+P9iTYpKOO9uU+Xsp1vG3oP6e04p+//bcIAljU/CMa1Q+VzgSOWbz/3n9vgV3eSvvfev9/9z/OgL1a/+3uf5VOf+A/Lv0Pwu5fg8POZ6DjOI5FPssISjw=",
+                "1600000000 sha256-Ff4rXMy2U4UV/+xp0k3dHZUZ7xs/NYqie/vnReZ7Bxc=",
+            ),
+            (
+                "type-slash-size.tar",
+                "eNrt07kNgDAMBVDXTMEGuXzUsAmICcDsTxRRpaBLhBS/xlaaWPr6Cu35TIjKzOpZ9pAkCob3nQNHmKnDbXBfup35SxiTusP1yJ8RP/KPdf5IDLO3/JtbJjADU7fDD/ufhKz/PazWf2OMGdIDvh4oLg==",
+                "cannot get archive member name: Damaged tar archive (bad header checksum)",
+            ),
+            (
+                "type-sparse-none.tar",
+                "eNrt1D0OgCAMBeDOnqI34K/QWa/gCfQIUu8vIU4ObhKT9ltKukDy8hD4nm845z6b5+znkDgyhXtfQomAecDb4KyyHe1K0ElcHZJ/IXrJPz7zpxgA12H5IyqNH+YJjGLi9j/2P3EG9MP6r/f/X6z/xhij0gUTHygJ",
+                "1600000000 sha256-b42Th8Fxo+7bHQ4auJWg0NZUiGPFxfUur8sBnNAWhq8=",
+            ),
+            (
+                "type-zero-slash.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUKKfok+P+DczMSEh/k0NgclFgWEU0CH+kxgGPv6N0PO/sTkw/g1G8z/NgRPXaB4YBaNgFIyCkQgAPv0lHQ==",
+                "1600000000 sha256-NA4YdSkvEH1ERL0c4a4/p5gBxvYhcENL1MApX44fKY8=",
+            ),
+            (
+                "uid-long.tar",
+                "eNrt1L8KgCAQBvCbewrfIM9/NzX0KEJLW5SCj59Ek9AUSuH9lpNbFD4+A9QnM7L2mlk5rzNqUmTw3jt0CoRt8DaIR/B7vhL6tPnUJH9nzGP+iFjm7zDnnzj/6kiLuC4TvjUA+6Mw+g/8/6rsvyYCIbn/1c1cXMYY69IJCMM2wA==",
+                "cannot get archive member name: ",
+            ),
+        ]
+        for (name, archive, want) in cases { assert "$name: ${unpacked(name, archive)?}" == "$name: $want" }
+    }
+}
+
+test "unpack: tar files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str)] = [
+            (
+                "block.tar.gz",
+                "eNqT7+ZgAAPmtxdt+Q4Z8LBdkFE1z7j07LmNjgzDob+aosHmKk0S96JzKjeuzddJ3LXl9Va50vJ17vO37/s26f7nbctkkubWR3H0/95xJ+nP0VX1JtNef5FdHxCtKf/kfvQtJ53L+tz3T///I8MABQdS/GPubPrFoMHAAACTRTWr",
+                "file 't/f' in tarball has unsupported file type 24576",
+            ),
+            (
+                "char.tar.gz",
+                "eNqT7+ZgAAPmtxd38zYY8LgG9k/i/eT/bGEiA8dvYaVVJR4SgXcu3yhKjl4fGfh816zPK+7GuL9P5jX9WR3X9Dlp079MpeP3pp2doR/2N3Dz6l992lcmXWr+k13o6BOy3+fe6fo6PgZkMGWuUufNXwwaDAwAiyIzWA==",
+                "file 't/f' in tarball has unsupported file type 8192",
+            ),
+            (
+                "contiguous.tar.gz",
+                "eNqT7+ZgAAPmtxetuRoMBFwvrox1LUsQ+hzZz6Hn8Phf70Gt1lYB0T3LZybOqvwQpH/2pU5VfFrY+U2zFW+9OFPJHyYduK/WZGKu7+NFV4TX79P4WvxZ3n3lwZ3d/3Lv/n+wdcUNm5l/9v1fWW3NyIAEGnaXXZvodI9Bg4EBABYCN9w=",
+                "1600000000 sha256-Mi2zYyYlpsRcrnOHv6nuRMFlw0fOX1z1fRRQfXfmLxc=",
+            ),
+            (
+                "dir-size.tar",
+                "eNrt0TsOgCAQRdGpXQU74A/rcQuKCcuXECsKO0iM9zRvMu0tWqYzTY6xbzNuv63PLgf7/JMzVlSUBa6z7IdS8lNF1yX9Uwgv/d3Y3ycvytB/uroJAAAAAAAAAAAAAAAAgI+6AdaPGpI=",
+                "1600000000 sha256-Kb/pCu9YKNiGv2MsO32O/W9ohYyo3g7ZeWFChSp3GXU=",
+            ),
+            (
+                "dir-slash.tar",
+                "eNrt0bsNgDAMRVHXTJEN8sFJ5kFiAggS44MiqnQUBCHuaZ7l9hYrj3OnHGPdU7v19mMOWf31T8F5MVE62NYyLcbITxU72x79k+qd/upVjKN/l/776/1D2z+5RP8e9kEAAAAAAAAAAAAAAADwYQdAliiA",
+                "1600000000 sha256-+RkGZfdMYAm6WfEL1deiDFEEyFQSWhw3AMbziU0nqZU=",
+            ),
+            (
+                "dot.tar.gz",
+                "eNqT7+ZgAAPmt5dt+ZoNeNoSz9u6+k1omTD/8xeupR4F1U5XNJmZJy0MvZ9eOOXoNLvbVoHPV08KWh0af7tawluj8Mef9Hg3Q896k4mVVfbxx2IuvpKO3L7i+w3ns4ZyT+R//XGOFX98VX3y/vP1lXdsGd+l3F117/GVv+nv/nPdsWdAgP35zF5RmRsYNBgYADiWPzk=",
+                "1600000000 sha256-IIRe2ZrpIRhXieHNAkw46mz4eO5Pf1gEen+2PRPMqxE=",
+            ),
+            (
+                "dotdot.tar.gz",
+                "eNqT7+ZgAAPmt9e8+ZoMRFof9sW6hju8rLbdwbJCMHbvVIukBwtO6rr9y7/UdnLnybOcum6d0qtlHpeF/S7eHT0/lu/bZ9udF7Vkn7oHv9o2JfPaLvcr+lppoucr9E1bP6T+z9tfP3/PpcU/Ul59+R2v7+7foCxqzPNMcfbFC/9nGP993/hvfnTu/2CrxU//v1cGc2fPXNe983SayRd79nv/Yy/UM0DBv/PcdsHxrQwaDAwA3/RWlA==",
+                "1600000000 sha256-nqmdItmxsnk2C/jtcmyjJfdCAWqmn23ChObOysuQLE8=",
+            ),
+            (
+                "dotgit-file.tar.gz",
+                "eNqT7+ZgAAPmt5d38zY7CLhe7Iw9Gvbg74b5QjpF5g/EEnRv3pVuVmZiWsKo/M4zbevJni9fVomW5gUEST1PsDu+Pd9L4+L/f8UFcT6X7H2f3Lzunn5GbPW/wK3Xo6uv3/3Ia3p8x4T6Gc/n1wo9Ljk/a47N/+up77k3LM+6/8o67Mv+kxP/5Tf+Y2aAg4Ia+fWbr/xk0GBgAAAkiUdz",
+                "adding a file to a tree builder: failed to insert entry: invalid name for a tree entry - .GIT (libgit2 error code = 14)",
+            ),
+            (
+                "dotgit.tar.gz",
+                "eNqT7+ZgAAPmt5cN+Q4Z8LQ+PDNHSV2h87XK80SnNQJLiqq9QqfxecjOUfqx/2igWHRVGfe5mDlX5jy3irz+c26bVujlT/Eqas83/804dzf/bcnXfe6r868c+liTuc17g+1/qdAT+9tV/1/cdFz7yqJfivWRz/UXnXM/vfDeP5v/Hzd8Z7kRzM3/We72+/08rb/fN/1mZ4CBhvsfWAw6oj8waDAwAACZOU42",
+                "adding a file to a tree builder: failed to insert entry: invalid name for a tree entry - .git (libgit2 error code = 14)",
+            ),
+            (
+                "dotone.tar.gz",
+                "eNqT7+ZgAAPmt5f28jYbCDg8XG3cqm7w7+jnDYxKnUd+bFwbIiKyQNmjMr54mvT8Lznsgc9XTSqef7Xs2+Z+1SlP9n9frB3ocy3e98nfGt9uw3CbUveyGVfrDzT+M2T7Fb/wa/zU+xmBx6eU/WrP/f9mssTyPeHfn/+9fny9OQMSOCAp37B4zQIGDQYGAHobQOA=",
+                "1600000000 sha256-Kb/pCu9YKNiGv2MsO32O/W9ohYyo3g7ZeWFChSp3GXU=",
+            ),
+            (
+                "fifo.tar.gz",
+                "eNqT7+ZgAAPmtxcN+Q4Z8LAGyKuaZ1xWe1kZYcHQ8jtYS82sTUHgve79T0ne+/0N7+y5nWVb9H3W8TnXc2961b27bfTco/RPtuD2bPvYoF9HVuZfWf75g3R/ULTm+y/7p0mt5P2v829fPQMUPCi/y/jjQdhjBg0GBgDrRjTX",
+                "file 't/f' in tarball has unsupported file type 4096",
+            ),
+            (
+                "flat.tar.gz",
+                "eNqT7+ZgAAPmt1es+Q458LgGXl+TVCZQbTT/a0sKa43KtPMNK4ICXKTYJ1ZLeefNm/3c89flZUu+zDtbZRaYs2aj2u833WGTF/BtP/m3araeYoXL30XHM99zb1i+2fnYsn/uv943/pO/bfPlfMXUXc/+LP2/691+0akTfs8v+/Hv/OFLtsmH/8uv/fDf9sN/RgYoaPj/kUVYP+EYgwYDAwDCyk1T",
+                "1600000000 sha256-+s/uX0zemFOJ+15vWdF4ch4p14yWFNIubq3IGD10di0=",
+            ),
+            (
+                "implied.tar.gz",
+                "eNqT7+ZgAAPmt5c38h4yEGEJuO7zkPdNy4l57bxODJo5/a1BFwMtGF/ufea9f2d2nt/1LUtMv0yZbeT7/nbNvTSewzv7SqW21Z9VbZ+xe9stm7zvp4UeywXuz7CVvdugfDb3//lzkvff759y8V954n8GKPj/llXyrIIBgwYDAwD2ODiz",
+                "1600000000 sha256-M0uouW8uur/3rDM3/m3DqW1GQQr2FU1NtQ1EG8c1CBg=",
+            ),
+            (
+                "nested.tar.gz",
+                "eNqT7+ZgAAPmt5cM+ZoNeBwCz9u65jEoFtbMO8B7S6nwj9ORIxcWTl0Y9D9aJrVz6fxbnbvrUlflruvbPDd508GiO++9ryg5/g0Xnil/vor/Yc/yusC3bt/lPzj+T3H7b5zzV/25+bYVqs/N/7Yn1/tGOr3fE/75+d/pt69KMyCBB9L622VeHmfQYGAAAA5cP6U=",
+                "1600000000 sha256-TDhpaoFbPH66K+dxcGMWKzJYmt8Ki+zOHHr4Lhh3HAM=",
+            ),
+            (
+                "noname",
+                "eNoBAAH//h+LCAAAAAAAAAPt188KgkAQBnDPPcVG99x1/z2PS4GSaOgaPX6uVISHpGI02O93UbzMwsfMjr45pwkxPrBaj8/B9Dm+C2kzq8T9u9GKJ0xTHyzoO5+3jC1R6h/5If9876+esEYI1Sj1Jn8zyd9qoRPGCc/0FHn+xbGqms3ap4C1hP5v+3rfFXQ1Zue/yKb9b6xC/y9ht01dWaddgRkQpdD/VVmfKGvM3/+T/U9waWzCMurFJIi8/0P+Xe9I/wE+3/+tlAL7/xIe+TvCGvP9/3L/myzkryz2/0U43PtRC/1/acoD5QXwxfzXHPMfAAAAAAAAAAAA4Cc3iPQ7HQAoAADrnoGx",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "odd-names.tar.gz",
+                "eNqT7+ZgAAPmt7fs/Q4biDQUnrdtvSorY/1PuVBsWoljzwHnU0dMLZifP2C50yFgWLqiRXW/1M/fun27bLyvLd+VdWTms2W+npnx5s9f/3vzXMjry/75zw0qk4N/r5X8/Evp9OatUourVPI2Lj9mXMdnerzi4Z/DP38ut5S2Nr13Pe/D53j+6/cY12W+/n8h+X/donreL/bb1v7/zff7fPECEMes8Pjy5MeSon+Pn/m+n+uX/Owd5/uvGWv90t94YT8biLv++zXjVb/mv4xn/tvve+ftrSq3s3/tq35dd/ifLFx+Of3/n3/hjkDm9lvXjLN+8d/5H3rh/40jtjanZudbPX7/V3x+xX93VpDOousP//9fWfAfqJoBCRz4/5V3Tf38nQwBDAwAABCd7w==",
+                "adding a file to a tree builder: failed to insert entry: invalid name for a tree entry - git~1 (libgit2 error code = 14)",
+            ),
+            (
+                "one.tar",
+                "eNrt1r0KgzAUBeDMfYqU7uY/eR5DC0pFi8bSx6+VDiWDICVxyPmWiOvh3HvD8GAkMb5wxqzvIn7Xb6GcdFp8/1ujOaGGZDBPoR4pJYUKS/51FV4hcf5W6438bZS/M8IQypF/cs2t64YTgYL7P859NTUHzn8h4/5bp9H/HC5n5tueTQ1mQLH979r+nvr+297/0f0nuLKOUJn6MEH/1/yn2bPU+e+7/51SAvd/zvz9of3/2f9WfvLXDvd/Fh57v/j9/xzaK0vc/53z33DMfwAAAAAAAAAAAIC/vAH0H3I+",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "one.tar.bz2",
+                "eNoB8wAM/0JaaDkxQVkmU1l8oessAAFKW4DLsGgB/4ABzHZt30AMiDAA+M2GUgDQACMIwADQj1FTyYU0ABpoZAD1AEUkJNMGptDTQaDUwAPm+3tTdEoytb+UjBSQoSlLAgNAwANd4sn0E05DGQW8VwFTZNKL6zqpCJGXnVSvVaFs99f85X+xFsiiHA4xqgAHOPEuu5Sm/kSiBshoB0WQLe8KrIct4Y5tJ4NMiwRFgK9yIyOVEjCQsnPYMDbgaapUiKqBc68G20RvPGiPutpbGi6Uhbp8l0m8lzhDhKB2ISeYvFLDl0NDdQCkB6IfEA+i7kinChIPlD1lgDOLaE0=",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "one.tar.gz",
+                "eNoBAAH//h+LCAAAAAAAAAPt188KgkAQBnDPPcVG99x1/z2PS4GSaOgaPX6uVISHpGI02O93UbzMwsfMjr45pwkxPrBaj8/B9Dm+C2kzq8T9u9GKJ0xTHyzoO5+3jC1R6h/5If9876+esEYI1Sj1Jn8zyd9qoRPGCc/0FHn+xbGqms3ap4C1hP5v+3rfFXQ1Zue/yKb9b6xC/y9ht01dWaddgRkQpdD/VVmfKGvM3/+T/U9waWzCMurFJIi8/0P+Xe9I/wE+3/+tlAL7/xIe+TvCGvP9/3L/myzkryz2/0U43PtRC/1/acoD5QXwxfzXHPMfAAAAAAAAAAAA4Cc3iPQ7HQAoAADrnoGx",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "one.tar.xz",
+                "eNoBJAHb/v03elhaAAAE5ta0RgIAIQEWAAAAdC/lo+An/wDhXQA6G8pjJASUs0rIvNH+QktjM9Qdirotf+fIyJeyD5zCaYS1lKwQFEljjgu5GbD2UNJ3uCUdMaez1KUxzQspbd0deXUZ95f6TnOat0f1DVEz2Mgia8CrFQ4cBvGqgO4UMAgGeldyraNJPr04/WjPGQDsotPm3IR+Ii0O/u0Jw3PF0quOVtbs8LaC5yp4IxpKs2ZShS3P2FgQYmIA4afiA6Jh4UV0JveFyk484pTEw/UKnA8MGfVcQaQcgores353PrcgA/dGzfZ8ICymrdcKdBTxVrObxPmeidP9o4uQiSeZTMcAAAAAnHPOwkR90eIAAf0BgFAAACFv3NaxxGf7AgAAAAAEWVq7pIeX",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "one.tar.zst",
+                "eNoB6wAU/yi1L/0EWPUGAGKIGhuApW0DELbvbT4upSCuCblUdrebZDGQu7xU2gLXwbEAFCdapDAl/qmlHVuNjuFNxxeSAxmMdsmhLiBIXkZoNCJZlGOrh4UgBOPHKCpv5v5/BzRRHFt9jlJ0W/SYp+6PyYgTmv+q/P/m2OorIACDmXBmHv2THpBNxQF74REkgSaKA/r9Vy8ZxReGuWh8OCx7NsBUdQCQGNAI8sQApYbmxIlV5gEU0zUkABO5l4rGBqCSOhzwx3CiOiFlqQKwJi1gqQbdHYChwT5PBw+BzQgDq6k5t9kaAsdehiejBWvSKxfbKWb7",
+                "1600000050 sha256-hjttXvskPj+PkktGYIMFgwJMmsoV5XjfsFfkTqVTgdM=",
+            ),
+            (
+                "onefile.tar.gz",
+                "eNqT7+ZgAAPmt+cM+ZoMGFgvnJuzSN1ARMuWf/dEluxF25cr+uXxrThcfdr/36f/Nav6pfqumgefqzZ7f3OOs9TpgKKqr8Gezh1/D+4v+x4997rEfsOv/dNeP7359xcLAwzI32Y4njn3DYMGAwMADCIvcg==",
+                "1600000000 sha256-JlryzUQG7m9gftitCY2yJXzYu1x/YZuKBt6rctSQWCY=",
+            ),
+            (
+                "onelink.tar.gz",
+                "eNqT7+ZgAAPmt+d28jYYCLA4eBVy/pi48viUA5ftTygpsbkbn5xndjP78v9n0bpLn7+d+7ev0tO70z8++Fywx+uG5+f+ZkRzME9jgIEHxuJXb326wKDBwAAAn/8k8A==",
+                "1600000000 sha256-ZVYRBNp+YD+o0o4Piac56DtVw6P78mw/vvy4e0ZzcEI=",
+            ),
+            (
+                "onlydir.tar.gz",
+                "eNqT7+ZgAAPmt+d2CjYYCDA7eBWyzzi+Q06r4eFL+cMCgswX8xZJq+7KnfX6VfLGE5qxkTafd83W274z/12dR+0ap1+/Nl7el/dY6JB8MAMMfJjGrO/UsZhBg4EBAPKDJOs=",
+                "1600000000 sha256-pQpattmS9VmO3ZIQUFn66az8GSmB4IvYhTTCFn6SUmo=",
+            ),
+            (
+                "prefix.tar.gz",
+                "eNqT7+ZgAAPmtxetuRoMBFwvroxttb5wpOaa8gs2k6bT5l29TUoZTUdtz/Jc3tMoruW5rm/P1ts954pvhz7eap613zp3yhSzv9lKlyVuKbo9O/Fr4b/W5ZLZK8/NmP3v68b/x6yeLz1zyXPVP+erez98NZ/+TClahAEJNPTrql3LZWfQYGAAAPG5PYk=",
+                "1600000000 sha256-hSruyO8AZEmQn33U561e/DfGzWu5nxT9SIWX47VnS/Y=",
+            ),
+            (
+                "sparse.tar",
+                "eNrt0bENwjAURVHXTOENEhs7HoQJEBsQsz9WRJWCLpEQ5zTv67e3T+Fw89Bq3XbY73ana8utpM9/yXMKsYYTvNZ+f8YY/lSf1lP6L6V86Z/3/Use/W/6H+5xCQAAAAAAAAAAwI96A4ZPGpY=",
+                "1600000000 sha256-eIPyJg4hpRUyTBEe9CwTEPIdVuZZHIb/RXqBvTzF6q4=",
+            ),
+            (
+                "through-link.tar.gz",
+                "eNqT7+ZgAAPmt5ds+ZoNeNoSz885ZK5Q+O/c4XsrfVX74rtmRKxaZeT6qFbMPdLOe/5vjXeHFk3ddO5o3br3M2Ztldn+P0uxS+z/VZd5/XZ3Q/s7rBbb3btjfG/ptTn7X9pHi25lzpv8L/17z/m/t/f9D5mcUXDfR+/+f5s/1cwMSODPI9bPLCEBDBoMDAA6UEIX",
+                "1600000000 sha256-zSlRBo3AS66d6RkWn25UgU1L7G+vUn+B08L+bjIAUOs=",
+            ),
+            (
+                "unknown-type.tar.gz",
+                "eNqT7+ZgAAPmtxetuRoMBFwvrox1LUsQ+nyzey6HnsPjf70HTx1y6uC6d/mMwVmbipVTX5WI7dU3tj6/abberRdnCvnDpAP31ZlMLPU8vOaK8Pp9GluDv8pXrzy4s/vf25316VaBtV9TPv3+d/zZWxYGZPDuFoPFa7mbDBoMDAAOGTl8",
+                "1600000000 sha256-Mi2zYyYlpsRcrnOHv6nuRMFlw0fOX1z1fRRQfXfmLxc=",
+            ),
+        ]
+        for (name, archive, want) in cases { assert "$name: ${unpacked(name, archive)?}" == "$name: $want" }
+    }
+}
+
+test "unpack: what is refused here and not in Nix, or makes it crash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cases: [(str, str, str)] = [
+            (
+                "dup-first-dir.tar.gz",
+                "eNqT7+ZgAAPmt1dtuQ4b8LQlnrVtzRf4f+JbZVHrsVa5/X4nnixsaZjlcD994kelg+1PzTot71+ds/1Wb6l1e0jy1Q33p79o3pFjP+tEdubnyzvjt+xabHb2me21gO5X0/88nlHvpXVutr9a/fz/vwu/suwIqv//zP5A59/1E//yMyBAwQl2RhuxHgYNBgYAPLZEgQ==",
+                "path '/t/a' comes twice in the archive, and it is luck which one Nix takes",
+            ),
+            (
+                "dup-first-link.tar.gz",
+                "eNqT7+ZgAAPmt1d28zYY8LgGXveZyHviuOLnDUwsnR85O7hUdn0Q/G7Sd+nGpclzo1eeE9M8tlbs+K69sR52K2//t86fOyOi3mRi5pm/CWdk197T2F77VS57xdxXrv/+zajn0DoWNt+nbv7/Oza2jPO+9P21v1tfmvr/ryz7g+e/+RkQYF8+Y+OHllgGDQYGANQyQPo=",
+                "path '/t/a' comes twice in the archive, and it is luck which one Nix takes",
+            ),
+            (
+                "dup-link-dir.tar.gz",
+                "eNqT7+ZgAAPmt9ccuQ4rCLQ+jPwucs9hbs9Hm51O2QuPr+eMNL0w7ZBK65/7boXGzP2B0SLlK1cv1cn+vkvvt03I2mnXPwcGTwv4Ey288/6tEt7E/qD/K44+iUvmKzWpnrw/75N+M8v/c0++/LTXcy9vUN5qsfP6D5v/s3/f3+R5wVavYfL5+vP3/7J/OPw7/9RvfgY4OHB93u8nDssZNBgYAP17TTE=",
+                "path '/t/a' comes twice in the archive, and it is luck which one Nix takes",
+            ),
+            (
+                "dup-link-link.tar.gz",
+                "eNqT7+ZgAAPmt1ds+Q4Z8LQlnp9zyPyE/+NnNnuZWDofC2upaR18sk3p/WaLU0ne89+IHYl9s+pm1O7zu/ZdDinWffnX/vkMl7P1JhN/r9UNv2obNTeQ++Le49pXdk7R//nc959Z5y9/tcPP/++QsWXsu3Lo0b3H3//lv6v3dDV5X8jAdv//5Wf5tv+f2N368JOZAQ7+HRb+N+efOYMGAwMAPedOKA==",
+                "path '/t/a' comes twice in the archive, and it is luck which one Nix takes",
+            ),
+            (
+                "latin1.tar.gz",
+                "eNqT7+ZgAAPmt5fPch424GlLnGvcav6h3sY/LCP2xKmbSn4nNNvluDZF/7ITl0yc8MD5apfV9Slzzt+68/rnt40tk/5cnd/8OWnTvyyl9emxcse+SHztXXX3SrrMwnOae0/a3/l8/u3uwlezT95/vt9vsfkBj6t6r4ztdvyX2Plfb0c9AwLU3eer2L8kgUGDgQEASHpGEw==",
+                "the name 't/�' in the archive is not UTF-8, which is not supported yet",
+            ),
+            (
+                "link-none.tar",
+                "eNorYaA9MAACc1NTMA0E6DSYbWhsbmRuYggVNzM0M2JQMKWD2xhKi0sSi4BWMoxMUKKfQ5f4NzMxISX+TQzMGRSMRuN/FIyCUTAKaAYAQWsaGg==",
+                "the link '/t/l' leads nowhere, which is not supported yet",
+            ),
+            (
+                "name-hard-top.tar",
+                "eNrt1DEOwCAIBdA/9xTeoCIqc4/iFVp6/xrTya2Dpom8BeIiyQ8oxvOVpNRq1dfWE0uQSO97phzg0oTZcF9azvol1qR7+UH+oc+fReC85T/cscGY4fufY/xy/1kYjmYcp8X33xizrgezkiex",
+                "the archive has a file without a name",
+            ),
+            (
+                "name-link-top.tar",
+                "eNrt1DEOgCAMBdDOnoIbSFugs0fhCor3lxAnNocaE/9bSrq0yU9p5C92lvOo3VzHm9XEEt/9wkUo5Bd2o/Node8j6Z/aWj+Qv8z5qxmFiPzdbQsBuN9/SenR/69MQSruHwDAywUgcScH",
+                "the archive has a file without a name",
+            ),
+            (
+                "one.tar.lzma",
+                "eNoB9AAL/10AAIAA//////////8AOhvKYyQElLNKyLzR/kJLYzPUHYq6LX/nyMiXsg+cwmmEtZSsEBRJY44LuRmw9lDSd7glHTGns9SlMc0LKW3dHXl1GfeX+k5zmrdH9Q1RM9jIImvAqxUOHAbxqoDuFDAIBnpXcq2jST69OP1ozxkA7KLT5tyEfiItDv7tCcNzxdKrjlbW7PC2gucqeCMaSrNmUoUtz9hYEGJiAOGn4gOiYeFFdCb3hcpOPOKUxMP1CpwPDBn1XEGkHIKK3rN+dz63IAP3Rs32fCAspq3XCnQU8Vazm8T5nonT/aOLkIlCi4++//M/ltDFB3zT",
+                "Failed to open archive (lzma is not supported yet)",
+            ),
+            (
+                "sparse-1.0.tar",
+                "eNrtlrEOgjAQhjv3KXgC6B2luLA46OZCfICadMAAkhYT4tN7IQ6IcQRNuG+55l/a5Mt/aS+WRxF5lo2TmM/xDGmOuYZXbsCgiLIV3ibuobeerhTbpLPDKv6N1l/9k/u5f4Pkf2D/i4MYHU/nOHTWBxc39nrzBchZWrWUKonpNG1t44o+CRJ309g7W4fq4QpQaKRg/ps+IXflqO5Q1S5WSVi7/1R6fO8/ABgtIsX9XxyQ1FMtkZu6TUoWv/H9f/n5/+9j/yuT5hnv/zXYc/8ZhmE2yRONt1qp",
+                "cannot read file from tarball: sparse files are not supported yet",
+            ),
+            (
+                "sparse-map.tar",
+                "eNrtlDEOgCAMRTt7it5Ai5TuXsETaHR1ULy/xLhIjBtoQt9SwkBJX349pKcJCPNZA3E9z9SKEUvXvSNnADnD32Df/LCGllAmvt6y+HfWvvi3d/9ETALYZ/OP+J2BawQmnkiCBg+PzstUgVIsvh5/kH8T7/9WGLDJlv9y93+n6VcURSmSA0bJLz8=",
+                "cannot read file from tarball: sparse files are not supported yet",
+            ),
+            (
+                "type-acl.tar",
+                "eNrt1DsKwzAMBmDNPYUPEFM/ZAuy5SgmlHYopLgOzfErTKeUjA6l0bdIaLHxj1ygPcMohFrZutbeenKE9jOPNjpQYYe7wfwsKfORcExpvO+Sf0Tczj985Y+EoAbJv7n64sbzM1xy3+fX0l3zND+41Us3lVudag3iP5Vz+oH/36333xOBMrL/zQ0n2QEhhDiiNxcFNE4=",
+                "cannot get archive member name: the access rights of Solaris are not supported yet",
+            ),
+            (
+                "under-file.tar.gz",
+                "eNqT7+ZgAAPmt1d9uQ4rCLQ9jPwucu9Ava3/ugsRJz5mO4dzlghKCM/6flMjb1/jw8NprnNfZ517fTP3/Nd3ybymP99Xc57rPvlrceeeZ2a2vZKCpa5nrb72nA/y9rL/Jl/2+3xgz7+Uot9/9fs3qx+YOWvuFWO+L/bHXP67L/j//drvfPGnPcx/9fv+13P84meAgT/95o0O/O8ZNBgYALh+SyE=",
+                "path '/t/a' has files in it, but is no directory",
+            ),
+            (
+                "under-link.tar.gz",
+                "eNqT7+ZgAAPmt1dtuZgMBdoerrR1zZvw/4mNUlmYVGJ/fszamACdtPAzv02EL505cFzlbJfV9atznt/ae+3nm2Re05/PaznPdZ/8tbgzRj+33iytN2z/isjl9x7LZXm+9P2XOLG+L+mL+uSHn+eXRfs36JpWB73/WPlf/H09l6tPxMN8qdr/1f++3eBbZbvv/H43+ap/k19F8Dc/52eAgx/85qKWdnwMGgwMAO+rTV4=",
+                "path '/t/l' has files in it, but is no directory",
+            ),
+        ]
+        for (name, archive, want) in cases { assert "$name: ${unpacked(name, archive)?}" == "$name: $want" }
+    }
+}
+
+test "unpack: names that stand for the directory of Git" {
+    let yes = [".git", ".GIT", ".git ", ".git...", "git~1", "GIT~1 .", ".git:x", ".git\\x"]
+    let no = ["git", ".gitignore", ".git-x", "git~2", "git~10", "x.git", "."]
+    for name in yes { assert is_git_dir(name) }
+    for name in no { assert !is_git_dir(name) }
+}
+
+test "unpack: paths and numbers" {
+    let paths: [(str, str)] = [("a/b", "a/b"), ("/a//b/", "a/b"), ("./a/./b", "a/b"), ("a/../b", "b"), ("../../a", "a"), ("..", ""), ("", "")]
+    for (path, want) in paths { assert clean(path)? == want }
+    let numbers: [(str, i64)] = [
+        ("0000644\0", 0o644), ("   755 \0", 0o755), ("7777777", 0o7777777), ("", 0), ("8", 0), ("12x4", 0o12), ("-17", -15), ("- 1", 0), ("\t7", 7),
+    ]
+    for (text, want) in numbers {
+        let field: Vec<u8> = Vec.filled(12, 0)
+        for i in 0..text.len() { field[i] = text.byte(i) }
+        assert number(field) == want
+    }
+    // Numbers that are too large for octal digits are binary.
+    assert number([0x80, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1]) == 0x4_0000_0001
+    assert number([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb]) == -5
+    assert number([0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]) == i64.MAX
+    assert number([0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]) == i64.MIN
+    assert number([0x80, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]) == i64.MAX
+    assert number([0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0]) == i64.MAX
+    assert digits(b"9223372036854775807", 10) == i64.MAX
+    assert digits(b"9223372036854775808", 10) == i64.MAX
+    assert digits(b"-99999999999999999999", 10) == i64.MIN
+}
+
+test "unpack: the directory must not exist, and the file has to" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-unpack-dir-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        let refused: Vec<str> = []
+        for to in [dir.clone(), "$dir/b"] { try { let _ = unpack("$dir/a", to, false)? } catch { e => { refused.push(e.text) } } }
+        assert refused.len() == 2
+        assert refused[0].starts_with("cannot write to the cache: '$dir'")
+        assert refused[1].starts_with("Failed to open archive (cannot read '$dir/a'")
+    }
+}

@@ -1,0 +1,498 @@
+namespace nix_fetchers.zip_reader
+
+// Reads zip files as libarchive does, the library that Nix uses for them. Every file has a header in front of it, and at the
+// end there is a directory that says most of it once more. Both do not have to agree: names, sizes and times of the header
+// count, types and permissions of the directory. If the name of an archive does not say that it is a zip file, then Nix
+// reads it from its start and without the directory. Nothing is a link or a program then.
+
+/// Why an archive cannot be read, and what was read: a header, one whose name was known already, or the contents of a file.
+pub struct Broken { pub why: str, pub step: Step }
+
+@derive(Copy, Eq)
+pub enum Step { Header, Named, Contents }
+
+priv fn header(why: str) -> Broken { Broken { why: why.clone(), step: .Header } }
+
+priv fn named(why: str) -> Broken { Broken { why: why.clone(), step: .Named } }
+
+priv fn contents(why: str) -> Broken { Broken { why: why.clone(), step: .Contents } }
+
+/// Something in an archive.
+pub struct Item {
+    pub name: Vec<u8> = []
+    /// Its type and its permissions, as in Unix.
+    pub mode: u64 = 0
+    /// When it was changed, in seconds since 1970.
+    pub time: i64 = 0
+    /// Whether the time is one with a time zone, and whether it is one of Windows, which counts more than others.
+    has_time: bool = false
+    has_windows_time: bool = false
+    /// The kind of system it comes from.
+    system: u64 = 0
+    flags: u64 = 0
+    method: u64 = 0
+    crc: u64 = 0
+    /// Its size in the archive, and that of the file.
+    size: u64 = 0
+    full: u64 = 0
+    /// Where its header is, and later where its contents are.
+    at: u64 = 0
+}
+
+/// The bits of `mode` for the type.
+pub const TYPE: u64 = 0o170000
+pub const DIRECTORY: u64 = 0o040000
+pub const LINK: u64 = 0o120000
+pub const REGULAR: u64 = 0o100000
+priv const PIPE: u64 = 0o010000
+
+/// A flag: the sizes were not known before the contents were written, so they stand behind them.
+priv const LATE: u64 = 8
+priv const ENCRYPTED: u64 = 1
+
+/// What stands for a size that needs more than 32 bits.
+priv const WIDE: u64 = 0xffff_ffff
+
+pub struct Reader {
+    /// What the directory has, if it counts. The next one is the last.
+    listed: Vec<Item>
+    is_listed: bool
+    /// Where the next header can be.
+    at: u64
+    /// How much may still be unpacked.
+    left: u64
+    scratch: std.compress.deflate.InflateScratch
+}
+
+/// Whether a file is a zip file. If its name says so, there can be something else in front of the archive, such as a program
+/// that unpacks it.
+pub fn is_zip(file: [u8], is_named: bool) -> bool {
+    if file.len() >= 4 && file[0] == 'P' && file[1] == 'K' {
+        match (file[2], file[3]) { (1, 2) | (3, 4) | (5, 6) | (6, 6) | (7, 8) | ('0', '0') => return true, _ => {} }
+    }
+    is_named && find_directory(file) is .Some
+}
+
+/// Starts to read an archive that has no more than `max` bytes in it.
+pub fn new(file: [u8], is_named: bool, max: u64) -> Reader fails { Broken } {
+    let listed: Vec<Item> = []
+    let place: Option<Place> = if is_named { find_directory(file) } else { .None }
+    if place is .Some(p) { listed = read_directory(file, p)? }
+    Reader { listed: listed, is_listed: place is .Some, at: 0, left: max, scratch: std.compress.deflate.InflateScratch.new() }
+}
+
+/// The next file or directory, and in `data` what is in the file, or where a link leads.
+pub fn Reader.next(mut r: Reader, file: [u8], mut data: Vec<u8>) -> Option<Item> fails { Broken } {
+    data.clear()
+    let i = Item {}
+    if r.is_listed {
+        i = r.listed.pop() catch { std.NotFound { .. } => return .None }
+    } else {
+        i.at = find_header(file, r.at)? ?? return .None
+    }
+    i.read_header(file, r.is_listed)?
+    match i.mode & TYPE {
+        REGULAR => r.at = r.unpack(file, i, mut data)?
+        LINK => r.at = r.unpack_link(file, i, mut data)?
+        _ => if !r.is_listed { r.at = r.skip(file, i)? }
+    }
+    r.left -= data.len()
+    .Some(i)
+}
+
+// ---- numbers and times ----
+
+priv fn u16_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 }
+
+priv fn u32_at(b: [u8], at: u64) -> u64 { u16_at(b, at) | u16_at(b, at + 2) << 16 }
+
+priv fn u64_at(b: [u8], at: u64) -> u64 { u32_at(b, at) | u32_at(b, at + 4) << 32 }
+
+/// Whether a record with this sign starts at `at`.
+priv fn is_record(file: [u8], at: u64, a: u8, b: u8) -> bool {
+    file.len() - at >= 4 && file[at] == 'P' && file[at + 1] == 'K' && file[at + 2] == a && file[at + 3] == b
+}
+
+/// The time that every file has: two numbers without a time zone, where the month 0 is the one before January. Nix takes the
+/// time zone of the machine, this always takes UTC.
+priv fn dos_time(day: u64, time: u64) -> i64 {
+    let months = (day >> 9) * 12 + (day >> 5 & 15) + 11
+    let .Some(month) = std.time.Month.check((months % 12 + 1).to_u8()) else { return 0 }
+    let .Some(first) = std.time.Day.check(1) else { return 0 }
+    let date = std.time.date(1979 + (months / 12).to_i32(), month, first) catch { std.Malformed { .. } => return 0 }
+    let days = std.time.days_from_civil(date) + (day & 31).to_i64() - 1
+    days * 86_400 + ((time >> 11) * 3600 + (time >> 5 & 63) * 60 + (time & 31) * 2).to_i64()
+}
+
+/// Seconds since 1970 in 32 bits. They have a sign, but nothing is older than 1960.
+priv fn unix_time(raw: u64) -> i64 {
+    let signed = if raw < 1 << 31 { raw.to_i64() } else { raw.to_i64() - (1 << 32) }
+    if signed < -315_619_200 { raw.to_i64() } else { signed }
+}
+
+/// The time of Windows: in steps of 100 ns, since 1601.
+priv fn windows_time(raw: u64) -> i64 {
+    let step: i64 = 10_000_000
+    if raw > i64.MAX.to_u64() { return (raw - 116_444_736_000_000_000).to_i64() / step }
+    let since = raw.to_i64() - 116_444_736_000_000_000
+    if since >= 0 { since / step } else { -((step - 1 - since) / step) }
+}
+
+// ---- the directory ----
+
+/// Where the archive says that its directory starts, and where that should be. Both are different if something was put in
+/// front of the archive.
+@derive(Copy)
+priv struct Place { said: u64, real: u64 }
+
+/// Finds the directory with the record at the end of the file. Behind that can be a comment, but not a longer one than this.
+priv fn find_directory(file: [u8]) -> Option<Place> {
+    if file.len() < 22 { return .None }
+    let from = file.len().saturating_sub(1 << 14)
+    let found = std.bytes.rfind(file[from..file.len() - 18], b"PK\x05\x06") ?? return .None
+    let at = from + found
+    if found >= 20 && is_record(file, at - 20, 6, 7) {
+        let place = find_wide_directory(file, at - 20)
+        if place is .Some { return place }
+    }
+    let size = u32_at(file, at + 12)
+    let said = u32_at(file, at + 16)
+    // An archive in several parts is none.
+    if u32_at(file, at + 4) != 0 || u16_at(file, at + 8) != u16_at(file, at + 10) || said + size > at { return .None }
+    .Some(Place { said: said, real: at - size })
+}
+
+/// The same for an archive that is too large for 32 bits.
+priv fn find_wide_directory(file: [u8], at: u64) -> Option<Place> {
+    let start = u64_at(file, at + 8)
+    if u32_at(file, at + 4) != 0 || u32_at(file, at + 16) != 1 || start > file.len() || file.len() - start < 56 { return .None }
+    let size = u64_at(file, start + 4)
+    if size < 44 || size > 16_372 || size + 12 > file.len() - start { return .None }
+    if u64_at(file, start + 16) != 0 || u64_at(file, start + 24) != u64_at(file, start + 32) { return .None }
+    let said = u64_at(file, start + 48)
+    .Some(Place { said: said, real: said })
+}
+
+/// What the directory says about each file, the first file last.
+priv fn read_directory(file: [u8], place: Place) -> Vec<Item> fails { Broken } {
+    let at = place.real
+    loop {
+        if at > file.len() || file.len() - at < 20 { fail header("") }
+        if is_record(file, at, 1, 2) || is_record(file, at, 5, 6) || is_record(file, at, 6, 6) { break }
+        at = std.bytes.find(file, at + 1, file.len(), b"PK")
+    }
+    let items: Vec<Item> = []
+    let (real, said) = (at, place.said)
+    while !is_record(file, at, 5, 6) && !is_record(file, at, 6, 6) {
+        if file.len() - at < 4 { fail header("") }
+        if !is_record(file, at, 1, 2) { fail header("Invalid central directory signature") }
+        if file.len() - at < 46 { fail header("") }
+        let extra = at + 46 + u16_at(file, at + 28)
+        let end = extra + u16_at(file, at + 30)
+        if end > file.len() { fail header("Truncated ZIP file header") }
+        let system = file[at + 5].to_u64()
+        let i = Item {
+            system: system, mode: mode_of(system, u32_at(file, at + 38)), time: dos_time(u16_at(file, at + 14), u16_at(file, at + 12)),
+            crc: u32_at(file, at + 16), size: u32_at(file, at + 20), full: u32_at(file, at + 24), at: u32_at(file, at + 42),
+        }
+        i.read_extra(file[extra..end]) catch { e => fail header(e.why) }
+        // One that is in front of the file is nowhere.
+        i.at = if i.at + real >= said { i.at + real - said } else { file.len() }
+        items.push(i)
+        at = std.num.min(end + u16_at(file, at + 32), file.len())
+    }
+    // They come in the order of their places, and there is only one at each.
+    items.sort_by_key({ i => i.at })
+    items.dedup_by({ a, b => a.at == b.at })
+    items.reverse()
+    items
+}
+
+/// The type and the permissions that a program on some system has written.
+priv fn mode_of(system: u64, attributes: u64) -> u64 {
+    match system {
+        3 => attributes >> 16
+        // DOS and Windows have a bit for directories.
+        0 => if attributes & 0x10 != 0 { DIRECTORY | 0o775 } else { REGULAR | 0o664 }
+        _ => 0
+    }
+}
+
+// ---- headers ----
+
+/// Where the next header of a file is. The directory ends the search.
+priv fn find_header(file: [u8], from: u64) -> Option<u64> fails { Broken } {
+    let at = from
+    loop {
+        at = std.bytes.find(file, at, file.len(), b"PK")
+        if file.len() - at < 4 { fail header("") }
+        if is_record(file, at, 3, 4) { return .Some(at) }
+        if is_record(file, at, 1, 2) || is_record(file, at, 5, 6) || is_record(file, at, 6, 6) { return .None }
+        at += 1
+    }
+}
+
+/// Reads the header of a file, over what the directory says about it.
+priv fn Item.read_header(mut i: Item, file: [u8], is_listed: bool) fails { Broken } {
+    let at = i.at
+    if at > file.len() || file.len() - at < 30 { fail header("Truncated ZIP file header") }
+    if !is_record(file, at, 3, 4) { fail header("Damaged Zip archive") }
+    i.system = file[at + 5].to_u64()
+    i.flags = u16_at(file, at + 6)
+    i.method = file[at + 8].to_u64()
+    if !i.has_time { i.time = dos_time(u16_at(file, at + 12), u16_at(file, at + 10)) }
+    let (crc, size, full) = (i.crc, i.size, i.full)
+    i.crc = u32_at(file, at + 14)
+    i.size = u32_at(file, at + 18)
+    i.full = u32_at(file, at + 22)
+    let extra = at + 30 + u16_at(file, at + 26)
+    if extra > file.len() { fail header("Truncated ZIP file header") }
+    i.name = until_zero(file[at + 30..extra])
+    i.at = extra + u16_at(file, at + 28)
+    if i.at > file.len() { fail named("Truncated ZIP file header") }
+    i.read_extra(file[extra..i.at])?
+    // Programs that read from a pipe have written that they did.
+    if i.mode & TYPE == PIPE { i.mode = i.mode & 0o7777 | REGULAR }
+    if i.system == 0 && !i.name.contains('/') {
+        for k in 0..i.name.len() { if i.name[k] == '\\' { i.name[k] = '/' } }
+    }
+    if i.name.len() > 0 && i.name[i.name.len() - 1] == '/' { i.mode = i.mode & 0o7777 | DIRECTORY }
+    if i.mode & TYPE == 0 { i.mode |= REGULAR }
+    if is_listed {
+        i.flags = i.flags & 0xfff7
+        if i.crc == 0 { i.crc = crc }
+        if i.size == 0 || i.size == WIDE { i.size = size }
+        if i.full == 0 || i.full == WIDE { i.full = full }
+    }
+}
+
+priv fn until_zero(b: [u8]) -> Vec<u8> { b[0..std.bytes.find_byte(b, 0, b.len(), 0)].to_vec() }
+
+/// Reads the additions to a header: records with a number that says what they are, and their size.
+priv fn Item.read_extra(mut i: Item, b: [u8]) fails { Broken } {
+    if b.len() < 4 {
+        for c in b { if c != 0 { fail named("Too-small extra data: Need at least 4 bytes, but only found ${b.len()} bytes") } }
+        return
+    }
+    let at: u64 = 0
+    while at + 4 <= b.len() {
+        let kind = u16_at(b, at)
+        let size = u16_at(b, at + 2)
+        at += 4
+        if at + size > b.len() { fail named("Extra data overflow: Need $size bytes but only found ${b.len() - at} bytes") }
+        let d = b[at..at + size]
+        at += size
+        match kind {
+            // Numbers that do not fit into the header. Only those that are missing there are here.
+            1 => {
+                let p: u64 = 0
+                if i.full == WIDE { i.full = wide(d, p, "uncompressed size")?; p += 8 }
+                if i.size == WIDE { i.size = wide(d, p, "compressed size")?; p += 8 }
+                if i.at == WIDE { i.at = wide(d, p, "local header offset")? }
+            }
+            0x000a => i.read_windows_time(d)
+            0x000d if size >= 12 => i.set_time(u32_at(d, 4))
+            0x5455 => {
+                if size == 0 { fail named("Incomplete extended time field") }
+                if d[0] & 1 != 0 && size >= 5 { i.set_time(u32_at(d, 1)) }
+            }
+            0x5855 if size >= 8 => i.set_time(u32_at(d, 4))
+            0x6c78 => i.read_attributes(d)
+            // The name in UTF-8, if it is that of the same file.
+            0x7075 if size >= 5 => if std.hash.crc32(i.name).to_u64() == u32_at(d, 1) { i.name = until_zero(d[5..]) }
+            0x9901 if size < 6 => fail named("Incomplete AES field")
+            _ => {}
+        }
+    }
+}
+
+priv fn wide(d: [u8], at: u64, what: str) -> u64 fails { Broken } {
+    if d.len() < at + 8 || u64_at(d, at) >> 63 != 0 { fail named("Malformed 64-bit $what") }
+    u64_at(d, at)
+}
+
+priv fn Item.set_time(mut i: Item, raw: u64) {
+    if i.has_windows_time { return }
+    i.time = unix_time(raw)
+    i.has_time = true
+}
+
+priv fn Item.read_windows_time(mut i: Item, d: [u8]) {
+    let at: u64 = 4
+    while at + 4 <= d.len() {
+        let kind = u16_at(d, at)
+        let size = u16_at(d, at + 2)
+        at += 4
+        if at + size > d.len() { return }
+        if kind == 1 && size == 24 && u64_at(d, at) != 0 {
+            i.time = windows_time(u64_at(d, at))
+            i.has_time = true
+            i.has_windows_time = true
+        }
+        at += size
+    }
+}
+
+/// An addition of libarchive itself: it has in the header what is otherwise only in the directory.
+priv fn Item.read_attributes(mut i: Item, d: [u8]) {
+    if d.is_empty() { return }
+    let what = d[0]
+    let at: u64 = 1
+    while d[at - 1] & 0x80 != 0 && at < d.len() { at += 1 }
+    if what & 1 != 0 {
+        if at + 2 > d.len() { return }
+        i.system = d[at + 1].to_u64()
+        at += 2
+    }
+    if what & 2 != 0 { at += 2 }
+    if what & 4 != 0 && at + 4 <= d.len() { i.mode = mode_of(i.system, u32_at(d, at)) }
+}
+
+// ---- contents ----
+
+/// Unpacks a file. The result is where the next header can be.
+priv fn Reader.unpack(mut r: Reader, file: [u8], i: Item, mut data: Vec<u8>) -> u64 fails { Broken } {
+    let is_late = i.flags & LATE != 0
+    if !is_late && i.size == 0 { return i.at }
+    if i.flags & ENCRYPTED != 0 { fail contents("Passphrase required for this entry") }
+    let end = if is_late || i.size > file.len() - i.at { file.len() } else { i.at + i.size }
+    let packed = file[i.at..end]
+    // The size can be known even if it comes later.
+    let max = if is_late && (i.full == 0 || i.full == WIDE) { r.left } else { i.full }
+    if max > r.left { fail contents("the archive has more than ${r.left} bytes in it") }
+    let used: u64 = match i.method {
+        0 => {
+            let len = if is_late { find_late_end(file, i.at)? } else { packed.len() }
+            if !is_late && len < i.size { fail contents("Truncated ZIP file data") }
+            if len > max { fail too_large(len, max) }
+            data.push_bytes(packed[0..len])
+            len
+        }
+        8 => r.inflate(packed, max, mut data)?
+        12 => {
+            let len = nix_util.bzip2.unpack(packed, max, mut data) catch {
+                nix_util.bzip2.Bzip2Error.Truncated => fail contents("Truncated bzip2 file body")
+                e => fail contents(e.message())
+            }
+            if data.len() > max { fail too_large(data.len(), max) }
+            len
+        }
+        93 => {
+            // Only if it is not known how long this is, then the first part ends it.
+            let len = if is_late { (std.compress.zstd.scan_frame(packed) catch { e => fail bad_zstd(e) }).1 } else { packed.len() }
+            let _ = std.compress.zstd.decompress_into(packed[0..len], max, mut data) catch {
+                std.compress.zstd.Error.OutputTooLarge => fail too_large(max + 1, max)
+                e => fail bad_zstd(e)
+            }
+            len
+        }
+        14 | 95 | 98 => fail contents("files that are packed with lzma, xz or PPMd are not supported yet in zip files")
+        _ => fail contents("Unsupported ZIP compression method (${i.method})")
+    }
+    let made = std.hash.crc32(data).to_u64()
+    let sum = Sum { crc: i.crc, size: i.size, full: i.full, next: i.at + used }
+    if is_late { sum = read_late(file, sum, made, used, data.len()) }
+    if sum.crc != made { fail contents("ZIP bad CRC: 0x${hex(made)} should be 0x${hex(sum.crc)}") }
+    if sum.size != used { fail contents("ZIP compressed data is wrong size (read $used, expected ${sum.size})") }
+    if sum.full != data.len() { fail contents("ZIP uncompressed data is wrong size (read ${data.len()}, expected ${sum.full})") }
+    sum.next
+}
+
+/// A number in hexadecimal digits, without zeros in front.
+priv fn hex(n: u64) -> str {
+    let digits: u64 = 1
+    while digits < 16 && n >> digits * 4 != 0 { digits += 1 }
+    let out = std.text.Builder.new()
+    out.push_hex(n, digits, .Lower)
+    out.finish()
+}
+
+priv fn too_large(len: u64, max: u64) -> Broken {
+    contents("ZIP uncompressed data is larger than the declared entry size (read at least $len, expected $max)")
+}
+
+priv fn bad_zstd(e: std.compress.zstd.Error) -> Broken {
+    contents(if e is .Truncated { "Truncated zstd file body" } else { "zstd decompression failed" })
+}
+
+/// Unpacks to `data`, up to `max` bytes. The result is how much of `packed` that needs.
+priv fn Reader.inflate(mut r: Reader, packed: [u8], max: u64, mut data: Vec<u8>) -> u64 fails { Broken } {
+    let options = std.compress.deflate.Options { max_out: max, max_blocks: u64.MAX, size_hint: std.num.min(max, packed.len() * 4) }
+    let done = std.compress.deflate.inflate_consumed_with_scratch_into(packed, options, std.compress.deflate.WINDOW, mut r.scratch, mut data) catch {
+        std.compress.deflate.Error.OutputTooLarge => fail too_large(max + 1, max)
+        std.compress.deflate.Error.Truncated => fail contents("ZIP decompression failed (-5)")
+        _ => fail contents("ZIP decompression failed (-3)")
+    }
+    done.consumed
+}
+
+/// What has to be true of the contents of a file, and where the next header can be.
+@derive(Copy)
+priv struct Sum { crc: u64, size: u64, full: u64, next: u64 }
+
+/// Reads what stands behind the contents if their sizes come later: with or without a sign, and with 64 or 32 bits. The one
+/// that fits is right.
+priv fn read_late(file: [u8], known: Sum, crc: u64, size: u64, full: u64) -> Sum {
+    let at = known.next
+    if file.len() - at < 24 { return known }
+    let signs: Vec<u64> = if is_record(file, at, 7, 8) { [4, 0] } else { [0] }
+    for wide in [true, false] {
+        for sign in signs {
+            let p = at + sign + 4
+            let sizes = if wide { (u64_at(file, p), u64_at(file, p + 8)) } else { (u32_at(file, p), u32_at(file, p + 4)) }
+            if u32_at(file, p - 4) == crc && sizes == (size, full) {
+                return Sum { crc: crc, size: size, full: full, next: p + if wide { 16 } else { 8 } }
+            }
+        }
+    }
+    // Some do not write it at all.
+    if is_record(file, at, 3, 4) || is_record(file, at, 1, 2) || is_record(file, at, 5, 6) {
+        return Sum { crc: known.crc, size: size, full: full, next: at }
+    }
+    let p = at + signs[0]
+    Sum { crc: u32_at(file, p), size: u32_at(file, p + 4), full: u32_at(file, p + 8), next: at }
+}
+
+/// How long contents are that are not packed and whose size comes later: up to the next sign with the right sum behind it.
+priv fn find_late_end(file: [u8], start: u64) -> u64 fails { Broken } {
+    let crc: u32 = 0
+    let from = start
+    let at = start
+    loop {
+        at = std.bytes.find(file, at, file.len(), b"PK\x07\x08")
+        if file.len() - at < 24 { fail contents("Truncated ZIP file data") }
+        crc = std.hash.crc32_from(crc, file[from..at])
+        if u32_at(file, at + 4) == crc.to_u64() { return at - start }
+        from = at
+        at += 1
+    }
+}
+
+/// Reads where a link leads. Nobody looks at its sum.
+priv fn Reader.unpack_link(mut r: Reader, file: [u8], i: Item, mut data: Vec<u8>) -> u64 fails { Broken } {
+    if i.size > 1 << 16 { fail named("Zip file with oversized link entry") }
+    if i.size > file.len() - i.at { fail named("Truncated Zip file") }
+    let packed = file[i.at..i.at + i.size]
+    match i.method {
+        0 => data.push_bytes(packed)
+        8 => { let _ = r.inflate(packed, std.num.min(r.left, 1 << 18), mut data) catch { e => fail named(e.why) } }
+        _ => fail named("Unsupported ZIP compression method during decompression of link entry (${i.method})")
+    }
+    data.truncate(std.bytes.find_byte(data, 0, data.len(), 0))
+    i.at + i.size
+}
+
+/// Where the next header can be behind something whose contents do not count.
+priv fn Reader.skip(mut r: Reader, file: [u8], i: Item) -> u64 fails { Broken } {
+    if i.flags & LATE == 0 || i.size > 0 {
+        if i.size > file.len() - i.at { fail header("Truncated ZIP file data") }
+        return i.at + i.size
+    }
+    if i.method == 8 {
+        let unused: Vec<u8> = []
+        return i.at + r.inflate(file[i.at..], r.left, mut unused)?
+    }
+    let at = std.bytes.find(file, i.at, file.len(), b"PK\x07\x08")
+    if file.len() - at < 16 { fail header("Truncated ZIP file data") }
+    at + 16
+}
