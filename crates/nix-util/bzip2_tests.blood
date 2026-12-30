@@ -1,0 +1,182 @@
+namespace nix_util.bzip2
+
+// Tests for `bzip2.blood`. The library of bzip2 made the files, which are in base 64.
+
+/// The hash of what is in a file, or what is wrong with it.
+priv fn contents(file: [u8]) -> str {
+    let d = Decoder.new()
+    let data: Vec<u8> = []
+    try { while d.next(file, mut data)? {} } catch { e => return e.message() }
+    nix_util.hash.hash_bytes(.SHA256, data).to_str(.Base16, false)
+}
+
+test "bzip2: files of all kinds" {
+    let cases: [(str, str, str)] = [
+        ("nothing", "QlpoORdyRThQkAAAAAA=", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        (
+            "1 times the same",
+            "QlpoOTFBWSZTWRmTm2sAAAABACAAIAAhGEaC7kinChIDMnNtYA==",
+            "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+        ),
+        (
+            "3 times the same",
+            "QlpoOTFBWSZTWR/l384AAAEBACAAIAAwjBQYu5IpwoSA/y7+cA==",
+            "9834876dcfb05cb167a5c24953eba58c4ac89b1adf57f28f2f9d09af107ee8f0",
+        ),
+        (
+            "4 times the same",
+            "QlpoOTFBWSZTWYgSM6YAAAJBAEAAIAAgACEAggsXckU4UJCIEjOm",
+            "61be55a8e2f6b4e172338bddf184d6dbee29c98853e0a0485ecee7f27b9af0b4",
+        ),
+        (
+            "5 times the same",
+            "QlpoOTFBWSZTWUSkMD0AAAJBACAAIAAgACEAggsXckU4UJBEpDA9",
+            "ed968e840d10d2d313a870bc131a4e2c311d7ad09bdf32b3418147221f51a6e2",
+        ),
+        (
+            "258 times the same",
+            "QlpoOTFBWSZTWVAqqaQAAAGBAKAAAAggACEAgpcXckU4UJBQKqmk",
+            "1ebbdab335e054015f0fc17f62770609723d92c640b65ba9974d666c364a3a63",
+        ),
+        (
+            "259 times the same",
+            "QlpoOTFBWSZTWUutlGwAAALBAMAAIAAACCAAIKptQZjFR4u5IpwoSCXWyjYA",
+            "d6288d9845c1376a9bd040a90dd5fefa3ef287de340d076d6c284c365f840321",
+        ),
+        (
+            "260 times the same",
+            "QlpoOTFBWSZTWavKTH0AAALBAKAAIAAACCAAIKptQZjFR4u5IpwoSFXlJj6A",
+            "861aee7b9328a1d84b155fada092bd4a6eeab535cf3df528e1d255ec4a978ba5",
+        ),
+        (
+            "1000 times the same",
+            "QlpoOTFBWSZTWUncT2MAAAGBAaAAAIAACCAAIKptQZi6g8XckU4UJBJ3E9jA",
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3",
+        ),
+        (
+            "300000 times the same",
+            "QlpoOTFBWSZTWXn2sSkAAkwBgKAABAAACCAAMMwFKaYURsRRHi7kinChIPPtYlI=",
+            "12e1b9b179b29a4f7e5889b185d7ac71bff0ad1f49a7b391d0911b737a0f5381",
+        ),
+        (
+            "runs of four at the end",
+            "QlpoOTFBWSZTWc+SXroAAALBgEAAIAAAQCAAISZBmEK4u5IpwoSGfJL10A==",
+            "e7a4553a7c91891e7908679662ddad37d74994526f58789b5491b0c1d27c88a5",
+        ),
+        (
+            "a run that a full counter ends",
+            "QlpoOTFBWSZTWfyu8HUAAAVBAMBAMAAACCAAISJtQZoOATV0Bs8XckU4UJD8rvB1",
+            "6719a54d4593f5b072924b0f1e55bef46b70c893b1ceb4ddbf417844b8ed7c37",
+        ),
+        (
+            "every byte",
+            "QlpoOTFBWSZTWeWjwewAAAH/////////////////////////////////////////////wAIcAAEmAAmAAJgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAkwAEwABMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEmAAmAAJgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFVVQEwEwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD+kBIEQMghBT/iDEHIQQkhRCyGH/kNIcQ8iBESJETIoRUixFyMEZI0RsjhHSPEfJASEkRIySElJMSclBKSVErJYS0lxLyYExJkTMmhNSbE3JwTknROyeE9J8T8oBQShFDKIUUoxRykFJKUUsphTSnFPKgVEqRUyqFVKsVcrBWStFbK4V0rxXywFhLEWMshZSzFnLQWktRay2FtLcW8uBcS5FzLoXUuxdy8F5L0XsvhfS/F/MAYEwRgzCGFMMYcxBiTFGLMYY0xxjzIGRMkZMyhlTLGXMwZkzRmzOGdM8Z80BoTRGjNIaU0xpzUGpNUas1hrTXGvNgbE2RszaG1Nsbc3BuTdG7N4b03xvzgHBOEcM4hxTjHHOQck5RyzmHNOcc86B0TpHTOodU6x1zsHZO0ds7h3TvHfPAeE8R4zyHlPMec9B6T1HrPYe09x7z4HxPkfM+h9T7H3Pwfk/R+z+H9P8LuSKcKEhy0eD2A",
+            "785b0751fc2c53dc14a4ce3d800e69ef9ce1009eb327ccf458afe09c242c26c9",
+        ),
+        (
+            "only the last byte",
+            "QlpoOTFBWSZTWbebgv8AAAJAAIgAAACgACEAggsXckU4UJC3m4L/",
+            "adaac4b55ddb3a6ab09d09b3b1e43850b9e5ae838a9460152bf064e3ee61ae6a",
+        ),
+        (
+            "a word that repeats itself",
+            "QlpoOTFBWSZTWd0fF5wAFWCBADAAIAAgpAgyCkmqkSHF3JFOFCQ3R8XnAA==",
+            "37079b2fcb1d7db1860ac13efd03855a9cfbf1d218575296279681e4f73cd956",
+        ),
+        (
+            "three blocks",
+            "QlpoMTFBWSZTWR7YY7UAE4cBAD/wIABwQAwClUMJnFQVHlUFR6qCo+VBUYVBUZVBUaVBUbVBUfqgqOKgqOmKCskymst9hr3AAThwCAH/gQADggBgFKoYTOKgqPFQVHtUFR8qCowqCoyqCo0qCo2qCo/VBUcVBUdMUFZJlNZ7Ip//AATiwEAP/AgAGoKVCaGBSqGCblIVGKQqMZpCo0UKjBQqMlCo0UKjZQqPyhUcKFR0XckU4UJBIil5YA==",
+            "3f2a275e77f9992d44def0f1001e62b6627cf1a67be33dd81940a009326223e7",
+        ),
+        (
+            "random bytes",
+            "QlpoOTFBWSZTWTCli9UAABx///vNub3//P7++/3x77/3fv6zZ7/Xv/+/f77++6+/7vKasAE5ltsgNDTQMQAaAGQA000GgDQDTEDQABpiGjTQ0DIAA0AGEYBADTENA0aaAAQANAbUAABoBoNAD1GgDQAAaAAMnqNNNAADQNHqMg9QaNGg02oADQANGNTICAGTQAADRoGjTIyDQGmgaAaNA0YmgA9TQaaNAANDQaA0AGhpoGQBk0GgyGjBLjY9ngILIplKY3rqk6QmwTgzhZHjF35dx0kmKoC52cmwDALymSvuJjAg5AVb4jfDoY4E6GTXJw0eoToR4ocYPi+c+2mMcYi5jbKdeepyOI+Aalyt3EDfdYjSiFCG/8ThfY6l5UEXFDJES2WLT9iHQEfFb+YrKsdj6D2KGA+E20JBNtqM3lHJ/NUeTEJ7VnwUOSgS9eIOOihCiH1AsQ2AiDwuI6WMQRs8NvgeYZwqlJOqKlBKoiIEKQ6BilaFG+oi7gVZoyoDT22eHwfEgkfloi1UwfSuZZTYgyD2rv1qFwIkkiKF/r/kYi1Xya4pqzR2Cr27lbPiejFgpG0GurbFsOl35wJN0fL8L/Nddtvea/Z8wbp/VPfLUk1oVIFtgDI0ZQaoQKdakSGuAf+jo74T02m3++ZDJjWKoM5+HqXTpCqsjlINiuixgFyheAS/RIfeO0ixYvLoSi8hBVVS+ehzMAiih4QyDioIYFNg2HKwCgMP8XckU4UJAwpYvVA=",
+            "7f03cadf44e996361a4d188127aab479d73a87ffefd025bee51233ca1895bdb1",
+        ),
+        (
+            "six tables",
+            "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",
+            "dd77f74f602a467790244a84a274451e48a3128ef00cfaa630f0ce9bfa9c9027",
+        ),
+    ]
+    for (name, file, want) in cases {
+        let got = contents(nix_util.base64.decode(file)?)
+        assert "$name: $got" == "$name: $want"
+    }
+}
+
+/// The text `hello hello hello`.
+priv const HELLO: str = "QlpoOTFBWSZTWeW18wkAAARRAAAQQAACRKAAIbUYDAKQacKjC7kinChIctr5hIA="
+
+test "bzip2: several files in one, and what is behind them" {
+    let cases: [(str, str)] = [
+        (
+            "QlpoOTFBWSZTWeW18wkAAARRAAAQQAACRKAAIbUYDAKQacKjC7kinChIctr5hIBCWmgxMUFZJlNZSqe83gAAAVGAABBAACYDkAAgADEGTEEDJphOp8vcF3JFOFCQSqe83g==",
+            "e52e3e9159354eb2848fa0e815e1953045611362eb5eed6732e8da829f161bad",
+        ),
+        (
+            "QlpoOTFBWSZTWeW18wkAAARRAAAQQAACRKAAIbUYDAKQacKjC7kinChIctr5hIBnYXJiYWdl",
+            "424bcf85457a858932c1285b3e3f4756c4e4739bfea98a735c2519983f05005f",
+        ),
+        (
+            "QlpoOTFBWSZTWeW18wkAAARRAAAQQAACRKAAIbUYDAKQacKjC7kinChIctr5hIAAAAAAAAAAAAA=",
+            "424bcf85457a858932c1285b3e3f4756c4e4739bfea98a735c2519983f05005f",
+        ),
+        (
+            "QlpoORdyRThQkAAAAABCWmg5F3JFOFCQAAAAAEJaaDkXckU4UJAAAAAAQlpoMTFBWSZTWUqnvN4AAAFRgAAQQAAmA5AAIAAxBkxBAyaYTqfL3BdyRThQkEqnvN4=",
+            "0ad7518f803d8d221fb34de14bc1dc8781b93d89bb9dbdeb68a359770f5dc62c",
+        ),
+    ]
+    for (file, want) in cases { assert contents(nix_util.base64.decode(file)?) == want }
+}
+
+test "bzip2: a block at a time" {
+    let file = nix_util.base64.decode("QlpoMTFBWSZTWR7YY7UAE4cBAD/wIABwQAwClUMJnFQVHlUFR6qCo+VBUYVBUZVBUaVBUbVBUfqgqOKgqOmKCskymst9hr3AAThwCAH/gQADggBgFKoYTOKgqPFQVHtUFR8qCowqCoyqCo0qCo2qCo/VBUcVBUdMUFZJlNZ7Ip//AATiwEAP/AgAGoKVCaGBSqGCblIVGKQqMZpCo0UKjBQqMlCo0UKjZQqPyhUcKFR0XckU4UJBIil5YA==")?
+    let d = Decoder.new()
+    let out: Vec<u8> = []
+    let sizes: Vec<u64> = []
+    while d.next(file, mut out)? { sizes.push(out.len()) }
+    assert sizes == [99_981, 199_962, 250_000]
+    // The end stays the end.
+    assert !d.next(file, mut out)?
+}
+
+test "bzip2: a file that ends too early" {
+    let file = nix_util.base64.decode(HELLO)?
+    for n in 0..file.len() { assert contents(file[0..n]) == "truncated bzip2 input" }
+}
+
+test "bzip2: no wrong bit goes unnoticed" {
+    let file = nix_util.base64.decode(HELLO)?
+    let good = contents(file)
+    let unnoticed: u64 = 0
+    for i in 0..file.len() * 8 {
+        let bad = file.clone()
+        bad[i / 8] = bad[i / 8] ^ 1 << (i % 8).to_u8()
+        let got = contents(bad)
+        // It can be that a file has smaller blocks, and nobody looks at the bits behind its end.
+        if got == good { unnoticed += 1 } else { assert got == "bzip2 decompression failed" || got == "truncated bzip2 input" }
+    }
+    // The library of bzip2 does not notice 15.
+    assert unnoticed == 12
+}
+
+test "bzip2: what is no such file" {
+    for text in ["PK\x03\x04 and more", "BZh0 and more", "BZx9 and more", "BZh9, and then text"] { assert contents(std.bytes.of_str(text)) == "bzip2 decompression failed" }
+}
+
+test "bzip2: only the first file, and no more than needed" {
+    let out: Vec<u8> = std.bytes.of_str("before ")
+    let one = nix_util.base64.decode(HELLO)?
+    assert unpack(one, 18, mut out)? == one.len()
+    assert out == std.bytes.of_str("before hello hello hello\n")
+    let two = nix_util.base64.decode("QlpoOTFBWSZTWeW18wkAAARRAAAQQAACRKAAIbUYDAKQacKjC7kinChIctr5hIBCWmgxMUFZJlNZSqe83gAAAVGAABBAACYDkAAgADEGTEEDJphOp8vcF3JFOFCQSqe83g==")?
+    out.clear()
+    assert unpack(two, 18, mut out)? == one.len()
+    assert out == std.bytes.of_str("hello hello hello\n")
+    // The second block is one too many, so nobody looks at the third.
+    let large = nix_util.base64.decode("QlpoMTFBWSZTWR7YY7UAE4cBAD/wIABwQAwClUMJnFQVHlUFR6qCo+VBUYVBUZVBUaVBUbVBUfqgqOKgqOmKCskymst9hr3AAThwCAH/gQADggBgFKoYTOKgqPFQVHtUFR8qCowqCoyqCo0qCo2qCo/VBUcVBUdMUFZJlNZ7Ip//AATiwEAP/AgAGoKVCaGBSqGCblIVGKQqMZpCo0UKjBQqMlCo0UKjZQqPyhUcKFR0XckU4UJBIil5YA==")?
+    out.clear()
+    assert unpack(large, 99_981, mut out)? < large.len()
+    assert out.len() == 199_962
+}

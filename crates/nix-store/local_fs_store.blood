@@ -7,8 +7,8 @@ namespace nix_store.local_fs_store
 // `std.sys.Fs`-backed `maybe_lstat`, `read_dir`, `read_file`, and `read_link`
 // gated by optional `valid_paths` membership checking (`require_valid_path`).
 //
-// Deferred: transparent `.bz2` build-log decompression (no pure Blood bzip2
-// decoder in stdlib yet; `.bz2` log files are surfaced cleanly via
+// Deferred: transparent `.bz2` build-log decompression (`nix_util.bzip2` could
+// do it; `.bz2` log files are surfaced cleanly via
 // `BuildLogResult.CompressedPath`).
 
 /// Subdirectory under `log_dir` storing derivation build logs.

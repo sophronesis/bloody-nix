@@ -268,6 +268,7 @@ bloody-nix/
     ├── base64.blood
     ├── base_nix32.blood
     ├── bump_memory_resource.blood
+    ├── bzip2.blood
     ├── caching_source_accessor.blood
     ├── canon_path.blood
     ├── cgroup.blood

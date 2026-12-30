@@ -5,7 +5,7 @@ namespace nix_util.compression
 //
 // Uses Blood's built-in `std.compress.gzip`, `std.compress.zstd`, `pkg/brotli`, and `pkg/xz` (zero C FFI!).
 // Reuses `nix_util.compression_algo.CompressionAlgo`.
-// Deferred: `bzip2` and streaming `CompressionSink` wrappers.
+// Deferred: `bzip2` (`nix_util.bzip2` only unpacks) and streaming `CompressionSink` wrappers.
 
 pub const DEFAULT_MAX_OUT: u64 = 67_108_864
 

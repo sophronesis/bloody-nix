@@ -1,0 +1,275 @@
+namespace nix_util.bzip2
+
+// Unpacks bzip2, one block after the other. The format has no standard: this follows the program
+// that made it. What programs before 1997 wrote (blocks that are "randomised") is refused.
+
+@derive(Copy)
+pub enum Bzip2Error {
+    /// The file ends too early.
+    Truncated
+    Corrupt
+}
+
+pub fn Bzip2Error.message(e: Bzip2Error) -> str {
+    match e {
+        .Truncated => "truncated bzip2 input"
+        .Corrupt => "bzip2 decompression failed"
+    }
+}
+
+/// Where the unpacking of a file is.
+pub struct Decoder {
+    /// The next byte of the file, and the last `count` bits of `bits` are those before it.
+    at: u64
+    bits: u64
+    count: u64
+    /// The size of the blocks, or 0 before the start of a file. There can be several files in one.
+    size: u64
+    /// The checksum of all blocks of this file.
+    sum: u32
+    table: Vec<u32>
+    /// The bytes of a block in their lowest 8 bits, and in the others the place of the next one.
+    block: Vec<u32>
+}
+
+/// How to read the symbols of one of the tables of a block.
+priv struct Codes {
+    /// The symbols, those with short codes first.
+    symbols: Vec<u16>
+    /// For every length: the last code, and what to take from a code to have the place in `symbols`.
+    last: [i64; 22]
+    offset: [i64; 22]
+    shortest: u64
+}
+
+priv const BLOCK_START: u64 = 0x314159265359
+priv const FILE_END: u64 = 0x177245385090
+
+pub fn Decoder.new() -> Decoder {
+    let table: Vec<u32> = Vec.with_capacity(256)
+    for i in 0..256 {
+        let c = i.to_u32() << 24
+        for _ in 0..8 { c = if c >> 31 == 1 { (c & 0x7fff_ffff) << 1 ^ 0x04c1_1db7 } else { c << 1 } }
+        table.push(c)
+    }
+    Decoder { at: 0, bits: 0, count: 0, size: 0, sum: 0, table: table, block: [] }
+}
+
+/// Unpacks the first file in `data` to the end of `out`, and says how long it is. That stops as soon as there are more than
+/// `max` bytes in it.
+pub fn unpack(data: [u8], max: u64, mut out: Vec<u8>) -> u64 fails { Bzip2Error } {
+    let d = Decoder.new()
+    let before = out.len()
+    let _ = d.start(data)?
+    while d.read(data, mut out)? { if out.len() - before > max { break } }
+    d.at
+}
+
+/// Adds the contents of the next block to `out`. The result is false at the end of the file.
+pub fn Decoder.next(mut d: Decoder, file: [u8], mut out: Vec<u8>) -> bool fails { Bzip2Error } {
+    while d.size > 0 || d.start(file)? { if d.read(file, mut out)? { return true } }
+    false
+}
+
+/// Reads the first bytes of a file. The result is false if there is no other one, and what is there instead does not count,
+/// as for the program.
+priv fn Decoder.start(mut d: Decoder, file: [u8]) -> bool fails { Bzip2Error } {
+    if file.len() - d.at < 4 || !std.bytes.starts_with(file[d.at..d.at + 3], b"BZh") {
+        if d.at == 0 { fail if file.len() < 4 { Bzip2Error.Truncated } else { Bzip2Error.Corrupt } }
+        return false
+    }
+    let level = file[d.at + 3]
+    if level < '1' || level > '9' { fail .Corrupt }
+    d.at += 4
+    d.size = (level - '0').to_u64() * 100_000
+    d.sum = 0
+    true
+}
+
+/// Reads the next block, or the end of a file. For that the result is false.
+priv fn Decoder.read(mut d: Decoder, file: [u8], mut out: Vec<u8>) -> bool fails { Bzip2Error } {
+    let kind = d.take(file, 24)?.to_u64() << 24 | d.take(file, 24)?.to_u64()
+    let sum = d.take(file, 16)? << 16 | d.take(file, 16)?
+    if kind == BLOCK_START {
+        d.read_block(file, sum, mut out)?
+        return true
+    }
+    if kind != FILE_END || sum != d.sum { fail .Corrupt }
+    // The next file starts with a new byte.
+    d.count = 0
+    d.size = 0
+    false
+}
+
+/// The next `n` bits, at most 24.
+priv fn Decoder.take(mut d: Decoder, file: [u8], n: u64) -> u32 fails { Bzip2Error } {
+    while d.count < n {
+        if d.at == file.len() { fail .Truncated }
+        d.bits = (d.bits & 0xffff_ffff) << 8 | file[d.at].to_u64()
+        d.at += 1
+        d.count += 8
+    }
+    d.count -= n
+    (d.bits >> d.count & (1 << n) - 1).to_u32()
+}
+
+priv fn Decoder.read_block(mut d: Decoder, file: [u8], sum: u32, mut out: Vec<u8>) fails { Bzip2Error } {
+    if d.take(file, 1)? == 1 { fail .Corrupt }
+    let start = d.take(file, 24)?.to_u64()
+    // The bytes that the block has.
+    let groups = d.take(file, 16)?
+    let front: Vec<u8> = []
+    for i in 0..16 {
+        if groups >> (15 - i.to_u32()) & 1 == 0 { continue }
+        let used = d.take(file, 16)?
+        for j in 0..16 { if used >> (15 - j.to_u32()) & 1 == 1 { front.push((i * 16 + j).to_u8()) } }
+    }
+    if front.is_empty() { fail .Corrupt }
+    // Which of the tables is for which 50 symbols.
+    let tables = d.take(file, 3)?.to_u64()
+    let count = d.take(file, 15)?.to_u64()
+    if tables < 2 || tables > 6 || count == 0 { fail .Corrupt }
+    let order: Vec<u8> = []
+    for i in 0..tables { order.push(i.to_u8()) }
+    let which: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let i: u64 = 0
+        while d.take(file, 1)? == 1 {
+            i += 1
+            if i >= tables { fail .Corrupt }
+        }
+        to_front(mut order, i)
+        which.push(order[0])
+    }
+    let codes: Vec<Codes> = []
+    for _ in 0..tables { codes.push(d.read_codes(file, front.len() + 2)?) }
+    d.read_symbols(file, front, which, codes)?
+    d.write_block(start, sum, mut out)?
+}
+
+/// Moves the byte at `i` to the start.
+priv fn to_front(mut list: Vec<u8>, i: u64) {
+    let c = list[i]
+    list.copy_within(1, 0, i)
+    list[0] = c
+}
+
+priv fn Decoder.read_codes(mut d: Decoder, file: [u8], symbols: u64) -> Codes fails { Bzip2Error } {
+    let lengths: Vec<u64> = Vec.with_capacity(symbols)
+    let len = d.take(file, 5)?.to_u64()
+    for _ in 0..symbols {
+        loop {
+            if len < 1 || len > 20 { fail .Corrupt }
+            if d.take(file, 1)? == 0 { break }
+            if d.take(file, 1)? == 0 { len += 1 } else { len -= 1 }
+        }
+        lengths.push(len)
+    }
+    let out = Codes { symbols: Vec.with_capacity(symbols), last: [-1; 22], offset: [0; 22], shortest: 0 }
+    let code: i64 = 0
+    for n in 1..21 {
+        let before = out.symbols.len().to_i64()
+        for s in 0..symbols { if lengths[s] == n { out.symbols.push(s.to_u16()) } }
+        let more = out.symbols.len().to_i64() - before
+        if more > 0 && out.shortest == 0 { out.shortest = n }
+        out.offset[n] = code - before
+        code += more
+        out.last[n] = if more > 0 { code - 1 } else { -1 }
+        if code > 1 << n.to_i64() { fail .Corrupt }
+        code <<= 1
+    }
+    out
+}
+
+/// Reads the bytes of a block, still in their sorted order.
+priv fn Decoder.read_symbols(
+    mut d: Decoder, file: [u8], move front: Vec<u8>, which: Vec<u8>, codes: Vec<Codes>,
+) fails { Bzip2Error } {
+    let end = front.len() + 1
+    d.block.clear()
+    let run: u64 = 0
+    let weight: u64 = 1
+    for t in which {
+        let c = codes[t.to_u64()]
+        for _ in 0..50 {
+            let len = c.shortest
+            let code = d.take(file, len)?.to_i64()
+            while code > c.last[len] {
+                len += 1
+                if len > 20 { fail .Corrupt }
+                code = code << 1 | d.take(file, 1)?.to_i64()
+            }
+            let at = code - c.offset[len]
+            if at < 0 || at >= c.symbols.len().to_i64() { fail .Corrupt }
+            let s = c.symbols[at.to_u64()].to_u64()
+            if s < 2 {
+                // How often the first byte comes again: a number with the digits 1 and 2.
+                if weight > d.size { fail .Corrupt }
+                run += weight << s
+                weight <<= 1
+                continue
+            }
+            if run > 0 {
+                if run > d.size - d.block.len() { fail .Corrupt }
+                for _ in 0..run { d.block.push(front[0].to_u32()) }
+                run = 0
+                weight = 1
+            }
+            if s == end { return }
+            if d.block.len() == d.size { fail .Corrupt }
+            to_front(mut front, s - 1)
+            d.block.push(front[0].to_u32())
+        }
+    }
+    fail .Corrupt
+}
+
+/// Puts the bytes of the block in order and adds them to `out`.
+priv fn Decoder.write_block(mut d: Decoder, start: u64, sum: u32, mut out: Vec<u8>) fails { Bzip2Error } {
+    let n = d.block.len()
+    if start >= n { fail .Corrupt }
+    let counts: Vec<u64> = Vec.filled(256, 0)
+    for v in d.block { counts[(v & 0xff).to_u64()] += 1 }
+    let total: u64 = 0
+    for i in 0..256 {
+        let more = counts[i]
+        counts[i] = total
+        total += more
+    }
+    for i in 0..n {
+        let c = (d.block[i] & 0xff).to_u64()
+        let to = counts[c]
+        d.block[to] = d.block[to] | i.to_u32() << 8
+        counts[c] = to + 1
+    }
+    let crc: u32 = 0xffff_ffff
+    let at = (d.block[start] >> 8).to_u64()
+    let same: u64 = 0
+    let last: u32 = 256
+    for _ in 0..n {
+        let v = d.block[at]
+        at = (v >> 8).to_u64()
+        let c = v & 0xff
+        // After four times the same byte comes how often it comes again.
+        let times: u64 = 1
+        if same == 4 {
+            times = c.to_u64()
+            c = last
+            same = 0
+            last = 256
+        } else if c == last {
+            same += 1
+        } else {
+            same = 1
+            last = c
+        }
+        for _ in 0..times {
+            out.push(c.to_u8())
+            crc = (crc & 0xff_ffff) << 8 ^ d.table[(crc >> 24 ^ c).to_u64()]
+        }
+    }
+    crc = crc ^ 0xffff_ffff
+    if crc != sum { fail .Corrupt }
+    d.sum = (d.sum & 0x7fff_ffff) << 1 | d.sum >> 31
+    d.sum = d.sum ^ crc
+}
