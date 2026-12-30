@@ -19,6 +19,7 @@ pub enum ConfigError {
     SyntaxError { line: str, path: str }
     MissingInclude { include_path: str, from_path: str }
     InvalidBool { name: str, value: str }
+    InvalidInt { name: str, value: str }
     EmptyPath { name: str }
     InvalidPath { name: str, msg: str }
 }
@@ -35,14 +36,21 @@ pub fn ConfigError.message(err: ConfigError) -> str {
             out.push_byte('"')
         }
         .MissingInclude { include_path, from_path } => {
-            out.push_str("file ")
+            out.push_str("file \"")
             out.push_str(include_path)
-            out.push_str(" included from ")
+            out.push_str("\" included from \"")
             out.push_str(from_path)
-            out.push_str(" not found")
+            out.push_str("\" not found")
         }
         .InvalidBool { name, value } => {
             out.push_str("Boolean setting '")
+            out.push_str(name)
+            out.push_str("' has invalid value '")
+            out.push_str(value)
+            out.push_byte('\'')
+        }
+        .InvalidInt { name, value } => {
+            out.push_str("setting '")
             out.push_str(name)
             out.push_str("' has invalid value '")
             out.push_str(value)
@@ -140,6 +148,27 @@ pub fn parse_bool(name: str, raw: str) -> bool fails { ConfigError } {
         return false
     }
     fail .InvalidBool { name: name.clone(), value: raw.clone() }
+}
+
+/// Parses an integer setting, which can end in `K`, `M`, `G` or `T` (ports
+/// `string2IntWithUnitPrefix`).
+pub fn parse_int(name: str, raw: str) -> i64 fails { ConfigError } {
+    let bytes: [u8] = raw
+    let digits = bytes.len()
+    let unit: i64 = 1
+    if digits > 0 {
+        let last = bytes[digits - 1]
+        unit = match last {
+            'K' | 'k' => 1 << 10
+            'M' | 'm' => 1 << 20
+            'G' | 'g' => 1 << 30
+            'T' | 't' => 1 << 40
+            _ => 1
+        }
+        if unit != 1 { digits -= 1 }
+    }
+    let n = std.text.parse_i64(raw[0..digits].clone()) ?? fail .InvalidInt { name: name.clone(), value: raw.clone() }
+    n.checked_mul(unit) ?? fail .InvalidInt { name: name.clone(), value: raw.clone() }
 }
 
 /// Parses whitespace-separated tokens into a list.
@@ -263,6 +292,7 @@ pub enum SettingValue {
     Str { value: str }
     OptStr { value: Option<str> }
     Bool { value: bool }
+    Int { value: i64 }
     List { value: Vec<str> }
     Set { value: Vec<str> }
     Map { value: Vec<(str, str)> }
@@ -288,6 +318,7 @@ pub fn SettingValue.to_str(v: SettingValue) -> str {
             .None => ""
         }
         .Bool { value } => if value { "true" } else { "false" }
+        .Int { value } => "$value"
         .List { value } => nix_util.strings.concat_sep(" ", value.view_of())
         .Set { value } => nix_util.strings.concat_sep(" ", value.view_of())
         .Map { value } => {
@@ -374,6 +405,9 @@ priv fn apply_setting_raw(mut entry: SettingEntry, raw: str, append: bool) fails
         }
         .Bool => {
             entry.value = .Bool { value: parse_bool(entry.name, raw)? }
+        }
+        .Int => {
+            entry.value = .Int { value: parse_int(entry.name, raw)? }
         }
         .List { value } => {
             let next = parse_string_list(raw)
@@ -487,6 +521,23 @@ pub fn Config.get(c: Config, name: str) -> Option<SettingValue> {
         .Some(idx) => .Some(c.settings[idx].value.clone())
         .None => .None
     }
+}
+
+/// The experimental feature that `name` needs and that `experimental-features` does not turn on.
+/// Upstream's `BaseSetting<T>::set` then ignores the setting, with a warning.
+pub fn Config.missing_feature(c: Config, name: str) -> Option<nix_util.experimental_features.ExperimentalFeature> {
+    let base = if name.starts_with("extra-") { name[6..name.len()].clone() } else { name.clone() }
+    let idx = find_setting_idx(c.settings.view_of(), name) ?? (find_setting_idx(c.settings.view_of(), base) ?? return .None)
+    let .Some(needed) = c.settings[idx].experimental_feature else { return .None }
+    let on: str = match c.get("experimental-features") {
+        .Some(v) => v.to_str()
+        .None => ""
+    }
+    let (features, _) = parse_experimental_features(on)
+    for i in 0..features.len() {
+        if features[i] == needed { return .None }
+    }
+    .Some(needed)
 }
 
 /// Returns summaries of registered settings (optionally overridden only).

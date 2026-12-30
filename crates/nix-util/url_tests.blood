@@ -160,3 +160,74 @@ test "url VerbatimURL and path conversion" {
     }
     assert comp_rejected
 }
+
+/// What Nix says about `url`, or "" if it can be parsed.
+priv fn url_problem(url: str) -> str {
+    let _ = nix_util.url.parse_url(url, false) catch { e => return e.message(url) }
+    ""
+}
+
+test "url messages for broken urls are those of Nix" {
+    // From `builtins.fetchTree { type = "file"; url = ...; }` in Nix 2.35.6.
+    let cases: [(str, str)] = [
+        ("http://x/a%20b?c=1#d", ""),
+        ("http://x/a b", "'http://x/a b' is not a valid URL: leftover"),
+        ("http://x:99999/", "port '99999' is invalid"),
+        ("http://x:0/", "port '0' is invalid"),
+        ("http://x:1a/", "'http://x:1a/' is not a valid URL: leftover"),
+        ("file://host/a", "file:// URL 'file://host/a' has unexpected authority 'host'"),
+        ("http://x/%zz", "'http://x/%zz' is not a valid URL: mismatch"),
+        ("http://[::1/", "'http://[::1/' is not a valid URL: mismatch"),
+        ("http://x/a?b^c=1", "'http://x/a?b^c=1' is not a valid URL: leftover"),
+        ("http://us er@x/", "'http://us er@x/' is not a valid URL: leftover"),
+        ("1http://x", "'1http://x' is not a valid URL: mismatch"),
+        ("", "'' doesn't have a scheme"),
+    ]
+    for c in cases { assert url_problem(c.0) == c.1 }
+    let scp = nix_util.url.fix_git_url("host:") catch { e => {
+        assert e.message("host:") == "SCP-style Git URL 'host:' has an empty path"
+        return
+    } }
+    assert scp.scheme == ""
+}
+
+test "url escapes are checked and dubious queries are found" {
+    assert nix_util.url.is_encoded("a%20b-._~!$$&'()*+,;=", "")
+    assert !nix_util.url.is_encoded("a b", "")
+    assert !nix_util.url.is_encoded("a/b", "")
+    assert nix_util.url.is_encoded("a/b", "/")
+    assert !nix_util.url.is_encoded("a%2", "")
+    assert !nix_util.url.is_encoded("a%2x", "")
+
+    let dubious = nix_util.url.dubious_params("b&c=1&d e")
+    assert dubious.len() == 2
+    assert dubious[0] == "b"
+    assert dubious[1] == "d%20e"
+    assert nix_util.url.dubious_params("").is_empty()
+    assert nix_util.url.parse_url("http://x/a?b&c=1", true)?.query.len() == 1
+
+    // The query is written in the order of its names.
+    let u = nix_util.url.parse_url("http://x/a?z=1&b=2&m=3", false)?
+    assert u.to_str()? == "http://x/a?b=2&m=3&z=1"
+}
+
+test "url scp_warning says what a relative path becomes" {
+    // The text of Nix 2.35.6.
+    let want = "SCP-style URL 'me@host:path/x' has a relative path which cannot be faithfully converted to an SSH URL: we will convert it to an absolute path when making an SSH URL.\n\nUse an explicit absolute path:\n\n    host:/path/x\n\nor with an explicit SSH URL:\n\n    ssh://me@host/path/x\n\ninstead, to explicitly use an absolute path (and silence this warning). Or, to be relative to the remote user's home directory:\n\n    host:~/path/x\n\nor with an explicit SSH URL:\n\n    ssh://me@host/~/path/x"
+    assert nix_util.url.scp_warning("me@host:path/x") == .Some(want)
+    let .Some(ipv6) = nix_util.url.scp_warning("me@[2001:db8::2]:x") else { assert false; return }
+    assert ipv6.contains("\n    [2001:db8::2]:/x\n")
+    assert ipv6.contains("\n    ssh://me@[2001:db8::2]/~/x")
+    for url in ["host:/path", "host:~/path", "ssh://host/path", "/path", "host:"] {
+        assert nix_util.url.scp_warning(url).is_none()
+    }
+}
+
+test "url paths with needless slashes" {
+    // What `builtins.flakeRefToString { type = "path"; path = ...; }` gives in Nix 2.35.6.
+    for c in [("/a//b", "/a/b"), ("//a", "/a"), ("/a/b/", "/a/b//"), ("a/b", "a/b"), ("/", "/")] {
+        assert nix_util.url.encode_url_path(nix_util.url.path_to_url_path(c.0)) == c.1
+    }
+    // On the way back only one slash is left.
+    assert nix_util.url.url_path_to_path(nix_util.url.path_to_url_path("/a/b/"))? == "/a/b/"
+}

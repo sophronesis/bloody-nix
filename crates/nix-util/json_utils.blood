@@ -11,7 +11,8 @@ pub enum JsonError {
     OutOfRange { value: str, bits: u64 }
 }
 
-priv fn kind_name(v: std.json.Value) -> str {
+/// What the JSON library of Nix calls the type of `v`.
+pub fn kind_name(v: std.json.Value) -> str {
     match v {
         .Null => "null"
         .Bool => "boolean"

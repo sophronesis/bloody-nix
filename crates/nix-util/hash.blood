@@ -311,14 +311,11 @@ pub fn parse_any_returning_format(s: str, opt_algo: Option<HashAlgorithm>) -> (H
         return parse_non_sri_unprefixed(rest, algo)?
     }
     if find_byte(bs, '-') is .Some(dash) {
-        let maybe_algo = s[0..dash].clone()
-        if parse_hash_algo_opt(maybe_algo) is .Some(_) {
-            let h = parse_sri(s)?
-            if opt_algo is .Some(expected) && h.algo != expected {
-                fail .AlgoMismatch { expected: expected, got: h.algo }
-            }
-            return (h, .SRI)
+        let algo = parse_hash_algo(s[0..dash].clone())?
+        if opt_algo is .Some(expected) && algo != expected {
+            fail .AlgoMismatch { expected: expected, got: algo }
         }
+        return (parse_sri(s)?, .SRI)
     }
     let .Some(algo) = opt_algo else {
         fail .MissingAlgo
@@ -346,4 +343,62 @@ pub fn new_hash_allow_empty(s: str, opt_algo: Option<HashAlgorithm>) -> Hash fai
         return zero(algo)
     }
     parse_any(s, opt_algo)?
+}
+
+// ---- messages ----
+
+/// Nix's message for an algorithm that it does not know.
+pub fn unknown_algo(name: str) -> str {
+    "unknown hash algorithm '$name', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'"
+}
+
+/// Nix's message for a text that `parse_any` rejects. It goes through the text in the same steps
+/// as `Hash::parseAnyReturningFormat`.
+pub fn problem(s: str, opt_algo: Option<HashAlgorithm>) -> str {
+    let bs: [u8] = s
+    let cut = find_byte(bs, ':') ?? find_byte(bs, '-') ?? bs.len()
+    if cut < bs.len() {
+        let name = s[0..cut].clone()
+        let .Some(algo) = parse_hash_algo_opt(name) else { return unknown_algo(name) }
+        if opt_algo is .Some(expected) && algo != expected {
+            return "hash '$s' should have type '${print_hash_algo(expected)}'"
+        }
+        let rest = s[(cut + 1)..bs.len()].clone()
+        return if bs[cut] == '-' { invalid_base64("SRI", rest, algo) } else { unprefixed_problem(rest, algo) }
+    }
+    let .Some(algo) = opt_algo else {
+        return "hash '$s' does not include a type, nor is the type otherwise known from context"
+    }
+    unprefixed_problem(s, algo)
+}
+
+/// The same for `parse_sri`.
+pub fn sri_problem(s: str) -> str {
+    let bs: [u8] = s
+    let .Some(dash) = find_byte(bs, '-') else { return "hash '$s' is not SRI" }
+    let name = s[0..dash].clone()
+    let .Some(algo) = parse_hash_algo_opt(name) else { return unknown_algo(name) }
+    invalid_base64("SRI", s[(dash + 1)..bs.len()].clone(), algo)
+}
+
+/// The length of the text decides what it is supposed to be, so only its characters can be wrong.
+priv fn unprefixed_problem(s: str, algo: HashAlgorithm) -> str {
+    let size = regular_hash_size(algo)
+    if s.len() == nix_util.base16.encoded_len(size) { return invalid("base16", s, 0, size) }
+    if s.len() == nix_util.base_nix32.encoded_len(size) {
+        let got = nix_util.base_nix32.decode(s) catch { nix_util.FormatError { .. } => [] }
+        return invalid("nix32", s, got.len(), size)
+    }
+    if s.len() == nix_util.base64.encoded_len(size) { return invalid_base64("Base64", s, algo) }
+    "hash '$s' has wrong length for hash algorithm '${print_hash_algo(algo)}'"
+}
+
+priv fn invalid_base64(what: str, s: str, algo: HashAlgorithm) -> str {
+    let got = nix_util.base64.decode(s) catch { nix_util.FormatError { .. } => [] }
+    invalid(what, s, got.len(), regular_hash_size(algo))
+}
+
+/// A text with a wrong character counts as one that decodes to nothing.
+priv fn invalid(what: str, s: str, got: u64, expected: u64) -> str {
+    "invalid $what hash '$s', length $got != expected length $expected"
 }

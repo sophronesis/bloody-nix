@@ -168,3 +168,61 @@ test "apply_config skips nix-path when NIX_PATH env is present" {
     c.apply_config("nix-path = overridden\nextra-nix-path = bonus\n", "/etc/nix/nix.conf", false)?
     assert c.get("nix-path") == .Some(.List { value: ["overridden", "bonus"] })
 }
+
+test "integer settings and their units" {
+    let good: [(str, i64)] = [
+        ("0", 0), ("12", 12), ("-3", -3), ("1K", 1024), ("2m", 2 << 20), ("1G", 1 << 30), ("3T", 3 << 40), ("9223372036854775807", 9223372036854775807),
+    ]
+    for (raw, want) in good { assert parse_int("cores", raw)? == want }
+
+    let c = new()
+    c.add_setting(SettingEntry {
+        name: "cores",
+        description: "",
+        aliases: ["build-cores"],
+        value: .Int { value: 0 },
+        overridden: false,
+        excluded_from_full_serialisation: false,
+        experimental_feature: .None,
+    })?
+    assert c.set("build-cores", "2k")?
+    assert c.get("cores") == .Some(.Int { value: 2048 })
+    assert c.settings[0].value.to_str() == "2048"
+    for raw in ["", "K", "x", "1x", "1 K", "9223372036854775808", "9223372036854775807K"] {
+        let message = try {
+            let _ = c.set("cores", raw)?
+            ""
+        } catch {
+            e => e.message()
+        }
+        assert message == "setting 'cores' has invalid value '$raw'"
+    }
+}
+
+test "a setting can need an experimental feature" {
+    let c = new()
+    let features: [(str, SettingValue, Option<nix_util.experimental_features.ExperimentalFeature>)] = [
+        ("experimental-features", .List { value: [] }, .None),
+        ("use-registries", .Bool { value: true }, .Some(.Flakes)),
+        ("impure-env", .Map { value: [] }, .Some(.ConfigurableImpureEnv)),
+        ("cores", .Int { value: 0 }, .None),
+    ]
+    for (name, value, feature) in features {
+        c.add_setting(SettingEntry {
+            name: name.clone(),
+            description: "",
+            aliases: [],
+            value: value.clone(),
+            overridden: false,
+            excluded_from_full_serialisation: false,
+            experimental_feature: feature,
+        })?
+    }
+    assert c.missing_feature("use-registries") == .Some(.Flakes)
+    assert c.missing_feature("extra-impure-env") == .Some(.ConfigurableImpureEnv)
+    assert c.missing_feature("cores") == .None
+    assert c.missing_feature("no-such-setting") == .None
+    assert c.set("experimental-features", "nix-command flakes")?
+    assert c.missing_feature("use-registries") == .None
+    assert c.missing_feature("impure-env") == .Some(.ConfigurableImpureEnv)
+}

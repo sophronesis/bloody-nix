@@ -113,3 +113,43 @@ test "hash format round trips, parsing, and errors" {
     }
     assert mismatch
 }
+
+test "hash messages are those of Nix" {
+    // From `builtins.convertHash` in Nix 2.35.6. Every text is one that `parse_any` rejects.
+    let some: Option<nix_util.hash.HashAlgorithm> = .Some(.SHA256)
+    let cases: [(str, Option<nix_util.hash.HashAlgorithm>, str)] = [
+        ("sha256:00", .None, "hash '00' has wrong length for hash algorithm 'sha256'"),
+        ("00", some, "hash '00' has wrong length for hash algorithm 'sha256'"),
+        ("00", .None, "hash '00' does not include a type, nor is the type otherwise known from context"),
+        ("sha1:00", some, "hash 'sha1:00' should have type 'sha256'"),
+        ("sha1-00", some, "hash 'sha1-00' should have type 'sha256'"),
+        (
+            "sha1:da39a3ee5e6b4b0d3255bfef95601890afd8070x",
+            .None,
+            "invalid base16 hash 'da39a3ee5e6b4b0d3255bfef95601890afd8070x', length 0 != expected length 20",
+        ),
+        (
+            "sha1:143xibwh31h9bvxzalr0sjvbbvpa6ffe",
+            .None,
+            "invalid nix32 hash '143xibwh31h9bvxzalr0sjvbbvpa6ffe', length 0 != expected length 20",
+        ),
+        ("sha256-!!", .None, "invalid SRI hash '!!', length 0 != expected length 32"),
+        ("sha256-AAAA", .None, "invalid SRI hash 'AAAA', length 3 != expected length 32"),
+        (
+            "sha256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuF!=",
+            .None,
+            "invalid Base64 hash '47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuF!=', length 0 != expected length 32",
+        ),
+        ("md4:00", .None, "unknown hash algorithm 'md4', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'"),
+        ("md4-00", .None, "unknown hash algorithm 'md4', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'"),
+    ]
+    for c in cases {
+        let r: Result<nix_util.hash.Hash, nix_util.hash.BadHash> =
+            try { .Ok(nix_util.hash.parse_any(c.0, c.1)?) } catch { e => .Err(e) }
+        assert r.is_err()
+        assert nix_util.hash.problem(c.0, c.1) == c.2
+    }
+    assert nix_util.hash.sri_problem("sha256-AAAA") == "invalid SRI hash 'AAAA', length 3 != expected length 32"
+    assert nix_util.hash.sri_problem("abc") == "hash 'abc' is not SRI"
+    assert nix_util.hash.sri_problem("md4-00") == nix_util.hash.unknown_algo("md4")
+}

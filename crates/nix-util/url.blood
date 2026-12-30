@@ -4,8 +4,8 @@ namespace nix_util.url
 // `fixGitURL`, `percentEncode`/`Decode`, `decodeQuery`/`encodeQuery`, `parseUrlScheme`,
 // `isValidSchemeName`, `pathToUrlPath`, and `urlPathToPath` from `src/libutil/url.cc`
 // and `src/libutil/include/nix/util/url.hh`.
-// Deferred/C++-only: `operator<<`, Boost.URL error message text, Windows drive-letter
-// path conversion (`_WIN32`), and warning log emission on dubious queries / relative SCP paths.
+// Deferred/C++-only: `operator<<` and Windows drive-letter path conversion (`_WIN32`).
+// Nothing is logged here: `dubious_params` and `scp_warning` say what Nix warns about.
 
 priv const HEX_UPPER: [u8; 16] = [
     '0', '1', '2', '3', '4', '5', '6', '7',
@@ -14,6 +14,12 @@ priv const HEX_UPPER: [u8; 16] = [
 
 priv const ALLOWED_IN_QUERY: str = ":@/?"
 priv const ALLOWED_IN_PATH: str = ":@"
+
+/// What can stand in a component besides unreserved characters, `!$&'()*+,;=` and escapes.
+priv const IN_USER: str = ":"
+priv const IN_PATH: str = ":@/"
+priv const IN_QUERY: str = ":@/?[]"
+priv const IN_FRAGMENT: str = ":@/?#"
 
 /// Specific reason a URL failed validation or parsing.
 @derive(Eq, Show)
@@ -24,6 +30,8 @@ pub enum BadUrlKind {
     InvalidPort { raw: str }
     UnexpectedFileAuthority { authority: str }
     InvalidPercentEncoding { raw: str }
+    /// Something that has to be escaped is not.
+    InvalidCharacter { raw: str }
     InvalidIpv6 { host: str }
     EmptyScpPath
     InvalidPathComponent { component: str }
@@ -34,6 +42,21 @@ pub enum BadUrlKind {
 @derive(Eq, Show)
 pub struct BadURL {
     pub kind: BadUrlKind
+}
+
+/// The text of this error in Nix, where `url` is what was parsed.
+pub fn BadURL.message(e: BadURL, url: str) -> str {
+    match e.kind {
+        .NoScheme => "'$url' doesn't have a scheme"
+        .InvalidCharacter { .. } => "'$url' is not a valid URL: leftover"
+        .InvalidScheme { .. } | .InvalidAuthority { .. } | .InvalidPercentEncoding { .. } => "'$url' is not a valid URL: mismatch"
+        .InvalidPort { raw } => "port '$raw' is invalid"
+        .UnexpectedFileAuthority { authority } => "file:// URL '$url' has unexpected authority '$authority'"
+        .InvalidIpv6 { host } => "Git SCP bracketed URL is not valid: '$host' is not a valid IPv6 address"
+        .EmptyScpPath => "SCP-style Git URL '$url' has an empty path"
+        .InvalidPathComponent { component } => "URL path component '$component' contains '/', which is not allowed in file names"
+        .PathInvariant => "'$url' is not a valid URL"
+    }
 }
 
 /// RFC 3986 host classification.
@@ -134,6 +157,32 @@ priv fn is_unreserved(c: u8) -> bool {
         || c == '.'
         || c == '_'
         || c == '~'
+}
+
+priv fn is_sub_delim(c: u8) -> bool { contains_byte("!$$&'()*+,;=", c) }
+
+priv fn check_encoded(s: str, more: str) fails { BadURL } {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' {
+            if i + 2 >= b.len() || !is_hex(b[i + 1]) || !is_hex(b[i + 2]) {
+                fail BadURL { kind: .InvalidPercentEncoding { raw: s.clone() } }
+            }
+            i += 3
+            continue
+        }
+        if !is_unreserved(b[i]) && !is_sub_delim(b[i]) && !contains_byte(more, b[i]) {
+            fail BadURL { kind: .InvalidCharacter { raw: s.clone() } }
+        }
+        i += 1
+    }
+}
+
+/// Whether `s` consists of escapes and characters that a URL can have as they are, or that are in `more`.
+pub fn is_encoded(s: str, more: str) -> bool {
+    check_encoded(s, more) catch { BadURL { .. } => return false }
+    true
 }
 
 /// Percent-encodes every byte in `s` except RFC 3986 unreserved bytes and bytes in `keep`.
@@ -367,12 +416,12 @@ priv fn parse_port(s: str) -> Option<u16> fails { BadURL } {
     for i in 0..sb.len() {
         let c = sb[i]
         if c < '0' || c > '9' {
-            fail BadURL { kind: .InvalidPort { raw: s.clone() } }
+            fail BadURL { kind: .InvalidCharacter { raw: s.clone() } }
         }
-        val = val * 10 + (c - '0').to_u64()
-        if val > 65535 {
-            fail BadURL { kind: .InvalidPort { raw: s.clone() } }
-        }
+        val = std.num.min(val * 10 + (c - '0').to_u64(), 65536)
+    }
+    if val > 65535 {
+        fail BadURL { kind: .InvalidPort { raw: s.clone() } }
     }
     if val == 0 {
         fail BadURL { kind: .InvalidPort { raw: s.clone() } }
@@ -388,6 +437,7 @@ pub fn parse_authority(encoded: str) -> Authority fails { BadURL } {
 
     let host_port = if find_byte(eb, 0, '@') is .Some(at) {
         let ui = encoded[0..at].clone()
+        check_encoded(ui, IN_USER)?
         let uib: [u8] = ui
         if find_byte(uib, 0, ':') is .Some(colon) {
             user = .Some(percent_decode(ui[0..colon].clone())?)
@@ -412,7 +462,7 @@ pub fn parse_authority(encoded: str) -> Authority fails { BadURL } {
         } else if is_valid_ipv6_addr(inner_decoded) {
             .IPv6
         } else {
-            fail BadURL { kind: .InvalidIpv6 { host: inner_decoded } }
+            fail BadURL { kind: .InvalidAuthority { raw: encoded.clone() } }
         }
         let rest = host_port[(close + 1)..hpb.len()].clone()
         let port: Option<u16> = if rest.len() == 0 {
@@ -437,10 +487,7 @@ pub fn parse_authority(encoded: str) -> Authority fails { BadURL } {
         host_raw = host_port[0..colon].clone()
         port = parse_port(host_port[(colon + 1)..hpb.len()].clone())?
     }
-    let hb: [u8] = host_raw
-    if contains_byte(hb, '[') || contains_byte(hb, ']') {
-        fail BadURL { kind: .InvalidAuthority { raw: encoded.clone() } }
-    }
+    check_encoded(host_raw, "")?
     let host_dec = percent_decode(host_raw)?
     let host_type: HostType = if is_ipv4(host_dec) { .IPv4 } else { .Name }
 
@@ -510,6 +557,17 @@ pub fn encode_url_path(url_path: [str]) -> str {
     nix_util.strings.concat_sep("/", encoded.view_of())
 }
 
+/// The entries without `=` of a query, which `decode_query` ignores. For each of them Nix logs
+/// `dubious URI query '%s' is missing equal sign '=', ignoring`.
+pub fn dubious_params(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if query.is_empty() { return out }
+    for pair in nix_util.strings.split(percent_encode_chars(query, " \""), "&") {
+        if !pair.contains("=") { out.push(pair.clone()) }
+    }
+    out
+}
+
 /// Decodes a URL query string into a map (entries without `=` are ignored, matching Nix).
 pub fn decode_query(query: str, lenient: bool) -> std.Map<str, str> fails { BadURL } {
     let fixed = if lenient {
@@ -517,6 +575,7 @@ pub fn decode_query(query: str, lenient: bool) -> std.Map<str, str> fails { BadU
     } else {
         query.clone()
     }
+    check_encoded(fixed, IN_QUERY)?
     let result = Map.new<str, str>()
     if fixed.len() == 0 {
         return result
@@ -539,9 +598,10 @@ pub fn decode_query(query: str, lenient: bool) -> std.Map<str, str> fails { BadU
     result
 }
 
-/// Encodes a query parameter map into `k=v&...` form (keeping `:@/?`).
+/// Encodes a query parameter map into `k=v&...` form (keeping `:@/?`), sorted by key.
 pub fn encode_query(query: std.Map<str, str>) -> str {
-    let keys = query.keys_view()
+    let keys = query.keys()
+    keys.sort()
     let out = std.bytes.Bytes.new()
     for i in 0..keys.len() {
         if i > 0 {
@@ -556,77 +616,68 @@ pub fn encode_query(query: std.Map<str, str>) -> str {
     out.into_str_lossy()
 }
 
-priv fn validate_strict_chars(s: str, raw_url: str) fails { BadURL } {
-    let sb: [u8] = s
-    for i in 0..sb.len() {
-        let c = sb[i]
-        if c == ' ' || c == '"' || c == '^' || c < 0x20 || c == 0x7f {
-            fail BadURL { kind: .InvalidAuthority { raw: raw_url.clone() } }
-        }
+/// Escapes what Nix allows in URLs against the rules: spaces and `"` in queries, and those and
+/// `^` in fragments. As in Nix, the query starts at the first `?`, even in a fragment.
+priv fn escape_lenient(raw: str) -> str {
+    let b: [u8] = raw
+    let out = ""
+    let from: u64 = 0
+    if find_byte(b, 0, '?') is .Some(q) {
+        let end = find_byte(b, q, '#') ?? b.len()
+        out.push(raw[0..q + 1])
+        out.push(percent_encode_chars(raw[q + 1..end].clone(), " \""))
+        from = end
     }
+    if find_byte(b, from, '#') is .Some(h) {
+        out.push(raw[from..h + 1])
+        out.push(percent_encode_chars(raw[h + 1..b.len()].clone(), " \"^"))
+    } else {
+        out.push(raw[from..b.len()])
+    }
+    out
+}
+
+priv fn is_scheme_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
 }
 
 /// Parses an RFC 3986 URL string (`parseURL`).
 /// When `lenient` is true, allows unescaped spaces/`"` in queries and spaces/`"`/`^` in fragments.
 pub fn parse_url(raw: str, lenient: bool) -> ParsedURL fails { BadURL } {
-    if raw.len() == 0 {
-        fail BadURL { kind: .NoScheme }
-    }
-    let rb: [u8] = raw
-    let colon_opt = find_byte(rb, 0, ':')
-    let .Some(colon) = colon_opt else {
-        fail BadURL { kind: .NoScheme }
-    }
-    let scheme = raw[0..colon].clone()
-    if !is_valid_scheme_name(scheme) {
-        fail BadURL { kind: .InvalidScheme { scheme: scheme } }
-    }
-
-    let after_scheme = raw[(colon + 1)..rb.len()].clone()
-    let asb: [u8] = after_scheme
-
-    // Split fragment first
-    let without_frag = after_scheme.clone()
-    let raw_frag = ""
-    if find_byte(asb, 0, '#') is .Some(hash) {
-        without_frag = after_scheme[0..hash].clone()
-        raw_frag = after_scheme[(hash + 1)..asb.len()].clone()
-    }
-    if !lenient {
-        validate_strict_chars(raw_frag, raw)?
-    }
-    let frag_fixed = if lenient { percent_encode_chars(raw_frag, " \"^") } else { raw_frag }
-    let fragment = percent_decode(frag_fixed)?
-
-    // Split query
-    let wfb: [u8] = without_frag
-    let auth_and_path = without_frag.clone()
-    let raw_query = ""
-    if find_byte(wfb, 0, '?') is .Some(qmark) {
-        auth_and_path = without_frag[0..qmark].clone()
-        raw_query = without_frag[(qmark + 1)..wfb.len()].clone()
-    }
-    if !lenient {
-        validate_strict_chars(raw_query, raw)?
-    }
-    let query = decode_query(raw_query, lenient)?
-
-    // Parse optional authority (`//`) and path
-    let authority: Option<Authority> = .None
-    let encoded_path = auth_and_path.clone()
-    if auth_and_path.starts_with("//") {
-        let rest = auth_and_path[2..auth_and_path.len()].clone()
-        let restb: [u8] = rest
-        let slash_opt = find_byte(restb, 0, '/')
-        if slash_opt is .Some(slash) {
-            let auth_raw = rest[0..slash].clone()
-            authority = .Some(parse_authority(auth_raw)?)
-            encoded_path = rest[slash..restb.len()].clone()
-        } else {
-            authority = .Some(parse_authority(rest)?)
-            encoded_path = ""
+    let text = if lenient { escape_lenient(raw) } else { raw.clone() }
+    let tb: [u8] = text
+    let colon: u64 = 0
+    while colon < tb.len() && is_scheme_char(tb[colon]) { colon += 1 }
+    let starts_well = colon > 0 && ((tb[0] >= 'a' && tb[0] <= 'z') || (tb[0] >= 'A' && tb[0] <= 'Z'))
+    if !starts_well || colon == tb.len() || tb[colon] != ':' {
+        // It can be a relative reference, which is no URL either.
+        check_encoded(text, ":@/?#[]")?
+        for c in tb {
+            if c == '/' || c == '?' || c == '#' { break }
+            if c == ':' { fail BadURL { kind: .InvalidScheme { scheme: text[0..colon].clone() } } }
         }
+        fail BadURL { kind: .NoScheme }
     }
+    let scheme = text[0..colon].clone()
+
+    // Split fragment, query, authority (`//`) and path
+    let after_scheme = text[(colon + 1)..tb.len()].clone()
+    let asb: [u8] = after_scheme
+    let hash = find_byte(asb, 0, '#') ?? asb.len()
+    let raw_frag = after_scheme[std.num.min(hash + 1, asb.len())..asb.len()].clone()
+    let qmark = std.num.min(find_byte(asb, 0, '?') ?? hash, hash)
+    let raw_query = after_scheme[std.num.min(qmark + 1, hash)..hash].clone()
+    let encoded_path = after_scheme[0..qmark].clone()
+    let authority: Option<Authority> = .None
+    if encoded_path.starts_with("//") {
+        let epb: [u8] = encoded_path
+        let slash = find_byte(epb, 2, '/') ?? epb.len()
+        authority = .Some(parse_authority(encoded_path[2..slash].clone())?)
+        encoded_path = encoded_path[slash..epb.len()].clone()
+    }
+    check_encoded(encoded_path, IN_PATH)?
+    check_encoded(raw_query, IN_QUERY)?
+    check_encoded(raw_frag, IN_FRAGMENT)?
 
     let transport_is_file = parse_url_scheme(scheme).transport == "file"
     if authority is .Some(auth) {
@@ -648,8 +699,8 @@ pub fn parse_url(raw: str, lenient: bool) -> ParsedURL fails { BadURL } {
         scheme: scheme,
         authority: authority,
         path: path,
-        query: query,
-        fragment: fragment,
+        query: decode_query(raw_query, false)?,
+        fragment: percent_decode(raw_frag)?,
     }
 }
 
@@ -948,12 +999,20 @@ priv fn try_parse_scp_style(url: str) -> Option<ParsedURL> fails { BadURL } {
     })
 }
 
-/// Converts a Unix filesystem path into URL path segments (`pathToUrlPath`).
+/// Converts a Unix filesystem path into URL path segments (`pathToUrlPath`). Nothing remains of
+/// repeated slashes, and as in Nix a slash at the end of a path makes two empty segments.
 pub fn path_to_url_path(path: str) -> Vec<str> {
-    if path.len() == 0 {
-        return []
+    let out: Vec<str> = []
+    if path.starts_with("/") { out.push("") }
+    let names: u64 = 0
+    for part in nix_util.strings.split(path, "/") {
+        if part.is_empty() { continue }
+        out.push(part.clone())
+        names += 1
     }
-    nix_util.strings.split(path, "/")
+    if path.ends_with("/") && names > 0 { out.push("") }
+    if path.is_empty() || path.ends_with("/") { out.push("") }
+    out
 }
 
 /// Converts URL path segments back into a Unix filesystem path (`urlPathToPath`).
@@ -964,27 +1023,44 @@ pub fn url_path_to_path(url_path: [str]) -> str fails { BadURL } {
             fail BadURL { kind: .InvalidPathComponent { component: comp.clone() } }
         }
     }
-    if url_path.len() == 0 {
-        return ""
-    }
-    let out = std.bytes.Bytes.new()
-    let start: u64 = 0
-    if url_path[0].len() == 0 {
-        out.push_byte('/')
-        start = 1
-    }
-    let first = true
-    for i in start..url_path.len() {
-        if url_path[i].len() == 0 {
+    let out = ""
+    for i in 0..url_path.len() {
+        // An empty segment is the slash at the start or the end, or a repeated one.
+        if url_path[i].is_empty() {
+            if !out.ends_with("/") { out.push("/") }
             continue
         }
-        if !first {
-            out.push_byte('/')
-        }
-        out.push_str(url_path[i])
-        first = false
+        if i > 0 && !out.ends_with("/") { out.push("/") }
+        out.push(url_path[i])
     }
-    out.into_str_lossy()
+    out
+}
+
+/// What Nix warns about when `fix_git_url` turns `url` into `ssh://`: `host:path` means a path
+/// in the home directory, which such a URL cannot say.
+pub fn scp_warning(url: str) -> Option<str> {
+    let scp = try_parse_scp_style(url) catch { BadURL { .. } => return .None }
+    let .Some(u) = scp else { return .None }
+    let ssh = u.to_str() catch { BadURL { .. } => return .None }
+    // Behind the host and the colon.
+    let ub: [u8] = url
+    let colon = find_byte(ub, 0, ':') ?? 0
+    if find_str(ub, "]:") is .Some(b) {
+        if url.starts_with("[") || find_str(ub, "@[").is_some() { colon = b + 1 }
+    }
+    let path = url[(colon + 1)..ub.len()].clone()
+    if path.starts_with("/") || path.starts_with("~") { return .None }
+    let at = find_byte(ub, 0, '@') ?? ub.len()
+    let host = if at < colon { url[(at + 1)..colon].clone() } else { url[0..colon].clone() }
+    u.path.insert(1, "~") catch { NotFound => return .None }
+    let home = u.to_str() catch { BadURL { .. } => return .None }
+    let out = "SCP-style URL '$url' has a relative path which cannot be faithfully converted to an SSH URL: "
+    out.push("we will convert it to an absolute path when making an SSH URL.\n\n")
+    out.push("Use an explicit absolute path:\n\n    $host:/$path\n\nor with an explicit SSH URL:\n\n    $ssh\n\n")
+    out.push("instead, to explicitly use an absolute path (and silence this warning). ")
+    out.push("Or, to be relative to the remote user's home directory:\n\n    $host:~/$path\n\n")
+    out.push("or with an explicit SSH URL:\n\n    $home")
+    .Some(out)
 }
 
 /// Normalizes git URLs (absolute paths → `file://`, SCP-style → `ssh://`, drops `git+`).
