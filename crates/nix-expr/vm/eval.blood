@@ -128,13 +128,13 @@ pub fn eval(mut vm: Vm, node: u32, env: u64) -> u64 needs { std.sys.Fs } fails {
         let n = vm.nodes[at]
         match n.op {
             .Const => break node_word(n)
-            .Var => break force(mut vm, slot(vm, e, n.a, n.b))?
+            .Var => break force(mut vm, slot(vm, e, n.a, n.b)) catch { f => fail needed_at(mut vm, f, vm.npos[at]) }
             .Cell => break force(mut vm, n.a.to_u64())?
             .Lambda | .LambdaSet => break pack(T_LAM, at.to_u64(), e)
             .Select1 => {
                 let x = eval(mut vm, n.a, e)?
                 let cell: u64 = if tag(x) == T_ATTRS { vm.find(x, n.b) } else { 0 }
-                if cell != 0 { break force(mut vm, cell) catch { f => fail in_attr(mut vm, f, n.b, vm.npos[at]) } }
+                if cell != 0 { break force(mut vm, cell) catch { f => fail in_attr(mut vm, f, x, cell, vm.npos[at]) } }
                 if n.c == NONE { fail not_selected(mut vm, x, n.b, vm.npos[at]) }
                 continue(n.c, e)
             }
@@ -163,6 +163,7 @@ pub fn eval(mut vm: Vm, node: u32, env: u64) -> u64 needs { std.sys.Fs } fails {
                 let set = thunk(vm, n.a, e)
                 vm.words.push(e | (n.c.to_u64() << 32))
                 vm.words.push(set)
+                vm.words.push(vm.npos[at].to_u64())
                 continue(n.b, inner)
             }
             .WithVar => break with_var(mut vm, n, e, vm.npos[at])?
@@ -249,7 +250,11 @@ priv fn deeper_call(mut vm: Vm, pos: u32) fails { Fail } {
 @inline(never)
 priv fn enter_call(mut vm: Vm, n: Node, env: u64, pos: u32) -> (u32, u64) needs { std.sys.Fs } fails { Fail } {
     let fun = vm.nodes[n.a]
-    let f = if fun.op == .Var { force(mut vm, slot(vm, env, fun.a, fun.b))? } else { eval(mut vm, n.a, env)? }
+    let f = if fun.op == .Var {
+        force(mut vm, slot(vm, env, fun.a, fun.b)) catch { e => fail needed_at(mut vm, e, vm.npos[n.a]) }
+    } else {
+        eval(mut vm, n.a, env)?
+    }
     deeper_call(mut vm, pos)?
     let i = n.b
     let end = n.b + n.c
@@ -311,7 +316,7 @@ priv fn enter_lambda(mut vm: Vm, f: u64, arg: u64, pos: u32) -> (u32, u64) needs
 @inline(never)
 priv fn bind_formals(mut vm: Vm, node: u32, up: u64, arg: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
     let n = vm.nodes[node]
-    let set = force_word(mut vm, arg)?
+    let set = force_word(mut vm, arg) catch { e => fail needed_at(mut vm, e, vm.npos[node]) }
     if tag(set) != T_ATTRS {
         let e = expected(mut vm, "a set", set, vm.npos[node])
         fail vm.while_(e, "from call site", pos)
@@ -491,7 +496,7 @@ priv fn make_set(mut vm: Vm, d: u32, env: u64) -> u64 needs { std.sys.Fs } fails
         }
         added.push(((sym.to_u64() << 32) | pos.to_u64(), thunk(vm, vm.ex[base + i * 3 + 1], inner)))
     }
-    if added.is_empty() { return set }
+    if added.is_empty() { return if n == 0 { own_empty(mut vm) } else { set } }
     if attrs_len(set) == 0 { return vm.make_attrs(mut added) }
     let extra = vm.make_attrs(mut added)
     update(mut vm, set, extra)
@@ -512,7 +517,7 @@ pub fn update(mut vm: Vm, a: u64, b: u64) -> u64 {
     if nb == 0 { return a }
     let ka = vm.keys(a)
     let kb = vm.keys(b)
-    if ka == kb && na == nb { return b }
+    if ka == kb && na == nb { return copy_attrs(mut vm, b) }
     // The keys first, then the cells in the same order.
     let keys = vm.words.len()
     vm.words.reserve(2 * (na + nb) + 1)
@@ -589,7 +594,11 @@ priv fn select_path(mut vm: Vm, n: Node, env: u64, pos: u32) -> u64 needs { std.
             if n.c != NONE { return HOLE }
             fail not_selected(mut vm, v, sym, pos)
         }
-        v = force(mut vm, cell) catch { f => fail in_attr(mut vm, f, sym, pos) }
+        v = force(mut vm, cell) catch { f => {
+            // As in Nix, the place of the attribute itself only counts for the last one.
+            let _ = needed_at(mut vm, f, if i < n.b + vm.ex[n.b] { pos } else { 0 })
+            fail in_attr(mut vm, f, v, cell, pos)
+        } }
     }
     v
 }
@@ -601,7 +610,7 @@ priv fn has_path(mut vm: Vm, n: Node, env: u64) -> u64 needs { std.sys.Fs } fail
         let sym = path_name(mut vm, vm.ex[i], env)?
         let cell: u64 = if tag(v) == T_ATTRS { vm.find(v, sym) } else { 0 }
         if cell == 0 { return FALSE }
-        if i + 1 < end { v = force(mut vm, cell)? }
+        if i + 1 < end { v = force(mut vm, cell) catch { f => fail needed_at(mut vm, f, vm.npos[n.a]) } }
     }
     TRUE
 }
@@ -612,10 +621,10 @@ priv fn with_var(mut vm: Vm, n: Node, env: u64, pos: u32) -> u64 needs { std.sys
     let x = env
     for _ in 0..n.b { x = vm.words[x] & LOW32 }
     while true {
-        let set = force(mut vm, x + 1)?
+        let set = force(mut vm, x + 1) catch { f => fail needed_at(mut vm, f, vm.words[x + 2].to_u32()) }
         if tag(set) != T_ATTRS { fail expected(mut vm, "a set", set, pos) }
         let cell = vm.find(set, n.a)
-        if cell != 0 { return force(mut vm, cell)? }
+        if cell != 0 { return force(mut vm, cell) catch { f => fail needed_at(mut vm, f, pos) } }
         let up = vm.words[x] >> 32
         if up == 0 { break }
         for _ in 0..up { x = vm.words[x] & LOW32 }
@@ -916,7 +925,7 @@ priv fn coerce(mut vm: Vm, v: u64, more: bool, copy: bool, pos: u32) -> u64 need
             x = apply(mut vm, f, v)?
         } else {
             cell = vm.find(v, vm.s.out_path)
-            if cell != 0 { x = force(mut vm, cell)? }
+            if cell != 0 { x = force(mut vm, cell) catch { e => fail needed_at(mut vm, e, pos) } }
         }
         if cell != 0 {
             let s = coerce(mut vm, x, more, copy, pos)?
@@ -1026,11 +1035,25 @@ priv fn undefined(mut vm: Vm, sym: u32, pos: u32) -> Fail {
     e
 }
 
+/// The value that failed is the attribute in the cell `cell` of `set`, selected at `pos`.
 @cold
-priv fn in_attr(mut vm: Vm, e: Fail, sym: u32, pos: u32) -> Fail {
+priv fn in_attr(mut vm: Vm, e: Fail, set: u64, cell: u64, pos: u32) -> Fail {
+    let defined = vm.attr_pos(set, cell)
+    let _ = needed_at(mut vm, e, if defined != 0 { defined } else { pos })
     if vm.show_trace || vm.error.trace.is_empty() {
-        let s = shown_name(vm, sym)
+        let s = shown_name(vm, vm.key_sym(set, cell - idx(set) - 1))
         return vm.while_(e, "while evaluating the attribute '$s'", pos)
+    }
+    e
+}
+
+/// A value that needs itself is reported where it was needed the second time: at `pos`,
+/// unless that place is known already.
+@cold
+priv fn needed_at(mut vm: Vm, e: Fail, pos: u32) -> Fail {
+    if e == .Recursion && vm.error.pos == 0 {
+        vm.error.pos = pos
+        if vm.failure != 0 { vm.failures[vm.failure.to_u64() - 1].pos = pos }
     }
     e
 }

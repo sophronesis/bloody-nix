@@ -372,6 +372,24 @@ priv fn Vm.find_key(vm: Vm, keys: u64, n: u64, sym: u32) -> u64 {
     if lo < n && (vm.words[keys + lo] >> 32) == want { lo } else { NOT_FOUND }
 }
 
+/// An empty set that is another one than `EMPTY_ATTRS`. Only messages show the difference: they say that
+/// `EMPTY_ATTRS` is repeated.
+priv fn own_empty(mut vm: Vm) -> u64 {
+    let obj = vm.words.len()
+    vm.words.push(0)
+    attrs(obj, 0)
+}
+
+/// A set with the same attributes. Only messages show the difference: they do not say that the new one is
+/// repeated.
+priv fn copy_attrs(mut vm: Vm, set: u64) -> u64 {
+    let from = vm.keys(set)
+    let obj = vm.words.len()
+    vm.words.push(from << 32)
+    for i in 0..attrs_len(set) { vm.words.push(vm.share(idx(set) + 1 + i)) }
+    attrs(obj, attrs_len(set))
+}
+
 /// A set from `(symbol << 32 | position, value)` pairs in any order. Of several entries
 /// with one name the first wins.
 pub fn Vm.make_attrs(mut vm: Vm, mut entries: Vec<(u64, u64)>) -> u64 {

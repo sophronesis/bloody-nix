@@ -60,6 +60,26 @@ test "vm lists: sets" {
     }
 }
 
+test "vm lists: a new set is not a repeated one" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"let s = { a = s; }; in s"#, r#"{ a = «repeated»; }"#),
+            (r#"let s = { a = s; }; in builtins.intersectAttrs s s"#, r#"{ a = { a = «repeated»; }; }"#),
+            (r#"let s = { a = s; }; in removeAttrs s [ ]"#, r#"{ a = { a = «repeated»; }; }"#),
+            (r#"let s = { a = s; }; in s // s"#, r#"{ a = { a = «repeated»; }; }"#),
+            (r#"let s = { a = s; }; in s // { }"#, r#"{ a = «repeated»; }"#),
+            (
+                r#"let f = x: { inherit x; }; a = f 1; b = f a; in [ (a // b) (b // a) ]"#,
+                r#"[ { x = { x = 1; }; } { x = 1; } ]"#,
+            ),
+            (
+                r#"let e = removeAttrs { a = 1; } [ "a" ]; in [ e e (builtins.intersectAttrs e { a = 1; }) (builtins.intersectAttrs { b = 1; } { a = 1; }) { } ]"#,
+                r#"[ { } { } { } { } { } ]"#,
+            ),
+        ]) == ""
+    }
+}
+
 test "vm lists: genericClosure" {
     provide { std.sys.SystemFs } {
         assert wrong([

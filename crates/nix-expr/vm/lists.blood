@@ -20,11 +20,12 @@ priv fn remove_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sy
             left -= 1
         }
     }
-    if left == 0 { return EMPTY_ATTRS }
-    // Without a change it is still a new set, which a message can show.
+    if n == 0 { return EMPTY_ATTRS }
+    if left == 0 { return own_empty(mut vm) }
+    if left == n { return copy_attrs(mut vm, set) }
     let from = vm.keys(set)
-    let keys = if left == n { from } else { vm.words.len() }
-    if left < n { for i in 0..n { if !gone[i] { vm.words.push(vm.words[from + i]) } } }
+    let keys = vm.words.len()
+    for i in 0..n { if !gone[i] { vm.words.push(vm.words[from + i]) } }
     let obj = vm.words.len()
     vm.words.push(keys << 32)
     for i in 0..n { if !gone[i] { vm.words.push(vm.share(idx(set) + 1 + i)) } }
@@ -77,8 +78,9 @@ priv fn intersect_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std
     } else {
         for i in 0..attrs_len(y) { if vm.find(x, vm.key_sym(y, i)) != 0 { found.push(idx(y) + 1 + i) } }
     }
-    if found.len() == attrs_len(y) { return y }
-    if found.is_empty() { return EMPTY_ATTRS }
+    if attrs_len(x) == 0 || attrs_len(y) == 0 { return EMPTY_ATTRS }
+    if found.is_empty() { return own_empty(mut vm) }
+    if found.len() == attrs_len(y) { return copy_attrs(mut vm, y) }
     let from = vm.keys(y)
     let keys = vm.words.len()
     for c in found { vm.words.push(vm.words[from + (c - idx(y) - 1)]) }

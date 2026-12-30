@@ -560,7 +560,11 @@ priv fn to_xml(
     mut vm: Vm, mut out: Vec<u8>, w: u64, mode: XmlMode, depth: u64, mut ctx: u64, mut seen: std.Set<u32>, pos: u32,
 ) needs { std.sys.Fs } fails { Fail } {
     deeper_call(mut vm, pos)?
-    let v = if mode.strict { force_word(mut vm, w)? } else { behind_refs(vm, w) }
+    let v = if mode.strict {
+        force_word(mut vm, w) catch { e => fail needed_at(mut vm, e, pos) }
+    } else {
+        behind_refs(vm, w)
+    }
     let t = tag(v)
     xml_indent(mut out, depth)
     if t == T_STR {
