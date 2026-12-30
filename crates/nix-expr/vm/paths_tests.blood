@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/paths.blood`.
 
 /// A directory with links of all kinds in it.
-priv fn write_links(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn write_links(dir: str) needs { World } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$dir/a/b")?
     std.sys.Fs.write("$dir/a/file", std.bytes.of_str("text"))?
     std.sys.Fs.write("$dir/a/b/default.nix", std.bytes.of_str("{ here = ./.; file = ./../file; }"))?
@@ -18,7 +18,7 @@ priv fn write_links(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// The result of an expression in which `./.` is `dir`, with `dir` written as `DIR`.
-priv fn shown_in(dir: str, text: str) -> str needs { std.sys.Fs } {
+priv fn shown_in(dir: str, text: str) -> str needs { World } {
     let vm = new()
     vm.files_allowed = true
     let value = ""
@@ -32,7 +32,7 @@ priv fn shown_in(dir: str, text: str) -> str needs { std.sys.Fs } {
     "${std.text.from_utf8_lossy(vm.log)}$value".replace(dir, "DIR")
 }
 
-priv fn wrong_in(dir: str, cases: [(str, str)]) -> str needs { std.sys.Fs } {
+priv fn wrong_in(dir: str, cases: [(str, str)]) -> str needs { World } {
     for c in cases {
         let got = shown_in(dir, c.0)
         if got != c.1 { return "${c.0}\n  gives $got\n  and not ${c.1}" }
@@ -41,7 +41,7 @@ priv fn wrong_in(dir: str, cases: [(str, str)]) -> str needs { std.sys.Fs } {
 }
 
 test "vm paths: links are followed as in Nix" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, nix_fetchers.remote.Remote.None } {
         let tmp = std.r#test.TempDir.with_prefix("bnix-vm-paths-")?
         defer tmp.close_quiet()
         let dir = std.sys.Fs.resolve(tmp.path())?

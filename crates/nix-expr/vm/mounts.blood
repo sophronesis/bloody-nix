@@ -1,0 +1,233 @@
+namespace nix_expr.vm
+
+// Which files an evaluation sees, and where they really are. An input of a flake has the store
+// path that it would get, but nobody copies it there: the path leads to the directory where its
+// files are. And if an evaluation is pure or restricted, only what was allowed before can be read.
+
+/// The files of an input.
+priv struct Tree {
+    /// The directory that holds them, or the only file.
+    dir: str
+    /// What messages call that directory, or nothing if they say the store path.
+    shown: str
+    /// Whether `dir` is the work tree of a repository. Then `parts` says what in it counts, by the
+    /// path that follows `dir/`.
+    is_work_tree: bool
+    parts: std.Map<str, Part>
+    /// The SHA-256 of its NAR, empty as long as nobody asked for it.
+    hash: Vec<u8>
+    /// The store path that it seems to be at, if it has one already.
+    at: str
+}
+
+/// A directory of which everything counts.
+priv fn whole_tree(dir: str, shown: str) -> Tree {
+    Tree { dir: dir.clone(), shown: shown.clone(), is_work_tree: false, parts: Map.new(), hash: [], at: "" }
+}
+
+@derive(Copy, Eq)
+priv enum Part {
+    /// Something tracked, with everything below it if it is a directory now.
+    Whole
+    /// A directory with something tracked in it.
+    Dir
+    /// Another repository, which is not a part of this tree: it looks like an empty directory.
+    Gap
+}
+
+/// Takes in a tree. The result is its number. Its files can be read below `early_path`.
+priv fn add_tree(mut vm: Vm, move tree: Tree) -> u64 {
+    let i = vm.trees.len()
+    vm.mounted.insert(".tree-$i", i)
+    vm.trees.push(tree)
+    i
+}
+
+/// Where a tree seems to be as long as its store path is not known. Nothing else in the store can
+/// have such a name.
+priv fn early_path(vm: Vm, i: u64) -> str { "${vm.store_dir}/.tree-$i" }
+
+/// Whether `path` is below an `early_path`.
+priv fn is_early(vm: Vm, path: str) -> bool {
+    !vm.trees.is_empty() && path.starts_with(vm.store_dir) && path[vm.store_dir.len()..path.len()].starts_with("/.tree-")
+}
+
+/// The hash of a tree.
+priv fn tree_hash(mut vm: Vm, i: u64, pos: u32) -> Vec<u8> needs { World } fails { Fail } {
+    if vm.trees[i].hash.is_empty() {
+        let hash = nar_hash(mut vm, early_path(vm, i), NULL, pos)?
+        vm.trees[i].hash = hash
+    }
+    vm.trees[i].hash.clone()
+}
+
+/// Makes a tree appear at its store path. If another one is there already, it stays: the path says
+/// what is in it.
+priv fn mount(mut vm: Vm, i: u64, at: str) needs { World } {
+    vm.trees[i].at = at.clone()
+    let hash = vm.trees[i].hash.clone()
+    vm.known_hashes.insert(at.clone(), hash)
+    let name = at[vm.store_dir.len() + 1..at.len()].clone()
+    // What is really in the store cannot change, and links in it are allowed to leave it.
+    if vm.mounted.contains(name) || (!vm.pure && !vm.restricted && (std.sys.Fs.exists(at) ?? false)) { return }
+    vm.mounted.insert(name, i)
+    // What was asked before could have been missing.
+    vm.real_dirs.clear()
+}
+
+/// Whether an input has the store path `at`. It can also be in the store.
+priv fn is_mounted(vm: Vm, at: str) -> bool {
+    for t in vm.trees { if t.at == at { return true } }
+    false
+}
+
+/// The tree with `path`, and where in `path` its own part ends.
+@inline(always)
+priv fn mount_of(vm: Vm, path: str) -> Option<(u64, u64)> {
+    if vm.trees.is_empty() { return .None }
+    let from = vm.store_dir.len() + 1
+    if path.len() <= from || !path.starts_with(vm.store_dir) || bytes_of(path)[from - 1] != '/' { return .None }
+    let end = std.bytes.find_byte(path, from, path.len(), '/')
+    if vm.mounted.lookup(path[from..end]) is .Some(i) { .Some((i, end)) } else { .None }
+}
+
+/// Where the file system has something.
+priv enum Place {
+    Real { path: str }
+    /// It is an empty directory, whatever the file system says.
+    Gap
+    /// Nobody may know that it is there.
+    Hidden
+}
+
+priv fn place_of(vm: Vm, path: str) -> Place {
+    let .Some((i, end)) = mount_of(vm, path) else { return .Real { path: path.clone() } }
+    place_in(vm.trees[i], path[end..path.len()].clone())
+}
+
+/// The same for a path in a tree. `rest` starts with a slash, or it is empty for the tree itself.
+priv fn place_in(tree: Tree, rest: str) -> Place {
+    if tree.is_work_tree && rest.len() > 1 {
+        match part_of(tree.parts, rest) {
+            .Some(.Gap) => return .Gap
+            .None => return .Hidden
+            _ => {}
+        }
+    }
+    .Real { path: "${tree.dir}$rest" }
+}
+
+priv fn part_of(parts: std.Map<str, Part>, rest: str) -> Option<Part> {
+    let end = rest.len()
+    if parts.lookup(rest[1..end]) is .Some(p) { return .Some(p) }
+    // It can be below something tracked.
+    while end > 1 {
+        end -= 1
+        if bytes_of(rest)[end] != '/' || end < 2 { continue }
+        if parts.lookup(rest[1..end]) is .Some(p) { return if p == .Whole { .Some(p) } else { .None } }
+    }
+    .None
+}
+
+/// The part of a tree that starts at `rest`, which is empty for all of it.
+priv fn part_of_tree(tree: Tree, rest: str) -> Tree {
+    let out = whole_tree("${tree.dir}$rest", "")
+    if rest == "" { out.hash = tree.hash.clone() }
+    if !tree.is_work_tree { return out }
+    out.is_work_tree = true
+    let top = if rest == "" { "" } else { "${rest[1..rest.len()]}/" }
+    for (path, part) in tree.parts.entries() {
+        if path.starts_with(top) { out.parts.insert(path[top.len()..path.len()].clone(), part) }
+    }
+    out
+}
+
+/// Adds a tracked path to the parts of a tree, with the directories that lead to it.
+priv fn add_part(mut parts: std.Map<str, Part>, path: str, part: Part) {
+    parts.insert(path.clone(), part)
+    let end = path.len()
+    while end > 1 {
+        end -= 1
+        if bytes_of(path)[end] != '/' { continue }
+        if parts.contains(path[0..end]) { return }
+        parts.insert(path[0..end].clone(), .Dir)
+    }
+}
+
+/// What to say about a missing file if it is in the work tree of a repository.
+priv fn untracked(tree: Tree, rest: str) -> Option<str> needs { World } {
+    if !tree.is_work_tree || rest.len() <= 1 { return .None }
+    let name = rest[1..rest.len()].clone()
+    let dir = tree.dir.clone()
+    if !(std.sys.Fs.exists("$dir$rest") ?? false) { return .Some("Path '$name' does not exist in Git repository \"$dir\".") }
+    .Some("""
+        Path '$name' in the repository "$dir" is not tracked by Git.
+
+        To make it visible to Nix, run:
+
+        git -C "$dir" add -N "$name"
+        """)
+}
+
+/// Whether the system can be asked for `path` as it is, links included.
+priv fn is_plain(vm: Vm, path: str) -> bool { !vm.pure && !vm.restricted && mount_of(vm, path).is_none() }
+
+// ---- what may be read ----
+
+/// Lets a pure or restricted evaluation read `path` and everything below it.
+priv fn allow(mut vm: Vm, path: str) {
+    if (vm.pure || vm.restricted) { let _ = vm.allowed.insert(path.clone()) }
+}
+
+/// Whether `path` can be read. The directories on the way to something allowed are allowed, too.
+priv fn is_allowed(vm: Vm, path: str) -> bool {
+    if !vm.pure && !vm.restricted { return true }
+    if in_core(path) || mount_of(vm, path).is_some() { return true }
+    let n = store_path_len(vm, path)
+    if n != 0 && vm.allowed.contains(path[0..n]) { return true }
+    let end = path.len()
+    while end > 0 {
+        if vm.allowed.contains(path[0..end]) { return true }
+        end -= 1
+        while end > 0 && bytes_of(path)[end] != '/' { end -= 1 }
+    }
+    let dir = if path == "/" { "/" } else { "$path/" }
+    for p in vm.allowed.items_view() { if p.starts_with(dir) { return true } }
+    false
+}
+
+/// Fails unless `path` can be read.
+priv fn check_allowed(mut vm: Vm, path: str, pos: u32) fails { Fail } {
+    if is_allowed(vm, path) { return }
+    let mode = if vm.pure { "in pure evaluation mode (use '--impure' to override)" } else { "in restricted mode" }
+    fail vm.err(.Other, "access to absolute path '${shown_path(vm, path)}' is forbidden $mode", pos)
+}
+
+/// Fails if a restricted evaluation may not use a URL: `EvalState::checkURI`.
+priv fn check_uri(mut vm: Vm, url: str) fails { Fail } {
+    if !vm.restricted { return }
+    for prefix in vm.fetch.allowed_uris { if is_allowed_uri(url, prefix) { return } }
+    if url.starts_with("/") {
+        check_allowed(mut vm, url, 0)?
+        return
+    }
+    let file: Option<str> = try {
+        let parsed = nix_util.url.parse_url(url, false)?
+        if parsed.scheme == "file" { .Some(nix_util.url.url_path_to_path(parsed.path)?) } else { .None }
+    } catch { nix_util.url.BadURL { .. } => .None }
+    let .Some(path) = file else { fail vm.err(.Other, "access to URI '$url' is forbidden in restricted mode", 0) }
+    check_allowed(mut vm, path, 0)?
+}
+
+/// Whether a URL is what the prefix says, or something below it. `github:` stands for everything
+/// there.
+priv fn is_allowed_uri(url: str, prefix: str) -> bool {
+    if url == prefix { return true }
+    if prefix == "" || !url.starts_with(prefix) { return false }
+    if prefix.ends_with("/") || url.byte(prefix.len()) == '/' { return true }
+    if !prefix.ends_with(":") || !is_letter(prefix.byte(0)) { return false }
+    for c in bytes_of(prefix)[0..prefix.len() - 1] {
+        if !is_letter(c) && !is_digit(c) && c != '+' && c != '-' && c != '.' { return false }
+    }
+    true
+}

@@ -3,14 +3,14 @@ namespace nix_expr.vm
 // Tests for `vm/session.blood`.
 
 /// The message with the source around it.
-priv fn failure(text: str) -> str needs { std.sys.Fs } {
+priv fn failure(text: str) -> str needs { World } {
     let vm = new()
     let r: Result<u64, Fail> = try { .Ok(vm.eval_text(text, "/")?) } catch { e => .Err(e) }
     if r.is_err() { vm.error_text() } else { "" }
 }
 
 test "vm session: errors show the source around them" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert failure("let\n  b = 1;\nin\na\n") ==
             "error: undefined variable 'a'\n       at «string»:4:1:\n            3| in\n            4| a\n             | ^\n            5|"
         assert failure("{ ab = 1; }.aa") ==
@@ -25,7 +25,7 @@ test "vm session: errors show the source around them" {
 }
 
 test "vm session: empty lines in messages stay, white space at the end goes" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert failure("throw \"a \\n\\n  b\"") ==
             "error: a\n\n         b\n       at «string»:1:1:\n            1| throw \"a \\n\\n  b\"\n             | ^"
         let vm = new()
@@ -35,7 +35,7 @@ test "vm session: empty lines in messages stay, white space at the end goes" {
 }
 
 test "vm session: paths into a value" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let vm = new()
         let root = vm.eval_text("{ a.b = [ 1 { c = 2; } ]; \"d.e\" = 3; f = { g }: g; }", "/")?
         assert vm.as_int(vm.select(root, "a.b.1.c")?) == 2
@@ -50,7 +50,7 @@ test "vm session: paths into a value" {
 }
 
 test "vm session: arguments fill the formals of a function" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let vm = new()
         vm.add_string_arg("a", "x")
         let f = vm.eval_text("{ a, b ? 5 }: [ a b ]", "/")?
@@ -61,7 +61,7 @@ test "vm session: arguments fill the formals of a function" {
 }
 
 test "vm session: experimental features are off until they are asked for" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let vm = new()
         let r: Result<u64, Fail> = try { .Ok(vm.eval_text("1 |> (x: x + 1)", "/")?) } catch { e => .Err(e) }
         assert r.is_err()
@@ -72,7 +72,7 @@ test "vm session: experimental features are off until they are asked for" {
 }
 
 test "vm session: values as JSON, XML and plain text" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let vm = new()
         let v = vm.eval_text("{ b = [ 1 null ]; a = \"x\"; }", "/")?
         assert std.text.from_utf8_lossy(vm.json(v, true)?) == "{\"a\":\"x\",\"b\":[1,null]}"
@@ -85,7 +85,7 @@ test "vm session: values as JSON, XML and plain text" {
 }
 
 test "vm session: a store in another place" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         // From Nix with `NIX_STORE_DIR=/other/./store/`.
         let d = "derivation { name = \"x\"; system = \"y\"; builder = \"/z\"; outputs = [ \"out\" \"dev\" ]; }"
         let source = "zimbf2mqc7ky8x7z0mj9m8idm3m0pv9s-source"
@@ -123,7 +123,7 @@ test "vm session: a store in another place" {
 }
 
 test "vm session: warnings can be errors, and verbose traces can be on" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let vm = new()
         vm.abort_on_warn = true
         assert shown_by(mut vm, "(builtins.tryEval (builtins.warn \"a\" 1)).value") ==
@@ -140,7 +140,7 @@ test "vm session: warnings can be errors, and verbose traces can be on" {
 }
 
 test "vm session: dates in TOML are values if a feature says so" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let cases: [(str, str)] = [
             ("1979-05-27", "1979-05-27"),
             ("1979-05-27t07:32:00.5z", "1979-05-27T07:32:00.500Z"),

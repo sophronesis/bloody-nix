@@ -31,6 +31,18 @@ priv const NUMBERS: str = """
     stalled-download-timeout start-id tarball-ttl timeout warn-large-path-threshold
     """
 
+/// Those of them that have only 32 bits in Nix.
+priv const SMALL_NUMBERS: str = """
+    build-poll-interval cores download-speed eval-attrset-update-layer-rhs-threshold
+    eval-profiler-frequency filetransfer-retry-attempts filetransfer-retry-delay
+    filetransfer-retry-delay-rate-limited filetransfer-retry-max-delay id-count max-call-depth
+    max-substitution-jobs narinfo-cache-meta-ttl narinfo-cache-negative-ttl
+    narinfo-cache-positive-ttl start-id tarball-ttl
+    """
+
+/// Those that can be less than 0.
+priv const SIGNED_NUMBERS: str = "gc-reserved-space max-silent-time timeout"
+
 priv const TEXTS: str = """
     bash-prompt bash-prompt-prefix bash-prompt-suffix build-dir build-users-group builders
     commit-lock-file-summary diff-hook eval-profile-file eval-profiler eval-system flake-registry
@@ -118,12 +130,27 @@ priv fn Settings.set(mut s: Settings, name: str, value: str) fails { BadArgs } {
     if name.starts_with("lint-") && lint_level(value) is .None {
         fail BadArgs { message: "option '$name' has invalid value '$value' (expected 'ignore', 'warn', or 'fatal')" }
     }
+    let old = s.config.clone()
     let known = s.config.set(name, value) catch { e => fail BadArgs { message: e.message() } }
+    if s.get(name) is .Some(text) {
+        if !is_in_range(name, text) {
+            s.config = old
+            fail BadArgs { message: "setting '$name' has invalid value '$value'" }
+        }
+    }
     if !known && !s.unknown.contains(name) { s.unknown.push(name.clone()) }
     if name == "warn-short-path-literals" {
         let level = if s.is_on(name) { "warn" } else { "ignore" }
         s.warnings.push("'$name' is deprecated, use 'lint-short-path-literals = $level' instead")
     }
+}
+
+/// Whether a number is one that Nix takes for a setting.
+priv fn is_in_range(name: str, value: str) -> bool {
+    if !nix_util.strings.tokenize_ws(NUMBERS).contains(name) { return true }
+    let n = std.text.parse_i64(value) ?? 0
+    if n < 0 { return nix_util.strings.tokenize_ws(SIGNED_NUMBERS).contains(name) }
+    n < 1 << 32 || !nix_util.strings.tokenize_ws(SMALL_NUMBERS).contains(name)
 }
 
 /// What to say before the evaluation.
@@ -135,6 +162,15 @@ fn Settings.all_warnings(s: Settings) -> Vec<str> {
     out
 }
 
+/// Takes back what was said about a setting, and gives it to the caller.
+priv fn Settings.take(mut s: Settings, name: str) -> Option<str> {
+    let old = s.get(name)
+    for i in 0..s.config.settings.len() {
+        if s.config.settings[i].name == name { s.config.settings[i].overridden = false }
+    }
+    old
+}
+
 /// The value of a setting, if something set it.
 fn Settings.get(s: Settings, name: str) -> Option<str> {
     for e in s.config.settings { if e.name == name && e.overridden { return .Some(e.value.to_str()) } }
@@ -142,6 +178,13 @@ fn Settings.get(s: Settings, name: str) -> Option<str> {
 }
 
 fn Settings.is_on(s: Settings, name: str) -> bool { s.get(name) == .Some("true") }
+
+/// The same for a setting that is on as long as nothing turns it off.
+priv fn Settings.is_not_off(s: Settings, name: str) -> bool { s.get(name) is .None || s.is_on(name) }
+
+priv fn Settings.number(s: Settings, name: str, usual: u64) -> u64 {
+    if s.get(name) is .Some(n) { std.text.parse_u64(n) ?? usual } else { usual }
+}
 
 // ---- files and environment ----
 
@@ -245,6 +288,7 @@ priv fn Args.take(mut a: Args, flag: str, n: u64, of: u64) -> str fails { BadArg
 /// Reads the command line. Options for settings go to `settings`, all others to `job`.
 priv fn read_args(list: Vec<str>, mut job: Job, mut settings: Settings) fails { BadArgs } {
     let args = Args { list: list.clone(), at: 0 }
+    let purity = settings.take("pure-eval")
     let is_text = false
     let is_eval = false
     let only_plain = false
@@ -274,6 +318,8 @@ priv fn read_args(list: Vec<str>, mut job: Job, mut settings: Settings) fails { 
             "-" => reads_stdin = true
             "--expr" | "-E" => is_text = true
             "--file" | "-f" => job.sources.push((.File, args.take(arg, 1, 1)?))
+            "--flake" => job.sources.push((.Flake, args.take(arg, 1, 1)?))
+            "--apply" => job.apply = args.take(arg, 1, 1)?
             "--attr" | "-A" => job.attrs.push(args.take(arg, 1, 1)?)
             "--include" | "-I" => job.include.push(args.take(arg, 1, 1)?)
             "--arg" => job.args.push(.Expr { name: args.take(arg, 1, 2)?, value: args.take(arg, 2, 2)? })
@@ -281,6 +327,7 @@ priv fn read_args(list: Vec<str>, mut job: Job, mut settings: Settings) fails { 
             "--arg-from-file" => job.args.push(.File { name: args.take(arg, 1, 2)?, path: args.take(arg, 2, 2)? })
             "--arg-from-stdin" => job.args.push(.Stdin { name: args.take(arg, 1, 1)? })
             "--override-flake" => job.overrides.push((args.take(arg, 1, 2)?, args.take(arg, 2, 2)?))
+            "--override-input" => job.input_overrides.push((args.take(arg, 1, 2)?, args.take(arg, 2, 2)?))
             "--eval" | "--eval-only" => is_eval = true
             "--strict" => job.strict = true
             "--parse" | "--parse-only" => job.task = .Parse
@@ -298,8 +345,8 @@ priv fn read_args(list: Vec<str>, mut job: Job, mut settings: Settings) fails { 
             "--read-write-mode" => settings.warnings.push("nothing is written to the store: a path in the result may not exist")
             "-j" => settings.set("max-jobs", args.take(arg, 1, 1)?)?
             "--add-root" | "--eval-store" | "--log-format" => { let _ = args.take(arg, 1, 1)? }
-            // These say how to build and what to print about it.
-            "--indirect" | "--dry-run" | "--readonly-mode" | "--repair" | "--no-gc-warning" | "--no-build-output" | "-Q" | "-K"
+            // These say how to build and what to print about it. A lock file is never written.
+            "--no-write-lock-file" | "--indirect" | "--dry-run" | "--readonly-mode" | "--repair" | "--no-gc-warning" | "--no-build-output" | "-Q" | "-K"
             | "-k" | "--verbose" | "-v" | "--quiet" | "--debug" => {}
             _ => {
                 if !arg.starts_with("-") || before == "--expr" || before == "-E" {
@@ -322,6 +369,14 @@ priv fn read_args(list: Vec<str>, mut job: Job, mut settings: Settings) fails { 
     if job.sources.is_empty() && !(job.task is .Find) {
         if is_text || list.is_empty() { fail BadArgs { message: "there is nothing to evaluate" } }
         job.sources.push((.File, "./default.nix"))
+    }
+    if settings.get("pure-eval") is .None {
+        // As with `nix eval`, no configuration can make the evaluation of a flake impure.
+        settings.set("pure-eval", if job.has_flake() { "true" } else { purity ?? "false" })?
+    }
+    if job.has_flake() {
+        if !job.args.is_empty() { fail BadArgs { message: "'--arg' and '--argstr' are incompatible with flakes" } }
+        if !(job.task is .Eval) { fail BadArgs { message: "'--flake' does not go together with '--parse' and '--find-file'" } }
     }
     if job.attrs.is_empty() { job.attrs.push("") }
     if !is_eval { job.strict = true }
@@ -365,10 +420,9 @@ priv fn lint_level(s: str) -> Option<nix_expr.vm.Lint> {
 }
 
 /// Passes on what the evaluator needs to know.
-fn Job.configure(mut job: Job, settings: Settings) needs { std.sys.Fs, std.sys.Env } fails { BadArgs } {
-    for name in ["pure-eval", "restrict-eval"] {
-        if settings.is_on(name) { fail BadArgs { message: "the setting '$name' is not supported yet" } }
-    }
+fn Job.configure(mut job: Job, settings: Settings) needs { std.sys.Fs, std.sys.Env } {
+    job.pure = settings.is_on("pure-eval")
+    job.restricted = settings.is_on("restrict-eval")
     job.show_trace = settings.is_on("show-trace")
     job.trace_verbose = settings.is_on("trace-verbose")
     job.abort_on_warn = settings.is_on("abort-on-warn")
@@ -381,6 +435,7 @@ fn Job.configure(mut job: Job, settings: Settings) needs { std.sys.Fs, std.sys.E
     if settings.get("lint-absolute-path-literals") is .Some(s) { job.lints.absolute_paths = lint_level(s) ?? .Ignore }
     if settings.get("lint-url-literals") is .Some(s) { job.lints.urls = lint_level(s) ?? .Ignore }
     job.features = nix_util.strings.tokenize_ws(settings.get("experimental-features") ?? "")
+    if settings.get("system") is .Some(s) { job.flake_system = s }
     job.system = settings.get("eval-system") ?? ""
     if job.system.is_empty() { job.system = settings.get("system") ?? "" }
 
@@ -388,13 +443,56 @@ fn Job.configure(mut job: Job, settings: Settings) needs { std.sys.Fs, std.sys.E
     job.store_dir = env ?? (nix_util.environment_variables.get_env_non_empty("NIX_STORE") ?? "")
 
     job.include.append_move(nix_util.strings.tokenize_ws(settings.get("nix-path") ?? ""))
-    job.include.append_move(default_search_path(settings.is_on("use-xdg-base-directories")))
+    if !job.restricted { job.include.append_move(default_search_path(settings.is_on("use-xdg-base-directories"))) }
 
     let mine: Result<str, nix_util.users.UsersError> = try { .Ok(nix_util.users.get_config_dir()?) } catch { e => .Err(e) }
     if mine is .Ok(dir) { job.registries.push("$dir/registry.json") }
     job.registries.push("${conf_dir()}/registry.json")
-    let global = settings.get("flake-registry") ?? "https://channels.nixos.org/flake-registry.json"
-    if !global.is_empty() { job.registries.push(global) }
+    job.fetch.registry = settings.get("flake-registry") ?? nix_expr.vm.NIX_REGISTRY
+    job.fetch.allow_dirty = settings.is_not_off("allow-dirty")
+    job.fetch.warn_dirty = settings.is_not_off("warn-dirty")
+    job.fetch.trust_forges = settings.is_not_off("trust-tarballs-from-git-forges")
+    job.fetch.allowed_uris = nix_util.strings.tokenize_ws(settings.get("allowed-uris") ?? "")
+    job.fetch.use_registries = settings.is_not_off("use-registries")
+    job.fetch.accept_config = settings.is_on("accept-flake-config")
+    job.fetch.ttl = settings.number("tarball-ttl", job.fetch.ttl)
+    for word in nix_util.strings.tokenize_ws(settings.get("access-tokens") ?? "") {
+        let cut = std.bytes.find_byte(word, 0, word.len(), '=')
+        if cut < word.len() { job.fetch.tokens.insert(word[0..cut].clone(), word[cut + 1..word.len()].clone()) }
+    }
+    job.remote = settings.remote()
+    // Not the cache of Nix, which has other files in it.
+    let cache: Result<str, nix_util.users.UsersError> = try { .Ok(nix_util.users.xdg_cache_home()?) } catch { e => .Err(e) }
+    if cache is .Ok(dir) { job.cache = "$dir/bloody-nix" }
+}
+
+/// What the settings say about downloads.
+priv fn Settings.remote(s: Settings) -> RemoteSettings needs { std.sys.Fs, std.sys.Env } {
+    let d = RemoteSettings.default()
+    let agent = "bloody-nix/0.1.0"
+    if s.get("user-agent-suffix") is .Some(more) { agent.push(" $more") }
+    let certificates = s.get("ssl-cert-file")
+        ?? nix_util.environment_variables.get_env_non_empty("NIX_SSL_CERT_FILE")
+        ?? nix_util.environment_variables.get_env_non_empty("SSL_CERT_FILE") ?? ""
+    if certificates == "" {
+        for file in ["/etc/ssl/certs/ca-certificates.crt", "/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt"] {
+            if leads_somewhere(file) { certificates = file.clone(); break }
+        }
+    }
+    RemoteSettings {
+        agent: agent,
+        connect_timeout: s.number("connect-timeout", d.connect_timeout),
+        stalled_timeout: s.number("stalled-download-timeout", d.stalled_timeout),
+        attempts: s.number("filetransfer-retry-attempts", d.attempts),
+        delay: s.number("filetransfer-retry-delay", d.delay),
+        busy_delay: s.number("filetransfer-retry-delay-rate-limited", d.busy_delay),
+        max_delay: s.number("filetransfer-retry-max-delay", d.max_delay),
+        jitter: s.is_not_off("filetransfer-retry-jitter"),
+        speed: s.number("download-speed", d.speed),
+        http2: s.is_not_off("http2"),
+        netrc: s.get("netrc-file") ?? "${conf_dir()}/netrc",
+        certificates: certificates,
+    }
 }
 
 /// The channels, which come last in the search path if there are any.

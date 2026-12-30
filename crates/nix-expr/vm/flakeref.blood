@@ -4,7 +4,15 @@ namespace nix_expr.vm
 // the same. This is what Nix has in `flakeref.cc` and in the input schemes of libfetchers,
 // except for the fetching.
 
-priv enum RefAttr { Text { s: str }, Number { n: u64 }, Flag { b: bool } }
+@derive(Eq)
+priv enum RefAttr {
+    Text { s: str }
+    Number { n: u64 }
+    Flag { b: bool }
+    /// A number that is still to be counted: which one in `Vm.rev_counts`. Only an input that was
+    /// fetched has it, not one that somebody asks for.
+    Count { i: u64 }
+}
 
 /// Why something is not a flake reference.
 priv struct BadRef {
@@ -35,6 +43,7 @@ priv fn ref_json(attrs: std.Map<str, RefAttr>) -> str {
             .Some(.Text { s }) => push_json_text(mut out, s)
             .Some(.Number { n }) => out.push_bytes("$n")
             .Some(.Flag { b }) => out.push_bytes("$b")
+            .Some(.Count { .. }) => out.push_bytes("\"not counted\"")
             .None => {}
         }
     }
@@ -117,15 +126,28 @@ priv fn is_legal_ref(s: str) -> bool {
 
 // ---- from text ----
 
+/// What a reference can be in the place where it is written.
+@derive(Copy)
+priv struct RefRules {
+    /// Whether it has to lead to a directory. Then a URL that says nothing else is an archive.
+    tree: bool
+    /// Whether a path can be relative, as in a `flake.nix`.
+    relative: bool
+}
+
 /// `builtins.parseFlakeRef`. What Nix warns about goes to `warnings`.
-priv fn parse_flake_ref(text: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+priv fn parse_flake_ref(vm: Vm, text: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+    parse_ref(vm, text, RefRules { tree: true, relative: false }, mut warnings)?
+}
+
+priv fn parse_ref(vm: Vm, text: str, rules: RefRules, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
     let fragment = ""
-    let attrs = if short_flake_ref(text, mut fragment)? is .Some(a) {
+    let attrs = if short_flake_ref(vm, text, mut fragment)? is .Some(a) {
         a
     } else {
-        flake_ref_from_url(text, mut fragment, mut warnings) catch { e => {
+        flake_ref_from_url(vm, text, rules, mut fragment, mut warnings) catch { e => {
             if !e.is_url { fail e }
-            flake_ref_from_path(text, mut fragment, mut warnings)?
+            flake_ref_from_path(vm, text, rules, mut fragment, mut warnings)?
         } }
     }
     if !fragment.is_empty() { fail bad_ref("unexpected fragment '$fragment' in flake reference '$text'") }
@@ -133,7 +155,7 @@ priv fn parse_flake_ref(text: str, mut warnings: Vec<str>) -> std.Map<str, RefAt
 }
 
 /// `nixpkgs` and `nixpkgs/23.05`, without a scheme.
-priv fn short_flake_ref(text: str, mut fragment: str) -> Option<std.Map<str, RefAttr>> fails { BadRef } {
+priv fn short_flake_ref(vm: Vm, text: str, mut fragment: str) -> Option<std.Map<str, RefAttr>> fails { BadRef } {
     let cut = std.bytes.find_byte(text, 0, text.len(), '#')
     let head = text[0..cut].clone()
     let tail = text[std.num.min(cut + 1, text.len())..text.len()].clone()
@@ -142,18 +164,31 @@ priv fn short_flake_ref(text: str, mut fragment: str) -> Option<std.Map<str, Ref
     if slash < head.len() && !is_plain_ref(head[slash + 1..head.len()].clone()) { return .None }
     if !nix_util.url.is_encoded(tail, ":@/? \"^") { return .None }
     let url = nix_util.url.ParsedURL { scheme: "flake", authority: .None, path: head.split("/"), query: Map.new(), fragment: "" }
-    let attrs = ref_from_url(url, mut [])?
+    let attrs = ref_from_url(vm, url, true, mut [])?
     fragment = nix_util.url.percent_decode(tail) catch { nix_util.url.BadURL { .. } => return .None }
     .Some(attrs)
 }
 
-priv fn flake_ref_from_url(text: str, mut fragment: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+priv fn flake_ref_from_url(
+    vm: Vm, text: str, rules: RefRules, mut fragment: str, mut warnings: Vec<str>,
+) -> std.Map<str, RefAttr> fails { BadRef } {
     let url = nix_util.url.parse_url(text, true) catch { e => fail bad_ref_url(e.message(text)) }
     warn_url(mut warnings, text)
-    flake_ref_of(url, mut fragment, mut warnings)?
+    flake_ref_of(vm, url, rules.tree, mut fragment, mut warnings)?
 }
 
-priv fn flake_ref_from_path(text: str, mut fragment: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+priv fn flake_ref_from_path(
+    vm: Vm, text: str, rules: RefRules, mut fragment: str, mut warnings: Vec<str>,
+) -> std.Map<str, RefAttr> fails { BadRef } {
+    let (path, params) = path_and_query(text, mut fragment, mut warnings)?
+    if !rules.relative && !path.starts_with("/") { fail bad_ref_url("flake reference '$text' is not an absolute path") }
+    flake_ref_of(vm, url_of_path("path", path, params), rules.tree, mut "", mut warnings)?
+}
+
+/// The parts of a reference that starts with a path. What comes after `#` goes to `fragment`.
+priv fn path_and_query(
+    text: str, mut fragment: str, mut warnings: Vec<str>,
+) -> (str, std.Map<str, str>) fails { BadRef } {
     let end = std.bytes.find_byte(text, 0, text.len(), '#')
     let from = std.bytes.find_byte(text, 0, end, '?')
     let path = text[0..from].clone()
@@ -169,12 +204,14 @@ priv fn flake_ref_from_path(text: str, mut fragment: str, mut warnings: Vec<str>
         let what = if at + 2 < tail.len() { "bad hexdig in pct-encoding" } else { "incomplete pct-encoding" }
         fail bad_ref_url("invalid URI parameter '$tail': $what")
     } }
-    if !path.starts_with("/") { fail bad_ref_url("flake reference '$text' is not an absolute path") }
-    let url = nix_util.url.ParsedURL {
-        scheme: "path", authority: .Some(nix_util.url.empty_authority()), path: nix_util.url.path_to_url_path(path),
-        query: params, fragment: "",
+    (path, params)
+}
+
+priv fn url_of_path(scheme: str, path: str, move query: std.Map<str, str>) -> nix_util.url.ParsedURL {
+    nix_util.url.ParsedURL {
+        scheme: scheme.clone(), authority: if path.starts_with("/") { .Some(nix_util.url.empty_authority()) } else { .None },
+        path: nix_util.url.path_to_url_path(path), query: query, fragment: "",
     }
-    flake_ref_of(url, mut "", mut warnings)?
 }
 
 priv fn is_escape(s: str, at: u64) -> bool { at + 2 < s.len() && nix_util.url.is_encoded(s[at..at + 3].clone(), "") }
@@ -193,12 +230,14 @@ priv fn warn_url(mut warnings: Vec<str>, url: str) {
 }
 
 /// Everything but the directory of the flake is up to the scheme.
-priv fn flake_ref_of(move url: nix_util.url.ParsedURL, mut fragment: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+priv fn flake_ref_of(
+    vm: Vm, move url: nix_util.url.ParsedURL, tree: bool, mut fragment: str, mut warnings: Vec<str>,
+) -> std.Map<str, RefAttr> fails { BadRef } {
     let dir = url.query.lookup("dir") ?? ""
     drop_param(mut url, "dir")
     fragment = url.fragment.clone()
     url.fragment = ""
-    let attrs = ref_from_url(url, mut warnings)?
+    let attrs = ref_from_url(vm, url, tree, mut warnings)?
     if !dir.is_empty() { attrs.insert("dir", .Text { s: dir }) }
     attrs
 }
@@ -214,13 +253,31 @@ priv fn url_text(url: nix_util.url.ParsedURL) -> str {
 }
 
 /// `Input::fromURL`
-priv fn ref_from_url(url: nix_util.url.ParsedURL, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+priv fn ref_from_url(
+    vm: Vm, url: nix_util.url.ParsedURL, tree: bool, mut warnings: Vec<str>,
+) -> std.Map<str, RefAttr> fails { BadRef } {
+    let attrs = attrs_of_url(vm, url, tree, mut warnings)?
+    check_ref_type(vm, input_type(attrs))?
+    attrs
+}
+
+/// Fails if an input is of a type that has to be turned on.
+priv fn check_ref_type(vm: Vm, kind: str) fails { BadRef } {
+    if is_one_of(FLAKE_TYPES, kind) && !vm.has_feature("flakes") { fail bad_ref(feature_problem("flakes")) }
+}
+
+/// What the scheme makes out of a URL. One that does not say what it leads to is an archive if it has
+/// to be a `tree` or looks like one.
+priv fn attrs_of_url(
+    vm: Vm, url: nix_util.url.ParsedURL, tree: bool, mut warnings: Vec<str>,
+) -> std.Map<str, RefAttr> fails { BadRef } {
     let parts = nix_util.url.parse_url_scheme(url.scheme)
     let kind = parts.application ?? ""
     let is_web = parts.transport == "file" || parts.transport == "http" || parts.transport == "https"
     let s = url.scheme.clone()
-    if is_web && kind == "file" { return web_ref(url, "file", parts.transport)? }
-    if s == "git" || kind == "git" { return git_ref(url, mut warnings)? }
+    let is_plain = is_web && kind.is_empty() && !tree && !is_archive_name(if url.path.is_empty() { "" } else { url.path[url.path.len() - 1] })
+    if is_plain || (is_web && kind == "file") { return web_ref(url, "file", parts.transport)? }
+    if s == "git" || kind == "git" { return git_ref(vm, url, mut warnings)? }
     if s == "github" || s == "gitlab" || s == "sourcehut" { return forge_ref(url)? }
     if s == "hg+http" || s == "hg+https" || s == "hg+ssh" || s == "hg+file" { return hg_ref(url, parts.transport, mut warnings)? }
     if s == "flake" { return indirect_ref(url)? }
@@ -228,6 +285,11 @@ priv fn ref_from_url(url: nix_util.url.ParsedURL, mut warnings: Vec<str>) -> std
     if is_web && (kind == "tarball" || kind.is_empty()) { return web_ref(url, "tarball", parts.transport)? }
     let hint = if kind == "file" && parts.transport == "git" { "; did you mean 'git+file' instead of 'file+git'?" } else { "" }
     fail bad_ref("input '${url_text(url)}' is unsupported$hint")
+}
+
+priv fn is_archive_name(name: str) -> bool {
+    for end in [".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] { if name.ends_with(end) { return true } }
+    false
 }
 
 /// A file or an archive behind a URL.
@@ -253,7 +315,7 @@ priv fn ref_number(s: str) -> Option<u64> {
     .Some(n)
 }
 
-priv fn git_ref(url: nix_util.url.ParsedURL, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+priv fn git_ref(vm: Vm, url: nix_util.url.ParsedURL, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
     let u = url.clone()
     let out: std.Map<str, RefAttr> = Map.new()
     out.insert("type", .Text { s: "git" })
@@ -269,7 +331,7 @@ priv fn git_ref(url: nix_util.url.ParsedURL, mut warnings: Vec<str>) -> std.Map<
         drop_param(mut u, name)
     }
     out.insert("url", .Text { s: url_text(u) })
-    check_git_ref(mut out, mut warnings)?
+    check_git_ref(vm, mut out, mut warnings)?
     check_ref(out)?
     out
 }
@@ -369,6 +431,8 @@ priv fn path_ref(url: nix_util.url.ParsedURL) -> std.Map<str, RefAttr> fails { B
 
 // ---- from attributes ----
 
+/// These belong to the feature `flakes`.
+priv const FLAKE_TYPES: [str; 5] = ["path", "indirect", "github", "gitlab", "sourcehut"]
 priv const FORGE_ATTRS: [str; 8] = ["owner", "repo", "ref", "rev", "narHash", "lastModified", "host", "treeHash"]
 priv const INDIRECT_ATTRS: [str; 4] = ["id", "ref", "rev", "narHash"]
 priv const PATH_ATTRS: [str; 5] = ["path", "rev", "revCount", "lastModified", "narHash"]
@@ -380,10 +444,11 @@ priv const GIT_ATTRS: [str; 18] = [
 ]
 
 /// Checks attributes like `Input::fromAttrs`. Fixes the URL of a Git repository.
-priv fn check_ref_attrs(mut attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) fails { BadRef } {
+priv fn check_ref_attrs(vm: Vm, mut attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) fails { BadRef } {
     let .Some(kind) = ref_text(attrs, "type")? else {
         fail bad_ref("'type' attribute to specify input scheme is required but not provided")
     }
+    check_ref_type(vm, kind)?
     for name in ref_names(attrs) {
         let known = name == "type" || name == "__final" || match kind {
             "github" | "gitlab" | "sourcehut" => is_one_of(FORGE_ATTRS, name)
@@ -403,7 +468,7 @@ priv fn check_ref_attrs(mut attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>
             if !is_flake_id(id) { fail bad_ref_url("'$id' is not a valid flake ID") }
         }
         "path" => { let _ = need_ref_text(attrs, "path")? }
-        "git" => check_git_ref(mut attrs, mut warnings)?
+        "git" => check_git_ref(vm, mut attrs, mut warnings)?
         "hg" => check_hg_ref(attrs, mut warnings)?
         _ => {}
     }
@@ -445,10 +510,11 @@ priv fn check_forge_ref(attrs: std.Map<str, RefAttr>) fails { BadRef } {
     }
 }
 
-priv fn check_git_ref(mut attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) fails { BadRef } {
+priv fn check_git_ref(vm: Vm, mut attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) fails { BadRef } {
     for name in ["verifyCommit", "keytype", "publicKey", "publicKeys"] {
         if attrs.contains(name) {
-            fail bad_ref(feature_problem("verified-fetches"))
+            if !vm.has_feature("verified-fetches") { fail bad_ref(feature_problem("verified-fetches")) }
+            fail bad_ref("the signatures of Git commits cannot be checked here, which '$name' asks for")
         }
     }
     if ref_text(attrs, "ref")? is .Some(b) {
@@ -473,14 +539,18 @@ priv fn check_hg_ref(attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) fails
 // ---- to text ----
 
 /// `builtins.flakeRefToString`
-priv fn flake_ref_text(move attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) -> str fails { BadRef } {
+priv fn flake_ref_text(vm: Vm, move attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) -> str fails { BadRef } {
     let all = attrs.clone()
     let input: std.Map<str, RefAttr> = Map.new()
     for name in attrs.keys() { if name != "dir" { if attrs.lookup(name) is .Some(a) { input.insert(name.clone(), a) } } }
-    check_ref_attrs(mut input, mut warnings)?
-    let dir = ref_text(all, "dir")? ?? ""
+    check_ref_attrs(vm, mut input, mut warnings)?
+    flake_url(input, ref_text(all, "dir")? ?? "", mut warnings)?
+}
+
+/// The URL of an input with the directory of the flake in it.
+priv fn flake_url(input: std.Map<str, RefAttr>, dir: str, mut warnings: Vec<str>) -> str fails { BadRef } {
     let url = ref_to_url(input, mut warnings)?
-    if !dir.is_empty() && !url.query.contains("dir") { url.query.insert("dir", dir) }
+    if !dir.is_empty() && !url.query.contains("dir") { url.query.insert("dir", dir.clone()) }
     url_text(url)
 }
 
@@ -512,7 +582,7 @@ priv fn ref_to_url(attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) -> nix_
                     .Some(.Text { s }) => url.query.insert(name.clone(), s)
                     .Some(.Number { n }) => url.query.insert(name.clone(), "$n")
                     .Some(.Flag { b }) => url.query.insert(name.clone(), if b { "1" } else { "0" })
-                    .None => {}
+                    _ => {}
                 }
             }
             url
@@ -546,23 +616,25 @@ priv fn parse_ref_url(attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) -> n
 }
 
 priv fn add_nar_hash(mut url: nix_util.url.ParsedURL, attrs: std.Map<str, RefAttr>) fails { BadRef } {
-    let .Some(s) = ref_text(attrs, "narHash")? else { return }
-    if s.is_empty() {
-        url.query.insert("narHash", "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
-        return
-    }
+    if ref_hash(attrs)? is .Some(h) { url.query.insert("narHash", h.to_str(.SRI, true)) }
+}
+
+/// The hash of the NAR, if there is one: `Input::getNarHash`.
+priv fn ref_hash(attrs: std.Map<str, RefAttr>) -> Option<nix_util.hash.Hash> fails { BadRef } {
+    let .Some(s) = ref_text(attrs, "narHash")? else { return .None }
+    if s.is_empty() { return .Some(nix_util.hash.zero(.SHA256)) }
     let h = nix_util.hash.parse_sri(s) catch { _ => fail bad_ref(nix_util.hash.sri_problem(s)) }
     if h.algo != .SHA256 { fail bad_ref("narHash must use SHA-256") }
-    url.query.insert("narHash", h.to_str(.SRI, true))
+    .Some(h)
 }
 
 // ---- the builtins ----
 
-priv fn parse_flake_ref_prim(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn parse_flake_ref_prim(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let s = want_plain_string(mut vm, a, pos)?
     let warnings: Vec<str> = []
     let parsed: Result<std.Map<str, RefAttr>, BadRef> = try {
-        .Ok(parse_flake_ref(vm.text_str(s), mut warnings)?)
+        .Ok(parse_flake_ref(vm, vm.text_str(s), mut warnings)?)
     } catch { e => .Err(e) }
     for w in warnings { log_line(mut vm, "warning: $w") }
     let attrs = match parsed {
@@ -576,14 +648,14 @@ priv fn parse_flake_ref_prim(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sy
             .Some(.Text { s: t }) => vm.str_of(t, 0)
             .Some(.Number { n }) => vm.int(n.to_i64())
             .Some(.Flag { b }) => from_bool(b)
-            .None => NULL
+            _ => NULL
         }
         made.push((sym.to_u64() << 32, w))
     }
     vm.make_attrs(mut made)
 }
 
-priv fn flake_ref_to_string(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn flake_ref_to_string(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let set = want_attrs(mut vm, a, pos)?
     let attrs: std.Map<str, RefAttr> = Map.new()
     for i in 0..attrs_len(set) {
@@ -604,7 +676,7 @@ priv fn flake_ref_to_string(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys
         }
     }
     let warnings: Vec<str> = []
-    let text: Result<str, BadRef> = try { .Ok(flake_ref_text(attrs, mut warnings)?) } catch { e => .Err(e) }
+    let text: Result<str, BadRef> = try { .Ok(flake_ref_text(vm, attrs, mut warnings)?) } catch { e => .Err(e) }
     for w in warnings { log_line(mut vm, "warning: $w") }
     match text {
         .Ok(s) => vm.str_of(s, 0)
@@ -614,27 +686,82 @@ priv fn flake_ref_to_string(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys
 
 // ---- fetching ----
 
-/// `fetchTree` and `fetchGit`, up to the point where Nix would download something.
-priv fn fetch_tree(mut vm: Vm, a: u64, is_git: bool, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
-    let who = if is_git { "fetchGit" } else { "fetchTree" }
+/// Who calls `fetch_tree`. `Final` is for the inputs that a lock file names: `call-flake.nix`.
+@derive(Copy, Eq)
+priv enum FetchCall { Tree, Git, Final }
+
+/// `fetchTree` and `fetchGit`
+priv fn fetch_tree(mut vm: Vm, a: u64, call: FetchCall, pos: u32) -> u64 needs { World } fails { Fail } {
+    let who = if call == .Git { "fetchGit" } else { "fetchTree" }
+    let input = fetch_input_arg(mut vm, a, call, pos)?
+    if !vm.pure && !is_direct(input) && vm.has_feature("flakes") {
+        let (found, _) = look_up_registries(mut vm, input, .Limited)?
+        input = found
+    }
+    let url = input_url(mut vm, input)?
+    if vm.pure && !is_locked(mut vm, input)? {
+        if !input.contains("narHash") {
+            fail vm.err(.Other, "in pure evaluation mode, '$who' doesn't fetch unlocked input '$url'", pos)
+        }
+        log_line(mut vm, "warning: Input '$url' is unlocked (e.g. lacks a Git revision) but is checked by NAR hash. $UNLOCKED")
+    }
+    check_uri(mut vm, url)?
+    if call == .Final {
+        input.insert("__final", .Flag { b: true })
+    } else if is_final(input) {
+        fail vm.err(.Other, "input '$url' is not allowed to use the '__final' attribute", 0)
+    }
+    let i = fetched_input(mut vm, input, .None)?
+    let locked = vm.fetched[i].locked.clone()
+    let path = mount_input(mut vm, vm.fetched[i].tree, mut locked, input)?
+    tree_attrs(mut vm, path, locked, call == .Git, false)?
+}
+
+priv const UNLOCKED: str = "This is not reproducible and will break after garbage collection or when shared."
+
+/// The input that the argument of `fetchTree` or `fetchGit` means.
+priv fn fetch_input_arg(mut vm: Vm, a: u64, call: FetchCall, pos: u32) -> std.Map<str, RefAttr> needs { World } fails { Fail } {
+    let who = if call == .Git { "fetchGit" } else { "fetchTree" }
     let v = force_word(mut vm, a)?
     let warnings: Vec<str> = []
-    let input: Result<str, BadRef> = .Ok("")
+    let input: Result<std.Map<str, RefAttr>, BadRef> = .Ok(Map.new())
     if tag(v) == T_ATTRS {
-        let attrs = fetch_attrs(mut vm, v, who, mut warnings, pos)?
-        input = try { .Ok(checked_ref(attrs, mut warnings)?) } catch { e => .Err(e) }
+        let attrs = fetch_attrs(mut vm, v, call, mut warnings, pos)?
+        input = try { check_ref_attrs(vm, mut attrs, mut warnings)?; .Ok(attrs) } catch { e => .Err(e) }
     } else {
         let s = coerce(mut vm, v, false, false, pos)?
         let text = vm.text_str(s)
-        input = try { .Ok(if is_git { fixed_git_url(text, mut warnings)? } else { ref_from_text(text, mut warnings)? }) } catch { e => .Err(e) }
+        if call == .Git {
+            input = try { .Ok(git_ref_attrs(vm, text, mut warnings)?) } catch { e => .Err(e) }
+        } else {
+            if !vm.has_feature("flakes") {
+                fail vm.err(.Other, "passing a string argument to '$who' requires the 'flakes' experimental feature", pos)
+            }
+            input = try { .Ok(ref_from_text(vm, text, mut warnings)?) } catch { e => .Err(e) }
+        }
     }
-    fail fetch_failed(mut vm, who, input, warnings, pos)
+    for w in warnings { log_line(mut vm, "warning: $w") }
+    match input {
+        .Ok(attrs) => attrs
+        .Err(e) => fail vm.err(.Other, e.text, 0)
+    }
+}
+
+/// What a string means for `fetchGit`.
+priv fn git_ref_attrs(vm: Vm, text: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+    let attrs: std.Map<str, RefAttr> = Map.new()
+    attrs.insert("type", .Text { s: "git" })
+    attrs.insert("url", .Text { s: fixed_git_url(text, mut warnings)? })
+    attrs.insert("exportIgnore", .Flag { b: true })
+    check_ref_attrs(vm, mut attrs, mut warnings)?
+    attrs
 }
 
 /// The attributes of `fetchTree` and `fetchGit`.
-priv fn fetch_attrs(mut vm: Vm, set: u64, who: str, mut warnings: Vec<str>, pos: u32) -> std.Map<str, RefAttr> needs { std.sys.Fs } fails { Fail } {
+priv fn fetch_attrs(mut vm: Vm, set: u64, call: FetchCall, mut warnings: Vec<str>, pos: u32) -> std.Map<str, RefAttr> needs { World } fails { Fail } {
     let attrs: std.Map<str, RefAttr> = Map.new()
-    let is_git = who == "fetchGit"
+    let is_git = call == .Git
+    let who = if is_git { "fetchGit" } else { "fetchTree" }
     let type_name = vm.intern("type")
     let cell = vm.find(set, type_name)
     if is_git {
@@ -642,7 +769,7 @@ priv fn fetch_attrs(mut vm: Vm, set: u64, who: str, mut warnings: Vec<str>, pos:
         attrs.insert("type", .Text { s: "git" })
     } else {
         if cell == 0 { fail vm.err(.Other, "argument 'type' is missing in call to '$who'", pos) }
-        let s = want_plain_string(mut vm, vm.share(cell), pos)?
+        let s = want_plain_string(mut vm, vm.share(cell), vm.attr_pos(set, cell))?
         attrs.insert("type", .Text { s: vm.text_str(s) })
     }
     for i in 0..attrs_len(set) {
@@ -665,6 +792,7 @@ priv fn fetch_attrs(mut vm: Vm, set: u64, who: str, mut warnings: Vec<str>, pos:
             attrs.insert(name, .Number { n: n.to_u64() })
         } else if name == "publicKeys" {
             need_feature(mut vm, "verified-fetches", pos)?
+            attrs.insert(name, .Text { s: std.text.from_utf8_lossy(vm.json(v, true)?) })
         } else {
             let what = show_type(vm, v)
             fail vm.err(.Type, "argument '$name' to '$who' is $what while a string, Boolean or integer is expected", pos)
@@ -677,7 +805,8 @@ priv fn fetch_attrs(mut vm: Vm, set: u64, who: str, mut warnings: Vec<str>, pos:
     if !is_git && !attrs.contains("shallow") {
         if attrs.lookup("type") is .Some(.Text { s }) { if s == "git" { attrs.insert("shallow", .Flag { b: true }) } }
     }
-    if !is_git && attrs.contains("name") {
+    // A lock file can name an input.
+    if call == .Tree && attrs.contains("name") {
         fail vm.err(.Other, "argument 'name' isn’t supported in call to '$who'", pos)
     }
     attrs
@@ -695,21 +824,20 @@ priv fn warn_git_url(mut warnings: Vec<str>, url: str) {
 }
 
 /// What the attributes mean, as a URL.
-priv fn checked_ref(move attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) -> str fails { BadRef } {
-    check_ref_attrs(mut attrs, mut warnings)?
+priv fn checked_ref(vm: Vm, move attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) -> str fails { BadRef } {
+    check_ref_attrs(vm, mut attrs, mut warnings)?
     url_text(ref_to_url(attrs, mut warnings)?)
 }
 
 /// `Input::fromURL` for text that has to be a whole URL.
-priv fn ref_from_text(text: str, mut warnings: Vec<str>) -> str fails { BadRef } {
+priv fn ref_from_text(vm: Vm, text: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
     let url = nix_util.url.parse_url(text, false) catch { e => fail bad_ref(e.message(text)) }
     warn_url(mut warnings, text)
-    let attrs = ref_from_url(url, mut warnings)?
-    url_text(ref_to_url(attrs, mut warnings)?)
+    ref_from_url(vm, url, true, mut warnings)?
 }
 
 /// `fetchMercurial`, up to the download.
-priv fn fetch_mercurial(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn fetch_mercurial(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let v = force_word(mut vm, a)?
     let url = ""
     let rev = ""
@@ -744,16 +872,10 @@ priv fn fetch_mercurial(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs 
     // Unlike with `fetchGit`, `rev` can also be a branch or a tag.
     if !rev.is_empty() { attrs.insert(if is_commit(rev) { "rev" } else { "ref" }, .Text { s: rev }) }
     let warnings: Vec<str> = []
-    let text: Result<str, BadRef> = try { .Ok(checked_ref(attrs, mut warnings)?) } catch { e => .Err(e) }
-    fail fetch_failed(mut vm, "fetchMercurial", text, warnings, pos)
-}
-
-/// `what` is the URL that Nix would download, or what is wrong with the arguments.
-@cold
-priv fn fetch_failed(mut vm: Vm, who: str, what: Result<str, BadRef>, warnings: Vec<str>, pos: u32) -> Fail {
+    let text: Result<str, BadRef> = try { .Ok(checked_ref(vm, attrs, mut warnings)?) } catch { e => .Err(e) }
     for w in warnings { log_line(mut vm, "warning: $w") }
-    match what {
-        .Ok(url) => vm.err(.Other, "'$who' needs to download '$url', which is not supported yet", pos)
-        .Err(e) => vm.err(.Other, e.text.clone(), pos)
+    match text {
+        .Ok(url) => fail vm.err(.Other, "'fetchMercurial' needs to download '$url', but Mercurial is not supported", pos)
+        .Err(e) => fail vm.err(.Other, e.text, pos)
     }
 }

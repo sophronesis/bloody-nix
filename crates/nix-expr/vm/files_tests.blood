@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/files.blood`.
 
 test "vm files: import, the search path and copies to the store" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, nix_fetchers.remote.Remote.None } {
         let tmp = std.r#test.TempDir.with_prefix("bnix-vm-files-")?
         defer tmp.close_quiet()
         let dir = std.sys.Fs.resolve(tmp.path())?
@@ -38,7 +38,7 @@ test "vm files: import, the search path and copies to the store" {
 }
 
 test "vm files: nothing is read unless files are allowed" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let refused = "error: access to path '/etc/passwd' is forbidden: files are not available to this evaluation"
         let uses = [
             "builtins.readFile /etc/passwd",
@@ -59,7 +59,7 @@ test "vm files: nothing is read unless files are allowed" {
 }
 
 test "vm files: where the attributes of a set come from" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, nix_fetchers.remote.Remote.None } {
         let tmp = std.r#test.TempDir.with_prefix("bnix-vm-origin-")?
         defer tmp.close_quiet()
         let dir = std.sys.Fs.resolve(tmp.path())?
@@ -102,11 +102,11 @@ test "vm files: where the attributes of a set come from" {
 }
 
 test "vm files: what is not there because nothing is downloaded" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let h = "0000000000000000000000000000000000000000000000000000"
         let tarball = "(builtins.fetchTarball { url = \"https://a.b/c.tar.gz\"; sha256 = \"$h\"; })"
         let file = "(builtins.fetchurl { url = \"https://a.b/c\"; sha256 = \"$h\"; })"
-        let source = "path '/nix/store/bqfq4db6nwycmkdrql9igsbrayqsw3g2-source' needs a download of 'https://a.b/c.tar.gz', which is not supported yet"
+        let source = "path '/nix/store/bqfq4db6nwycmkdrql9igsbrayqsw3g2-source' needs a download of 'https://a.b/c.tar.gz', which is not possible here"
         assert wrong_in("/nowhere", [
             // The path is known.
             (tarball.clone(), "\"/nix/store/bqfq4db6nwycmkdrql9igsbrayqsw3g2-source\""),
@@ -118,7 +118,7 @@ test "vm files: what is not there because nothing is downloaded" {
             ),
             (
                 "builtins.readFile $file",
-                "error: path '/nix/store/cvn4rihb5c1655vcx26xa69vvvzkk9fr-c' needs a download of 'https://a.b/c', which is not supported yet",
+                "error: path '/nix/store/cvn4rihb5c1655vcx26xa69vvvzkk9fr-c' needs a download of 'https://a.b/c', which is not possible here",
             ),
             ("$tarball + toString (builtins.pathExists /nix/store/x)", "\"/nix/store/bqfq4db6nwycmkdrql9igsbrayqsw3g2-source\""),
         ]) == ""
@@ -126,7 +126,7 @@ test "vm files: what is not there because nothing is downloaded" {
 }
 
 test "vm files: what an evaluation made is not in the store" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         // Nothing is written, and Nix does not either with `--eval`. It then refuses to read these.
         let file = "(builtins.toFile \"abc\" \"1\")"
         let refused: [str] = [
@@ -175,7 +175,7 @@ test "vm files: what an evaluation made is not in the store" {
 }
 
 test "vm files: a text in the store that could have references" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, nix_fetchers.remote.Remote.None } {
         let tmp = std.r#test.TempDir.with_prefix("bnix-vm-store-")?
         defer tmp.close_quiet()
         let dir = std.sys.Fs.resolve(tmp.path())?

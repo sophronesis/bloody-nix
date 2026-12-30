@@ -1,0 +1,467 @@
+namespace nix_expr.vm
+
+// Tests for `vm/flake.blood`. The expected results come from Nix 2.35.6.
+
+test "vm flake: a flake is its outputs and where it comes from" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            (
+                "a/flake.nix",
+                r#"{ description = "plain"; outputs = { self }: { x = 1; me = self.outPath; text = builtins.readFile ./f; bad = import ./bad.nix; }; }"#,
+            ),
+            (
+                "a/f",
+                r#"text of f
+"#,
+            ),
+            ("a/bad.nix", r#"{ a = 1 +; }"#),
+            (
+                "a/sub/flake.nix",
+                r#"{ outputs = { self }: { up = builtins.readFile ../f; me = self.outPath; info = self.sourceInfo.outPath; }; }"#,
+            ),
+        ], [
+            (r#"(builtins.getFlake "path:DIR/a").x"#, "1"),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/a")"#,
+                r#"[ "_type" "bad" "inputs" "lastModified" "lastModifiedDate" "me" "narHash" "outPath" "outputs" "sourceInfo" "text" "x" ]"#,
+            ),
+            (
+                r#"removeAttrs (builtins.getFlake "path:DIR/a") [ "bad" "outputs" "self" "sourceInfo" "lastModified" "lastModifiedDate" ]"#,
+                r#"{ _type = "flake"; inputs = { }; me = "/nix/store/yq2lnrj206ijxri9x1h85838bq70nv8v-source"; narHash = "sha256-ympiuiYyxKgwdwUgum9P198rDFCfnMnvWE//IEPfINQ="; outPath = "/nix/store/yq2lnrj206ijxri9x1h85838bq70nv8v-source"; text = "text of f\n"; x = 1; }"#,
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/a").sourceInfo"#,
+                r#"[ "lastModified" "lastModifiedDate" "narHash" "outPath" ]"#,
+            ),
+            (r#"(builtins.getFlake "path:DIR/a").self.self.x"#, "error: attribute 'self' missing"),
+            (
+                r#""${builtins.getFlake "path:DIR/a"}/f""#,
+                r#""/nix/store/yq2lnrj206ijxri9x1h85838bq70nv8v-source/f""#,
+            ),
+            (r#"(builtins.getFlake "path:DIR/a").bad"#, "error: syntax error, unexpected ';'"),
+            (r#"(builtins.getFlake "path:DIR/a").nope"#, "error: attribute 'nope' missing"),
+            (r#"(builtins.getFlake "path:DIR/a?dir=sub").up"#, r#""text of f\n""#),
+            (
+                r#"(let f = builtins.getFlake "path:DIR/a?dir=sub"; in [ f.me f.info ])"#,
+                r#"[ "/nix/store/yq2lnrj206ijxri9x1h85838bq70nv8v-source/sub" "/nix/store/yq2lnrj206ijxri9x1h85838bq70nv8v-source" ]"#,
+            ),
+            (
+                r#"builtins.getContext (builtins.getFlake "path:DIR/a").outPath"#,
+                r#"{ "/nix/store/yq2lnrj206ijxri9x1h85838bq70nv8v-source" = { path = true; }; }"#,
+            ),
+            (r#"(builtins.getFlake "DIR/a").x"#, "1"),
+            ("(builtins.getFlake (toString DIR/a)).x", "1"),
+            (
+                r#"(builtins.getFlake "path:DIR/a?narHash=sha256-ympiuiYyxKgwdwUgum9P198rDFCfnMnvWE//IEPfINQ=").x"#,
+                "1",
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/a?narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").x"#,
+                "error: NAR hash mismatch in input 'path:DIR/a?narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D', expected 'sha256-ympiuiYyxKgwdwUgum9P198rDFCfnMnvWE//IEPfINQ=' but got 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='",
+            ),
+        ])? == ""
+    }
+}
+
+test "vm flake: what is no reference to a flake" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            (
+                "a/flake.nix",
+                r#"{ description = "plain"; outputs = { self }: { x = 1; me = self.outPath; text = builtins.readFile ./f; bad = import ./bad.nix; }; }"#,
+            ),
+            (
+                "f",
+                r#"x
+"#,
+            ),
+            (
+                "d/f",
+                r#"x
+"#,
+            ),
+        ], [
+            ("builtins.getFlake 1", "error: expected a string but found an integer: 1"),
+            (r#"builtins.getFlake """#, "error: flake reference '' is not an absolute path"),
+            ("builtins.getFlake DIR/a", "error: path 'DIR/a' is not in the Nix store"),
+            (
+                r#"builtins.getFlake "path:DIR/f""#,
+                "error: path '/nix/store/hgv3yzqjddym28misxhwxyy07hc2a2da-source/flake.nix' does not exist",
+            ),
+            (
+                r#"builtins.getFlake "path:DIR/d""#,
+                "error: path '/nix/store/cb3b57bmw39hxpdcsw99l666kj0v3zx1-source/flake.nix' does not exist",
+            ),
+            (
+                r#"builtins.getFlake "path:DIR/nope""#,
+                r#"error: opening file "DIR/nope": No such file or directory"#,
+            ),
+            (r#"builtins.getFlake "./a""#, "error: flake reference './a' is not an absolute path"),
+            (
+                r#"builtins.getFlake "path:./a""#,
+                "error: cannot fetch input 'path:./a' because it uses a relative path",
+            ),
+            (
+                r#"builtins.getFlake "path:DIR/a#x""#,
+                "error: unexpected fragment 'x' in flake reference 'path:DIR/a#x'",
+            ),
+            (
+                r#"builtins.getFlake "path:DIR/a?dir=nope""#,
+                "error: path '/nix/store/snlwc1fwpvgjmhzvvwvzdyxiar8imw6r-source/nope/flake.nix' does not exist",
+            ),
+            (r#"builtins.getFlake "github:""#, "error: flake reference 'github:' is not an absolute path"),
+            (
+                r#"[flake-registry ] builtins.getFlake "nope""#,
+                "error: cannot find flake 'flake:nope' in the flake registries",
+            ),
+        ])? == ""
+    }
+}
+
+test "vm flake: what can be in a flake.nix" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            ("noout/flake.nix", r#"{ }"#),
+            ("number/flake.nix", "1"),
+            ("code/flake.nix", r#"let a = { outputs = _: { }; }; in a"#),
+            ("call/flake.nix", r#"{ outputs = _: { }; } // { }"#),
+            ("throws/flake.nix", r#"throw "x""#),
+            ("syntax/flake.nix", r#"{ outputs = ; }"#),
+            ("desc/flake.nix", r#"{ description = 1; outputs = _: { }; }"#),
+            ("outint/flake.nix", r#"{ outputs = 1; }"#),
+            ("outset/flake.nix", r#"{ outputs = { self }: 1; }"#),
+            ("more/flake.nix", r#"{ foo = 1; outputs = _: { }; }"#),
+            ("inint/flake.nix", r#"{ inputs = 1; outputs = _: { }; }"#),
+            ("inone/flake.nix", r#"{ inputs.a = 1; outputs = _: { }; }"#),
+            ("inattr/flake.nix", r#"{ inputs.a.foo = { }; outputs = _: { }; }"#),
+            ("inlazy/flake.nix", r#"{ inputs.a.url = "a" + "b"; outputs = _: { }; }"#),
+            ("inflake/flake.nix", r#"{ inputs.a.flake = 1; outputs = _: { }; }"#),
+            ("infollows/flake.nix", r#"{ inputs.a.follows = 1; outputs = _: { }; }"#),
+            ("badurl/flake.nix", r#"{ inputs.a.url = "::"; outputs = _: { }; }"#),
+            ("noarg/flake.nix", r#"{ outputs = { self }: { v = 1; }; inputs.a.url = "path:../desc"; }"#),
+            ("config/flake.nix", r#"{ nixConfig = { a = "x"; b = [ "y" 1 ]; }; outputs = _: { }; }"#),
+            (
+                "config2/flake.nix",
+                r#"{ nixConfig = { a = "x"; b = true; c = [ "y" ]; d = 1; e = ./x; }; outputs = { self }: { v = 1; }; }"#,
+            ),
+            ("any/flake.nix", r#"{ outputs = all: builtins.attrNames all; }"#),
+            ("link/flake.nix", r#"{ outputs = { self }: { v = "of link"; }; }"#),
+            ("linked/flake.nix -> ../link/flake.nix", ""),
+            ("away/flake.nix -> /nope/flake.nix", ""),
+        ], [
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/noout")"#,
+                "error: flake 'path:DIR/noout' lacks attribute 'outputs'",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/number")"#,
+                "error: file '/nix/store/s4pl44nfl1akr45kw1wz0qyxr8ghcir5-source/flake.nix' must be an attribute set",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/code")"#,
+                "error: file '/nix/store/1s1fb5sr2lpl9i8p1hnhj1p8gx7hjv7a-source/flake.nix' must be an attribute set",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/call")"#,
+                "error: file '/nix/store/4yss4fyhmz5by4dy32zsqg1id6kp4jq5-source/flake.nix' must be an attribute set",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/throws")"#,
+                "error: file '/nix/store/qwkjc6ivpwi8wyr0wc4s4dm2xwhqw3rw-source/flake.nix' must be an attribute set",
+            ),
+            (r#"builtins.attrNames (builtins.getFlake "path:DIR/syntax")"#, "error: syntax error, unexpected ';'"),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/desc")"#,
+                "error: expected a string but got an integer at /nix/store/km6i52cxfvyxfqg633c62pvxi9ihlyjs-source/flake.nix:1:3",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/outint")"#,
+                "error: expected a function but got an integer at /nix/store/7y25xa2fddqi9s13rpn5fnsvzdaz9qyd-source/flake.nix:1:3",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/outset")"#,
+                "error: expected a set but found an integer: 1",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/more")"#,
+                "error: flake 'path:DIR/more' has an unsupported attribute 'foo', at /nix/store/y0mqyzm4cy62a37ywhfswgxqygi86b0a-source/flake.nix:1:3",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/inint")"#,
+                "error: expected a set but got an integer at /nix/store/w3y93wjrcbm52ab8b2a6gdjb6b09iyiv-source/flake.nix:1:3",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/inone")"#,
+                "error: expected a set but got an integer at /nix/store/giyy5ya7yq0mk5l32pr351k1m655lxdk-source/flake.nix:1:3",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/inattr")"#,
+                "error: flake input attribute 'foo' is a thunk while a string, Boolean, or integer is expected",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/inlazy")"#,
+                "error: expected a string or a path but got a thunk at /nix/store/i1a6jaq5a2qqmxq60w1j49q033m9sw96-source/flake.nix:1:3",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/inflake")"#,
+                "error: expected a Boolean but got an integer at /nix/store/qgcz2s84v05jlfc16g7269bkj5b3hfrz-source/flake.nix:1:3",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/infollows")"#,
+                "error: expected a string but got an integer at /nix/store/ayhfxmw5agfsbq3x9wzl9nws6f8fzjaj-source/flake.nix:1:3",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/badurl")"#,
+                "error: path '/nix/store/v8s7mphdzczv80r4809s5jng8zk7x8yx-source/::/flake.nix' does not exist",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/noarg")"#,
+                "error: path '/nix/store/desc/flake.nix' does not exist",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/config")"#,
+                "error: list element in flake configuration setting 'b' is a list while a string is expected",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/config2")"#,
+                "error: path '/nix/store/bffxisjpsks7lzpdvqgadlab24qrpx6k-source/x' does not exist",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/any")"#,
+                r#"error: expected a set but found a list: [ "self" ]"#,
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/linked")"#,
+                "error: path '/nix/store/y4hhq01f0kpq3s7b16yj4vysvam96rrs-source/link/flake.nix' does not exist",
+            ),
+            (
+                r#"builtins.attrNames (builtins.getFlake "path:DIR/away")"#,
+                "error: path '/nix/store/0g454hi3cj635g84k2dj882gqd622flx-source/nope/flake.nix' does not exist",
+            ),
+        ])? == ""
+    }
+}
+
+test "vm flake: inputs, also inside of other flakes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            (
+                "main/flake.nix",
+                r#"{ inputs.a.url = "path:./a"; inputs.b = { url = "path:./b"; inputs.c.follows = "a"; }; inputs.f = { url = "path:./f"; flake = false; }; outputs = { self, a, b, f, ... } @ all: { names = builtins.attrNames all; vals = [ a.v b.v ]; f = builtins.readFile f; places = [ a.outPath b.outPath f.outPath ]; same = b.c.v; inherit a b; info = builtins.attrNames f; }; }"#,
+            ),
+            ("main/a/flake.nix", r#"{ outputs = { self }: { v = "a"; }; }"#),
+            (
+                "main/b/flake.nix",
+                r#"{ inputs.c.url = "path:./c"; inputs.d.url = "path:./d"; outputs = { self, c, d }: { v = "b ${c.v} ${d.v}"; inherit c d; }; }"#,
+            ),
+            ("main/b/c/flake.nix", r#"{ outputs = { self }: { v = "c"; }; }"#),
+            ("main/b/d/flake.nix", r#"{ outputs = { self }: { v = "d"; }; }"#),
+            ("main/f", "a file"),
+            ("out/flake.nix", r#"{ inputs.a.url = "path:../../nope"; outputs = { self, a }: a.v; }"#),
+            ("loop/flake.nix", r#"{ inputs.a.url = "path:."; outputs = { self, a }: { v = a; }; }"#),
+            (
+                "gone/flake.nix",
+                r#"{ inputs.a.follows = "b/c"; inputs.b.url = "path:./b"; outputs = { self, a, b }: { v = 1; w = a.x; }; }"#,
+            ),
+            ("gone/b/flake.nix", r#"{ outputs = _: { }; }"#),
+            ("less/flake.nix", r#"{ inputs.a.url = "path:./a"; outputs = { self }: { v = 1; }; }"#),
+            ("less/a/flake.nix", r#"{ outputs = _: { }; }"#),
+            ("undeclared/flake.nix", r#"{ outputs = { self, some }: { v = 1; }; }"#),
+        ], [
+            (
+                r#"(builtins.getFlake "path:DIR/main").names"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/main':
+• Added input 'a':
+    'path:./a'
+• Added input 'b':
+    'path:./b'
+• Added input 'b/c':
+    follows 'a'
+• Added input 'b/d':
+    'path:./d'
+• Added input 'f':
+    'path:./f'
+[ "a" "b" "f" "self" ]"#,
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/main").vals"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/main':
+• Added input 'a':
+    'path:./a'
+• Added input 'b':
+    'path:./b'
+• Added input 'b/c':
+    follows 'a'
+• Added input 'b/d':
+    'path:./d'
+• Added input 'f':
+    'path:./f'
+[ "a" "b a d" ]"#,
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/main").f"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/main':
+• Added input 'a':
+    'path:./a'
+• Added input 'b':
+    'path:./b'
+• Added input 'b/c':
+    follows 'a'
+• Added input 'b/d':
+    'path:./d'
+• Added input 'f':
+    'path:./f'
+"a file""#,
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/main").places"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/main':
+• Added input 'a':
+    'path:./a'
+• Added input 'b':
+    'path:./b'
+• Added input 'b/c':
+    follows 'a'
+• Added input 'b/d':
+    'path:./d'
+• Added input 'f':
+    'path:./f'
+[ "/nix/store/m521kjw23s7qyfd938ybh0vdv1q51hgp-source/a" "/nix/store/m521kjw23s7qyfd938ybh0vdv1q51hgp-source/b" "/nix/store/m521kjw23s7qyfd938ybh0vdv1q51hgp-source/f" ]"#,
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/main").same"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/main':
+• Added input 'a':
+    'path:./a'
+• Added input 'b':
+    'path:./b'
+• Added input 'b/c':
+    follows 'a'
+• Added input 'b/d':
+    'path:./d'
+• Added input 'f':
+    'path:./f'
+"a""#,
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/main").b.inputs.d.v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/main':
+• Added input 'a':
+    'path:./a'
+• Added input 'b':
+    'path:./b'
+• Added input 'b/c':
+    follows 'a'
+• Added input 'b/d':
+    'path:./d'
+• Added input 'f':
+    'path:./f'
+"d""#,
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/main").info"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/main':
+• Added input 'a':
+    'path:./a'
+• Added input 'b':
+    'path:./b'
+• Added input 'b/c':
+    follows 'a'
+• Added input 'b/d':
+    'path:./d'
+• Added input 'f':
+    'path:./f'
+[ "outPath" "sourceInfo" ]"#,
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/main").inputs.b.inputs.c.v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/main':
+• Added input 'a':
+    'path:./a'
+• Added input 'b':
+    'path:./b'
+• Added input 'b/c':
+    follows 'a'
+• Added input 'b/d':
+    'path:./d'
+• Added input 'f':
+    'path:./f'
+"a""#,
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/main").a._type"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/main':
+• Added input 'a':
+    'path:./a'
+• Added input 'b':
+    'path:./b'
+• Added input 'b/c':
+    follows 'a'
+• Added input 'b/d':
+    'path:./d'
+• Added input 'f':
+    'path:./f'
+"flake""#,
+            ),
+            (r#"(builtins.getFlake "path:DIR/out").v"#, "error: path '/nix/nope/flake.nix' does not exist"),
+            (r#"(builtins.getFlake "path:DIR/loop").v"#, "error: found circular import of flake 'path:.'"),
+            (r#"(builtins.getFlake "path:DIR/gone").v"#, "error: input 'a' follows a non-existent input 'b/c'"),
+            (r#"(builtins.getFlake "path:DIR/gone").w"#, "error: input 'a' follows a non-existent input 'b/c'"),
+            (
+                r#"(builtins.getFlake "path:DIR/less").v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/less':
+• Added input 'a':
+    'path:./a'
+error: function 'outputs' called with unexpected argument 'a'"#,
+            ),
+            (
+                r#"[flake-registry ] (builtins.getFlake "path:DIR/undeclared").v"#,
+                "error: cannot find flake 'flake:some' in the flake registries",
+            ),
+        ])? == ""
+    }
+}
+
+test "vm flake: a pure evaluation needs flakes that are locked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            (
+                "a/flake.nix",
+                r#"{ description = "plain"; outputs = { self }: { x = 1; me = self.outPath; text = builtins.readFile ./f; bad = import ./bad.nix; }; }"#,
+            ),
+            ("a/f", "x"),
+            ("b/flake.nix", r#"{ inputs.a.url = "path:./a"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("b/a/flake.nix", r#"{ outputs = _: { v = 1; }; }"#),
+        ], [
+            (
+                r#"[pure-eval true] (builtins.getFlake "path:DIR/a").x"#,
+                "error: cannot call 'getFlake' on unlocked flake reference 'path:DIR/a', at «none»:0 (use --impure to override)",
+            ),
+            (
+                r#"[pure-eval true] (builtins.getFlake "path:DIR/a?narHash=sha256-Aic1tuwG+fbUNJna5/rqad6pNHuibdxE49LlvL6KeHs=").x"#,
+                "1",
+            ),
+            (
+                r#"[pure-eval true] (builtins.getFlake "path:DIR/a?narHash=sha256-Aic1tuwG+fbUNJna5/rqad6pNHuibdxE49LlvL6KeHs=").text"#,
+                r#""x""#,
+            ),
+            (
+                r#"[pure-eval true] (builtins.getFlake "path:DIR/a?narHash=sha256-Aic1tuwG+fbUNJna5/rqad6pNHuibdxE49LlvL6KeHs=").bad"#,
+                "error: path '/nix/store/xqpikmp5vrg3zfka32rj9lhw8kpj16v3-source/bad.nix' does not exist",
+            ),
+            (
+                r#"[pure-eval true] (builtins.getFlake "path:DIR/b?narHash=sha256-XH5AnrP38u8/JwJGavI97vSqyk4pbma5mYGkCwjhkNM=").v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/b?narHash=sha256-XH5AnrP38u8/JwJGavI97vSqyk4pbma5mYGkCwjhkNM%3D':
+• Added input 'a':
+    'path:./a'
+1"#,
+            ),
+            (
+                r#"[pure-eval true] builtins.getFlake "nixpkgs""#,
+                "error: cannot call 'getFlake' on unlocked flake reference 'nixpkgs', at «none»:0 (use --impure to override)",
+            ),
+            (r#"[restrict-eval true] (builtins.getFlake "path:DIR/a").x"#, "1"),
+            (r#"[restrict-eval true; allowed-uris path:DIR/] (builtins.getFlake "path:DIR/a").x"#, "1"),
+        ])? == ""
+    }
+}

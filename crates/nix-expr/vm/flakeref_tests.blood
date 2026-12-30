@@ -2,9 +2,137 @@ namespace nix_expr.vm
 
 // Tests for `vm/flakeref.blood`. The expected results come from Nix 2.35.6.
 
-test "vm flakeref: parseFlakeRef" {
-    provide { std.sys.SystemFs } {
+test "vm flakeref: fetchers refuse" {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
+            (r#"builtins.fetchGit { }"#, "error: input attribute 'url' is missing"),
+            ("builtins ? fetchTree", "false"),
+            (r#"builtins.fetchTarball { }"#, "error: 'url' argument required"),
+            (r#"builtins.fetchurl { url = "a"; foo = 1; }"#, "error: unsupported argument 'foo' to 'fetchurl'"),
+            (
+                r#"builtins.fetchGit { url = "https://example.org"; rev = "x"; }"#,
+                "error: hash 'x' has wrong length for hash algorithm 'sha1'",
+            ),
+        ]) == ""
+    }
+}
+
+test "vm flakeref: some inputs belong to flakes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+        ], [
+            (
+                r#"[features fetch-tree] builtins.fetchTree { type = "github"; owner = "a"; repo = "b"; rev = "x"; }"#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.fetchTree { type = "gitlab"; foo = 1; }"#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.fetchTree { type = "sourcehut"; }"#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.fetchTree { type = "indirect"; }"#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.fetchTree { type = "path"; }"#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.fetchTree { type = "hg"; }"#,
+                "error: input attribute 'url' is missing",
+            ),
+            (
+                r#"[features fetch-tree] builtins.fetchTree "github:a/b""#,
+                "error: passing a string argument to 'fetchTree' requires the 'flakes' experimental feature",
+            ),
+            (
+                r#"[features fetch-tree] builtins.parseFlakeRef "github:a/b""#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.parseFlakeRef "github:a/b#c""#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.parseFlakeRef "github:a""#,
+                "error: flake reference 'github:a' is not an absolute path",
+            ),
+            (
+                r#"[features fetch-tree] builtins.parseFlakeRef "a""#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.parseFlakeRef "a#c""#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.parseFlakeRef "/a""#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.parseFlakeRef "/a?x=1""#,
+                "error: path URL 'path:///a?x=1' has unsupported parameter 'x'",
+            ),
+            (
+                r#"[features fetch-tree] builtins.parseFlakeRef "git+https://a.b/c""#,
+                r#"{ type = "git"; url = "https://a.b/c"; }"#,
+            ),
+            (
+                r#"[features fetch-tree] builtins.parseFlakeRef "https://a.b/c.tar.gz""#,
+                r#"{ type = "tarball"; url = "https://a.b/c.tar.gz"; }"#,
+            ),
+            (
+                r#"[features fetch-tree] builtins.parseFlakeRef """#,
+                "error: flake reference '' is not an absolute path",
+            ),
+            (
+                r#"[features fetch-tree] builtins.flakeRefToString { type = "github"; foo = 1; }"#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.flakeRefToString { type = "path"; path = "/a"; }"#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.flakeRefToString { type = "git"; url = "https://a.b/c"; }"#,
+                r#""git+https://a.b/c""#,
+            ),
+            (
+                r#"[features fetch-tree] builtins.flakeRefToString { }"#,
+                "error: 'type' attribute to specify input scheme is required but not provided",
+            ),
+            (
+                r#"[features fetch-tree] builtins.flakeRefToString { type = "x"; }"#,
+                r#"error: cannot show unsupported input '{"type":"x"}'"#,
+            ),
+            (
+                r#"[features fetch-tree] builtins.getFlake "github:a/b""#,
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                "[features fetch-tree] builtins.getFlake /a",
+                "error: experimental Nix feature 'flakes' is disabled; add '--extra-experimental-features flakes' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.fetchGit { url = "/a"; verifyCommit = true; }"#,
+                "error: experimental Nix feature 'verified-fetches' is disabled; add '--extra-experimental-features verified-fetches' to enable it",
+            ),
+            (
+                r#"[features fetch-tree] builtins.fetchGit { url = "/a"; publicKeys = [ ]; }"#,
+                "error: experimental Nix feature 'verified-fetches' is disabled; add '--extra-experimental-features verified-fetches' to enable it",
+            ),
+        ])? == ""
+    }
+}
+
+test "vm flakeref: parseFlakeRef" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+        ], [
             (
                 r#"builtins.parseFlakeRef "github:NixOS/nixpkgs""#,
                 r#"{ owner = "NixOS"; repo = "nixpkgs"; type = "github"; }"#,
@@ -82,13 +210,14 @@ test "vm flakeref: parseFlakeRef" {
             ),
             (r#"builtins.parseFlakeRef "/a/b""#, r#"{ path = "/a/b"; type = "path"; }"#),
             (r#"builtins.parseFlakeRef "./a""#, "error: flake reference './a' is not an absolute path"),
-        ]) == ""
+        ])? == ""
     }
 }
 
 test "vm flakeref: flakeRefToString" {
-    provide { std.sys.SystemFs } {
-        assert wrong([
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+        ], [
             (r#"builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; }"#, r#""github:a/b""#),
             (
                 r#"builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; ref = "c"; dir = "d"; }"#,
@@ -123,26 +252,6 @@ test "vm flakeref: flakeRefToString" {
                 r#"builtins.flakeRefToString { type = "path"; path = [ ]; }"#,
                 "error: flake reference attribute sets may only contain integers, Booleans, and strings, but attribute 'path' is a list",
             ),
-        ]) == ""
-    }
-}
-
-test "vm flakeref: fetchers refuse" {
-    provide { std.sys.SystemFs } {
-        assert wrong([
-            (r#"builtins.fetchGit { }"#, "error: input attribute 'url' is missing"),
-            (r#"builtins.fetchTree { type = "x"; }"#, r#"error: cannot show unsupported input '{"type":"x"}'"#),
-            (
-                r#"builtins.fetchTree { type = "github"; owner = "a"; repo = "b"; foo = 1; }"#,
-                "error: input attribute 'foo' not supported by scheme 'github'",
-            ),
-            ("builtins.fetchTree 1", "error: cannot coerce an integer to a string: 1"),
-            (r#"builtins.fetchTarball { }"#, "error: 'url' argument required"),
-            (r#"builtins.fetchurl { url = "a"; foo = 1; }"#, "error: unsupported argument 'foo' to 'fetchurl'"),
-            (
-                r#"builtins.fetchGit { url = "https://example.org"; rev = "x"; }"#,
-                "error: hash 'x' has wrong length for hash algorithm 'sha1'",
-            ),
-        ]) == ""
+        ])? == ""
     }
 }

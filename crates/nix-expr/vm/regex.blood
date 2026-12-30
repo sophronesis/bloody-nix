@@ -657,7 +657,7 @@ priv fn push_groups(mut vm: Vm, s: u64, r: ReRun) {
 }
 
 /// `match regex string`
-priv fn match_regex(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn match_regex(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let p = want_plain_string(mut vm, a, pos)?
     let i = regex(mut vm, p, pos)?
     let s = want_string(mut vm, b, pos)?
@@ -672,7 +672,7 @@ priv fn match_regex(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys
 }
 
 /// `split regex string`: the text between the matches and the groups of every match in turn.
-priv fn split_regex(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn split_regex(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let p = want_plain_string(mut vm, a, pos)?
     let i = regex(mut vm, p, pos)?
     let s = want_string(mut vm, b, pos)?

@@ -80,7 +80,9 @@ bloody-nix/
     ├── bloody-nix-eval/
     │   ├── package.blood
     │   ├── main.blood
-    │   └── options.blood
+    │   ├── options.blood
+    │   ├── remote.blood
+    │   └── *_tests.blood
     ├── bloody-nix-store/
     │   ├── package.blood
     │   ├── build_cmd.blood
@@ -160,17 +162,24 @@ bloody-nix/
     │   ├── *_tests.blood
     │   └── vm/
     │       ├── code.blood
+    │       ├── command.blood
     │       ├── convert.blood
     │       ├── corepkgs.blood
     │       ├── derivation.blood
+    │       ├── downloads.blood
     │       ├── eval.blood
+    │       ├── far_repos.blood
     │       ├── files.blood
+    │       ├── flake.blood
     │       ├── flakeref.blood
     │       ├── hashes.blood
     │       ├── heap.blood
+    │       ├── inputs.blood
     │       ├── json_problem.blood
     │       ├── lexer.blood
     │       ├── lists.blood
+    │       ├── lockfile.blood
+    │       ├── mounts.blood
     │       ├── parser.blood
     │       ├── paths.blood
     │       ├── prims.blood

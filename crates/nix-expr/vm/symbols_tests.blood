@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/symbols.blood`. The expected results come from Nix 2.35.6.
 
 test "vm symbols: sets are in the order in which Nix first saw the names" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"builtins.trace { zz = 1; aa = 2; value = 3; name = 4; } 1"#,

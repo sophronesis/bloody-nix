@@ -128,15 +128,18 @@ priv fn context_path(vm: Vm, sym: u32) -> str {
 
 /// The SHA-256 of the NAR of a file or directory. `filter` is null or a function of the
 /// path and the type that says what of a directory to keep.
-priv fn nar_hash(mut vm: Vm, path: str, filter: u64, pos: u32) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+priv fn nar_hash(mut vm: Vm, path: str, filter: u64, pos: u32) -> Vec<u8> needs { World } fails { Fail } {
+    if filter == NULL { if vm.known_hashes.lookup(path) is .Some(hash) { return hash } }
     let n = nix_util.serialise.writer()
     n.write_str("nix-archive-1")
     nar_node(mut vm, mut n, path, filter, pos)?
     sha256(n.into_vec())
 }
 
-priv fn nar_node(mut vm: Vm, mut n: nix_util.serialise.WireWriter, path: str, filter: u64, pos: u32) needs { std.sys.Fs } fails { Fail } {
+priv fn nar_node(mut vm: Vm, mut n: nix_util.serialise.WireWriter, path: str, filter: u64, pos: u32) needs { World } fails { Fail } {
     let st = status(mut vm, path, pos)?
+    let time = st.modified.ns / 1_000_000_000
+    if time > vm.newest { vm.newest = time }
     n.write_str("(")
     n.write_str("type")
     match st.kind {
@@ -150,7 +153,7 @@ priv fn nar_node(mut vm: Vm, mut n: nix_util.serialise.WireWriter, path: str, fi
             n.write_bytes_framed(read_contents(mut vm, path, pos)?)
         }
         .Symlink => {
-            let to = std.sys.Fs.read_link(path) catch { e => fail io_failed(mut vm, "reading symbolic link", e, pos) }
+            let to = link_target(mut vm, path, pos)?
             n.write_str("symlink")
             n.write_str("target")
             n.write_str(to)
@@ -177,7 +180,7 @@ priv fn nar_node(mut vm: Vm, mut n: nix_util.serialise.WireWriter, path: str, fi
                 n.write_str(")")
             }
         }
-        .Other => fail vm.err(.Other, "file '$path' has an unsupported type", pos)
+        .Other => fail vm.err(.Other, "file '${shown_path(vm, path)}' has an unsupported type", pos)
     }
     n.write_str(")")
 }
@@ -193,7 +196,7 @@ priv fn file_type(k: std.sys.FileKind) -> [u8] {
 
 /// The store path that a file or directory gets when it is used in a string:
 /// `copyPathToStore`.
-priv fn copy_to_store(mut vm: Vm, path: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn copy_to_store(mut vm: Vm, path: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let key = intern_text(mut vm, path)
     if vm.copied.lookup(key) is .Some(w) { return w }
     let text = vm.text_str(path)
@@ -207,15 +210,19 @@ priv fn copy_to_store(mut vm: Vm, path: u64, pos: u32) -> u64 needs { std.sys.Fs
     out
 }
 
-/// The string for a store path that was made here. Its name can be one that is not allowed.
+/// The string for a store path that was made here.
 priv fn new_store_str(mut vm: Vm, path: [u8], pos: u32) -> u64 fails { Fail } {
+    check_store_name(mut vm, path, pos)?
+    allow(mut vm, std.text.from_utf8_lossy(path))
+    vm.store_str(path)
+}
+
+/// Fails if a store path that was made here has a name that is not allowed.
+priv fn check_store_name(mut vm: Vm, path: [u8], pos: u32) fails { Fail } {
     let base = path[vm.store_dir.len() + 1..path.len()]
     let name = base[33..base.len()]
-    if !is_store_name(name) {
-        let base = std.text.from_utf8_lossy(base)
-        fail vm.err(.Other, "path '$base' is not a valid store path: ${name_problem(name)}", pos)
-    }
-    vm.store_str(path)
+    if is_store_name(name) { return }
+    fail vm.err(.Other, "path '${std.text.from_utf8_lossy(base)}' is not a valid store path: ${name_problem(name)}", pos)
 }
 
 /// Why `path` is not a store path or something in one, if it is not: `toStorePath`.

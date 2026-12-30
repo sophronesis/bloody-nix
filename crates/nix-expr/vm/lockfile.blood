@@ -1,0 +1,441 @@
+namespace nix_expr.vm
+
+// Lock files: which exact inputs belong to a flake. This is what Nix has in `lockfile.cc`.
+//
+// An input has a path, the names on the way to it: `nixops/nixpkgs`. Here that is one text with a
+// byte between the names that is smaller than any in a name, so that paths sort like lists of names.
+
+priv const INPUT_SEP: str = "\u{1}"
+
+/// A flake: an input, and the directory in it with the `flake.nix`, or nothing for the top one.
+priv struct FlakeRef {
+    input: std.Map<str, RefAttr>
+    dir: str
+}
+
+/// Where an input of a flake leads.
+priv enum LockEdge {
+    /// To `LockFile.nodes[i]`.
+    Node { i: u64 }
+    /// To wherever another input leads.
+    Follows { path: str }
+}
+
+/// An input in a lock file.
+priv struct LockNode {
+    inputs: std.BTreeMap<str, LockEdge>
+    /// What was fetched.
+    locked: FlakeRef
+    /// What the `flake.nix` asks for.
+    original: FlakeRef
+    is_flake: bool
+    /// If `original` is a relative path: the input whose directory it starts at.
+    parent: Option<str>
+}
+
+/// The first node is the flake itself, and has nothing but inputs.
+priv struct LockFile { nodes: Vec<LockNode> }
+
+priv fn no_ref() -> FlakeRef { FlakeRef { input: Map.new(), dir: "" } }
+
+priv fn new_lock() -> LockFile {
+    LockFile { nodes: [LockNode { inputs: std.BTreeMap.new(), locked: no_ref(), original: no_ref(), is_flake: true, parent: .None }] }
+}
+
+// ---- references ----
+
+/// Takes the directory out of the attributes and checks the rest: `FlakeRef::fromAttrs`.
+priv fn flake_ref(vm: Vm, move attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) -> FlakeRef fails { BadRef } {
+    let dir = ref_text(attrs, "dir")? ?? ""
+    attrs.remove("dir")
+    check_ref_attrs(vm, mut attrs, mut warnings)?
+    FlakeRef { input: attrs, dir: dir }
+}
+
+/// The attributes with the directory.
+priv fn FlakeRef.attrs(r: FlakeRef) -> std.Map<str, RefAttr> {
+    let out = r.input.clone()
+    if r.dir != "" { out.insert("dir", .Text { s: r.dir.clone() }) }
+    out
+}
+
+priv fn same_ref(a: FlakeRef, b: FlakeRef) -> bool { a.dir == b.dir && ref_json(a.input) == ref_json(b.input) }
+
+/// Old versions of Nix left the directory in the URL: `FlakeRef::canonicalize`.
+priv fn canonical(r: FlakeRef) -> FlakeRef {
+    let out = r.clone()
+    let .Some(.Text { s }) = r.input.lookup("url") else { return out }
+    let url = nix_util.url.parse_url(s, true) catch { nix_util.url.BadURL { .. } => return out }
+    if r.dir != "" && url.query.lookup("dir") == .Some(r.dir.clone()) { drop_param(mut url, "dir") }
+    out.input.insert("url", .Text { s: url_text(url) })
+    out
+}
+
+/// A reference as a URL: `FlakeRef::to_string`.
+priv fn flake_text(mut vm: Vm, r: FlakeRef) -> str fails { Fail } {
+    flake_url(r.input, r.dir, mut []) catch { e => fail as_fail(mut vm, e) }
+}
+
+// ---- paths of inputs ----
+
+priv fn input_path(prefix: str, name: str) -> str { if prefix == "" { name.clone() } else { "$prefix$INPUT_SEP$name" } }
+
+/// The path without its last name, and that name.
+priv fn split_input_path(path: str) -> (str, str) {
+    let cut = path.len()
+    while cut > 0 && bytes_of(path)[cut - 1] != 1 { cut -= 1 }
+    (if cut == 0 { "" } else { path[0..cut - 1].clone() }, path[cut..path.len()].clone())
+}
+
+/// A path as messages show it: `printInputAttrPath`.
+priv fn shown_input(path: str) -> str { std.text.join(path.split(INPUT_SEP), "/") }
+
+/// Reads such a path: `parseInputAttrPath`.
+priv fn parse_input_path(text: str) -> str fails { BadRef } {
+    let names: Vec<str> = []
+    for name in text.split("/") {
+        if name.is_empty() { continue }
+        if !is_flake_id(name) { fail bad_ref("invalid flake input attribute path element '$name'") }
+        names.push(name.clone())
+    }
+    std.text.join(names, INPUT_SEP)
+}
+
+/// The node that the input with that path leads to, if there is one.
+priv fn find_input(mut vm: Vm, lock: LockFile, path: str, mut visited: Vec<str>) -> Option<u64> fails { Fail } {
+    for i in 0..visited.len() {
+        if visited[i] != path { continue }
+        let cycle: Vec<str> = []
+        for p in visited[i..visited.len()] { cycle.push(shown_input(p)) }
+        cycle.push(shown_input(path))
+        fail vm.err(.Other, "follow cycle detected: [${std.text.join(cycle, " -> ")}]", 0)
+    }
+    visited.push(path.clone())
+    let at: u64 = 0
+    if path == "" { return .Some(at) }
+    for name in path.split(INPUT_SEP) {
+        at = match lock.nodes[at].inputs.get_cloned(name) {
+            .Some(.Node { i }) => i
+            .Some(.Follows { path: to }) => find_input(mut vm, lock, to, mut visited)? ?? return .None
+            .None => return .None
+        }
+    }
+    .Some(at)
+}
+
+/// Fails if an input leads to one that is not there: `LockFile::check`.
+priv fn check_follows(mut vm: Vm, lock: LockFile) fails { Fail } {
+    for (path, edge) in all_inputs(lock).entries_cloned() {
+        let .Follows { path: to } = edge else { continue }
+        if to == "" { continue }
+        if find_input(mut vm, lock, to, mut [])? is .None {
+            fail vm.err(.Other, "input '${shown_input(path)}' follows a non-existent input '${shown_input(to)}'", 0)
+        }
+    }
+}
+
+/// Every input by its path. One that can be reached in more than one way counts once.
+priv fn all_inputs(lock: LockFile) -> std.BTreeMap<str, LockEdge> {
+    let out: std.BTreeMap<str, LockEdge> = std.BTreeMap.new()
+    let done: Vec<bool> = Vec.filled<bool>(lock.nodes.len(), false)
+    add_inputs(lock, 0, "", mut done, mut out)
+    out
+}
+
+priv fn add_inputs(lock: LockFile, i: u64, prefix: str, mut done: Vec<bool>, mut out: std.BTreeMap<str, LockEdge>) {
+    if done[i] { return }
+    done[i] = true
+    for (name, edge) in lock.nodes[i].inputs.entries_cloned() {
+        let path = input_path(prefix, name)
+        if edge is .Node { i: k } { add_inputs(lock, k, path, mut done, mut out) }
+        out.insert(path, edge.clone())
+    }
+}
+
+// ---- reading ----
+
+/// The lock file at `path`, or an empty one if there is none.
+priv fn read_lock(mut vm: Vm, path: str) -> LockFile needs { World } fails { Fail } {
+    if !has_lock(mut vm, path)? { return new_lock() }
+    let data = read_contents(mut vm, path, 0)?
+    let shown = shown_path(vm, path)
+    let doc = std.json.Doc.parse_bytes(data) catch { _ => {
+        fail vm.err(.Other, "Could not parse '$shown': ${json_problem(data)}", 0)
+    } }
+    let lock = new_lock()
+    let warnings: Vec<str> = []
+    let done: Result<(), str> = try {
+        parse_lock(vm, doc.to_value(), shown, mut lock, mut warnings)?
+        .Ok(())
+    } catch {
+        BadRef { text, .. } => .Err(text)
+        BadJson { text } => .Err("[json.exception.type_error.$text")
+    }
+    for w in warnings { log_line(mut vm, "warning: $w") }
+    if done is .Err(why) { fail vm.err(.Other, why, 0) }
+    // An input without a commit can still be checked, but nobody else has to have it.
+    for i in 1..lock.nodes.len() {
+        let locked = lock.nodes[i].locked.clone()
+        if relative_path(locked) is .None && !is_locked(mut vm, locked.input)? {
+            if !locked.input.contains("narHash") {
+                let text = ref_json(locked.input)
+                fail vm.err(.Other, "Lock file contains unlocked input '$text'. Use '--allow-dirty-locks' to accept this lock file.", 0)
+            }
+            let url = flake_text(mut vm, locked)?
+            log_line(mut vm, "warning: Lock file entry '$url' is unlocked (e.g. lacks a Git revision) but is checked by NAR hash. $UNLOCKED")
+        }
+        lock.nodes[i].locked.input.insert("__final", .Flag { b: true })
+    }
+    lock
+}
+
+/// Whether there is a lock file. Nix does not follow links to it: they are errors, or lead nowhere if they
+/// are in a commit.
+priv fn has_lock(mut vm: Vm, path: str) -> bool needs { World } fails { Fail } {
+    let from = if mount_of(vm, path) is .Some((_, end)) { end } else { 1 }
+    for i in from..path.len() + 1 {
+        if i < path.len() && bytes_of(path)[i] != '/' { continue }
+        let here = path[0..i].clone()
+        let .Some(st) = look_at(mut vm, here, 0)? else { return false }
+        if st.kind != .Symlink { continue }
+        let own = own_name(vm, here)
+        let is_file = i == path.len()
+        if own.in_commit && !is_file { return false }
+        let text = if own.in_commit {
+            "'${own.text}' is not a regular file"
+        } else if own.is_top {
+            "file '${own.text}' is a symlink"
+        } else if is_file {
+            "path '${own.text}' is a symlink"
+        } else {
+            let dir = own_name(vm, std.text.from_utf8_lossy(parent_dir(path)))
+            "path '${dir.text}' (or its ancestor) is a symlink"
+        }
+        fail vm.err(.Other, text, 0)
+    }
+    true
+}
+
+/// The path of an input if it starts at the directory of another flake.
+priv fn relative_path(r: FlakeRef) -> Option<str> {
+    if input_type(r.input) != "path" { return .None }
+    let .Some(.Text { s }) = r.input.lookup("path") else { return .None }
+    if s.starts_with("/") { .None } else { .Some(s) }
+}
+
+priv fn parse_lock(vm: Vm, json: std.json.Value, path: str, mut lock: LockFile, mut warnings: Vec<str>) fails { BadRef, BadJson } {
+    if !json.is_object() { fail BadJson { text: "306] cannot use value() with ${nix_util.json_utils.kind_name(json)}" } }
+    let version = if json.get_view("version") is .Some(n) { json_integer(n)? } else { 0 }
+    if version < 5 || version > 7 { fail bad_ref("lock file '$path' has unsupported version $version") }
+    let root = json_text(member(json, "root")?)?
+    let nodes = member(json, "nodes")?
+    let known: std.Map<str, u64> = Map.new()
+    known.insert(root.clone(), 0)
+    parse_lock_inputs(vm, nodes, member(nodes, root)?, 0, mut lock, mut known, mut warnings)?
+}
+
+/// Reads the inputs of `node`, which is number `at`, and everything they lead to.
+priv fn parse_lock_inputs(
+    vm: Vm, nodes: std.json.Value, node: std.json.Value, at: u64, mut lock: LockFile, mut known: std.Map<str, u64>, mut warnings: Vec<str>,
+) fails { BadRef, BadJson } {
+    if node.is_null() { return }
+    let inputs = json_items(member(node, "inputs")?)
+    inputs.sort_by({ a, b => a.0.cmp(b.0) })
+    for (name, v) in inputs {
+        if v.is_array() {
+            lock.nodes[at].inputs.insert(name.clone(), .Follows { path: json_path(v)? })
+            continue
+        }
+        let key = json_text(v)?
+        if !known.contains(key) {
+            let .Some(entry) = nodes.get_view(key) else { fail bad_ref("lock file references missing node '$key'") }
+            let i = lock.nodes.len()
+            lock.nodes.push(parse_lock_node(vm, entry.to_owned(), mut warnings)?)
+            known.insert(key.clone(), i)
+            parse_lock_inputs(vm, nodes, entry.to_owned(), i, mut lock, mut known, mut warnings)?
+        }
+        let i = known.lookup(key) ?? 0
+        if i == 0 { fail bad_ref("lock file contains cycle to root node") }
+        lock.nodes[at].inputs.insert(name.clone(), .Node { i: i })
+    }
+}
+
+priv fn parse_lock_node(vm: Vm, json: std.json.Value, mut warnings: Vec<str>) -> LockNode fails { BadRef, BadJson } {
+    let locked = lock_ref(vm, json, "locked", mut warnings)?
+    let original = lock_ref(vm, json, "original", mut warnings)?
+    let is_flake = match member(json, "flake")? {
+        .Bool { value } => value
+        .Null if json.get_view("flake") is .None => true
+        x => fail wrong_json("boolean", x)
+    }
+    let parent = member(json, "parent")?
+    LockNode {
+        inputs: std.BTreeMap.new(), locked: locked, original: original, is_flake: is_flake,
+        parent: if parent.is_null() { .None } else { .Some(json_path(parent)?) },
+    }
+}
+
+/// The reference in the attribute `name` of an entry.
+priv fn lock_ref(vm: Vm, json: std.json.Value, name: str, mut warnings: Vec<str>) -> FlakeRef fails { BadRef, BadJson } {
+    if json.get_view(name) is .None { fail bad_ref("attribute '$name' missing in lock file") }
+    let attrs = registry_attrs(member(json, name)?)?
+    // Version 5 had a part of it in another place.
+    if name == "locked" {
+        for (k, v) in registry_attrs(member(json, "info")?)?.entries() { attrs.insert(k.clone(), v.clone()) }
+    }
+    flake_ref(vm, attrs, mut warnings)?
+}
+
+priv fn json_text(v: std.json.Value) -> str fails { BadJson } {
+    if v is .Str { value } { value.clone() } else { fail wrong_json("string", v) }
+}
+
+/// The path of an input, a list of names.
+priv fn json_path(v: std.json.Value) -> str fails { BadJson } {
+    let .List { items } = v else { fail wrong_json("array", v) }
+    let names: Vec<str> = []
+    for i in 0..items.len() { names.push(json_text(items[i])?) }
+    std.text.join(names, INPUT_SEP)
+}
+
+// ---- writing ----
+
+/// The text of a lock file as Nix writes it. `keys` gets the names of the nodes in it.
+priv fn lock_text(lock: LockFile, mut keys: Vec<str>) -> str {
+    keys = Vec.filled<str>(lock.nodes.len(), "")
+    let nodes: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let root = write_lock_node(lock, 0, "root", mut keys, mut nodes)
+    let out = "{\n  \"nodes\": {"
+    let first = true
+    for (key, text) in nodes.entries_cloned() {
+        out.push(if first { "\n    " } else { ",\n    " })
+        first = false
+        out.push("${json_quoted(key)}: $text")
+    }
+    out.push("\n  },\n  \"root\": ${json_quoted(root)},\n  \"version\": 7\n}")
+    out
+}
+
+/// Writes a node and what it leads to, and gives it a name: the one of the first input that leads to
+/// it, with a number if another node has that already.
+priv fn write_lock_node(
+    lock: LockFile, i: u64, name: str, mut keys: Vec<str>, mut nodes: std.BTreeMap<str, str>,
+) -> str {
+    if keys[i] != "" { return keys[i].clone() }
+    let key = name.clone()
+    let n: u64 = 2
+    while is_one_of(keys, key) {
+        key = "${name}_$n"
+        n += 1
+    }
+    keys[i] = key.clone()
+    let node = lock.nodes[i]
+    let parts: Vec<str> = []
+    if i != 0 && !node.is_flake { parts.push("\"flake\": false") }
+    if !node.inputs.is_empty() {
+        let inputs: Vec<str> = []
+        for (input, edge) in node.inputs.entries_cloned() {
+            let to = match edge {
+                .Node { i: k } => json_quoted(write_lock_node(lock, k, input, mut keys, mut nodes))
+                .Follows { path } => json_names(path, "          ")
+            }
+            inputs.push("${json_quoted(input)}: $to")
+        }
+        parts.push("\"inputs\": ${json_object(inputs, "        ")}")
+    }
+    if i != 0 {
+        parts.push("\"locked\": ${json_object(json_attrs(node.locked), "        ")}")
+        parts.push("\"original\": ${json_object(json_attrs(node.original), "        ")}")
+        if node.parent is .Some(p) { parts.push("\"parent\": ${json_names(p, "        ")}") }
+    }
+    nodes.insert(key.clone(), json_object(parts, "      "))
+    key
+}
+
+priv fn json_quoted(s: str) -> str {
+    let out: Vec<u8> = []
+    push_json_text(mut out, s)
+    std.text.from_utf8_lossy(out)
+}
+
+/// An object of parts that are written already, each on a line of its own after `margin`.
+priv fn json_object(parts: [str], margin: str) -> str { json_block("{", parts, "}", margin) }
+
+priv fn json_block(open: str, parts: [str], close: str, margin: str) -> str {
+    if parts.len() == 0 { return "$open$close" }
+    let out = open.clone()
+    for i in 0..parts.len() { out.push("${if i == 0 { "" } else { "," }}\n$margin${parts[i]}") }
+    out.push("\n${margin[0..margin.len() - 2]}$close")
+    out
+}
+
+/// The path of an input as a list of names.
+priv fn json_names(path: str, margin: str) -> str {
+    let names: Vec<str> = []
+    if path != "" { for name in path.split(INPUT_SEP) { names.push(json_quoted(name)) } }
+    json_block("[", names, "]", margin)
+}
+
+priv fn json_attrs(r: FlakeRef) -> Vec<str> {
+    let attrs = r.attrs()
+    let out: Vec<str> = []
+    for name in ref_names(attrs) {
+        if name == "__final" { continue }
+        let text = match attrs.lookup(name) {
+            .Some(.Text { s }) => json_quoted(s)
+            .Some(.Number { n }) => "$n"
+            .Some(.Flag { b }) => "$b"
+            _ => "null"
+        }
+        out.push("${json_quoted(name)}: $text")
+    }
+    out
+}
+
+// ---- what changed ----
+
+/// What is different in `new`, a line for each input: `LockFile::diff`.
+priv fn lock_changes(mut vm: Vm, old: LockFile, new: LockFile) -> str fails { Fail } {
+    let before = all_inputs(old)
+    let after = all_inputs(new)
+    let paths = before.clone()
+    for (path, edge) in after.entries_cloned() { paths.insert(path.clone(), edge.clone()) }
+    let out = ""
+    for path in paths.keys_cloned() {
+        let name = shown_input(path)
+        match after.get_cloned(path) {
+            .None => out.push("• Removed input '$name'\n")
+            .Some(b) => {
+                let to = edge_text(mut vm, new, b)?
+                match before.get_cloned(path) {
+                    .None => out.push("• Added input '$name':\n    $to\n")
+                    .Some(a) => {
+                        if same_edge(old, a, new, b) { continue }
+                        out.push("• Updated input '$name':\n    ${edge_text(mut vm, old, a)?}\n  → $to\n")
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn same_edge(old: LockFile, a: LockEdge, new: LockFile, b: LockEdge) -> bool {
+    match a {
+        .Node { i } => if b is .Node { i: k } { same_ref(old.nodes[i].locked, new.nodes[k].locked) } else { false }
+        .Follows { path } => if b is .Follows { path: to } { path == to } else { false }
+    }
+}
+
+priv fn edge_text(mut vm: Vm, lock: LockFile, edge: LockEdge) -> str fails { Fail } {
+    match edge {
+        .Follows { path } => "follows '${shown_input(path)}'"
+        .Node { i } => {
+            let r = lock.nodes[i].locked.clone()
+            let url = flake_text(mut vm, r)?
+            let .Some(.Number { n }) = r.input.lookup("lastModified") else { return "'$url'" }
+            let time = std.time.utc(std.time.Timestamp { ns: n.to_i64() * 1_000_000_000 })
+            "'$url' (${std.time.format_civil(time, "%Y-%m-%d")})"
+        }
+    }
+}

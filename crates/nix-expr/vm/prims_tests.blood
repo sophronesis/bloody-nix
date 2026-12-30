@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/prims.blood`. The expected results come from Nix 2.35.6.
 
 test "vm prims: types" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"map builtins.typeOf [ 1 1.0 "a" /a null true [ ] { } (x: x) builtins.add (builtins.add 1) ]"#,
@@ -22,7 +22,7 @@ test "vm prims: types" {
 }
 
 test "vm prims: errors that can be caught" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("builtins.tryEval 1", r#"{ success = true; value = 1; }"#),
             (r#"builtins.tryEval (throw "a")"#, r#"{ success = false; value = false; }"#),
@@ -41,7 +41,7 @@ test "vm prims: errors that can be caught" {
 }
 
 test "vm prims: evaluation on purpose" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("builtins.seq 1 2", "2"),
             (r#"builtins.seq (throw "a") 2"#, "error: a"),
@@ -75,7 +75,7 @@ test "vm prims: evaluation on purpose" {
 }
 
 test "vm prims: names and versions" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"builtins.compareVersions "1.2" "1.10""#, "-1"),
             (r#"builtins.compareVersions "1.0pre1" "1.0""#, "-1"),
@@ -93,7 +93,7 @@ test "vm prims: names and versions" {
 }
 
 test "vm prims: arguments of the wrong type" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("builtins.length 1", "error: expected a list but found an integer: 1"),
             ("builtins.head [ ]", "error: 'builtins.head' called on an empty list"),

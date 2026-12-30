@@ -72,11 +72,13 @@ priv fn error_of(mut vm: nix_expr.vm.Vm, kind: nix_expr.vm.Fail) -> LazyEvalErro
 }
 
 priv fn text_value(mut vm: nix_expr.vm.Vm, src: str, dir: str) -> nix_expr.value.Value needs { std.sys.Fs } fails { LazyEvalError } {
-    try {
-        let base = if vm.files_allowed { vm.absolute(dir)? } else { dir.clone() }
-        let v = vm.eval_text(src, base)?
-        vm.value(v)?
-    } catch { e => fail error_of(mut vm, e) }
+    provide { nix_fetchers.remote.Remote.None } {
+        try {
+            let base = if vm.files_allowed { vm.absolute(dir)? } else { dir.clone() }
+            let v = vm.eval_text(src, base)?
+            vm.value(v)?
+        } catch { e => fail error_of(mut vm, e) }
+    }
 }
 
 /// Evaluates `src` without access to files.
@@ -110,8 +112,10 @@ pub fn eval_file_lazy(path: str) -> nix_expr.value.Value needs { std.sys.Fs, std
     vm.files_allowed = true
     let nix_path = std.sys.Env.var("NIX_PATH") ?? ""
     vm.set_nix_path(nix_path)
-    try {
-        let v = vm.eval_file(path)?
-        vm.value(v)?
-    } catch { e => fail error_of(mut vm, e) }
+    provide { nix_fetchers.remote.Remote.None } {
+        try {
+            let v = vm.eval_file(path)?
+            vm.value(v)?
+        } catch { e => fail error_of(mut vm, e) }
+    }
 }

@@ -51,12 +51,12 @@ def count_workspace(root):
 
 
 def count_builtins(root):
-    """The functions in the table of `vm/prims.blood` and the constants next to them."""
+    """The functions in the table of `vm/prims.blood`, without the one that only Nix code in there calls, and the constants next to them."""
     path = os.path.join(root, "crates/nix-expr/vm/prims.blood")
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    functions = len(re.findall(r'^    Prim \{ name: "', text, re.M))
-    constants = len(re.findall(r"^    all\.push\(\(", text, re.M))
+    functions = len(re.findall(r'^    Prim \{ name: "(?!fetchFinalTree")', text, re.M))
+    constants = len(re.findall(r"^ +all\.push\(\(", text, re.M))
     return functions + constants
 
 

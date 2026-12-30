@@ -82,6 +82,8 @@ export out
 
 cd "$tests"
 export TEST_VAR=foo NIX_REMOTE=dummy:// NIX_STORE_DIR=/nix/store HOME=/fake-home NIX_PATH=lang/dir3:lang/dir4 NO_COLOR=1
+# Nix's tests have settings of their own, with these features.
+export NIX_CONF_DIR=/fake-conf NIX_CONFIG="experimental-features = nix-command flakes"
 for kind in parse-okay parse-fail eval-okay eval-fail; do
   names=()
   for f in lang/$kind-*.nix; do

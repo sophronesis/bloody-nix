@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/state.blood`. The expected results come from Nix 2.35.6.
 
 test "vm state: depth" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"let f = x: { type = "derivation"; outPath = f x; }; in f 1 == f 1"#,
@@ -34,7 +34,7 @@ test "vm state: depth" {
 }
 
 test "vm state: an evaluation can go on after an error" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let vm = new()
         let failures = ["1 + \"a\"", "let f = x: 1 + f x; in f 1", "throw \"a\"", "builtins.map (x: x.a) 1", "("]
         for text in failures {
@@ -49,7 +49,7 @@ test "vm state: an evaluation can go on after an error" {
 }
 
 test "vm state: the kinds of errors" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let cases: [(str, Fail)] = [
             ("throw \"a\"", .Throw),
             ("assert false; 1", .Assert),

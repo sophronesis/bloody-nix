@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/derivation.blood`. The expected results come from Nix 2.35.6.
 
 test "vm derivation: store paths" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"(derivation { name = "x"; system = "s"; builder = "/b"; }).drvPath"#,
@@ -66,7 +66,7 @@ test "vm derivation: store paths" {
 }
 
 test "vm derivation: attributes" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"builtins.attrNames (derivation { name = "x"; system = "s"; builder = "/b"; a = 1; })"#,
@@ -90,7 +90,7 @@ test "vm derivation: attributes" {
 }
 
 test "vm derivation: what is refused" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"(derivation { }).drvPath"#, "error: attribute 'name' missing"),
             (r#"(derivation { name = "x"; }).drvPath"#, "error: required attribute 'builder' missing"),

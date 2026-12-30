@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/corepkgs.blood`. The expected results come from Nix 2.35.6.
 
 test "vm corepkgs: fetchurl.nix" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"(import <nix/fetchurl.nix> { url = "http://x/y"; sha256 = "0000000000000000000000000000000000000000000000000000"; }).drvPath"#,
@@ -39,7 +39,7 @@ test "vm corepkgs: fetchurl.nix" {
 }
 
 test "vm corepkgs: derivation" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("builtins.functionArgs derivation", r#"{ outputs = true; }"#),
             ("derivation", "<LAMBDA>"),

@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/eval.blood`. The expected results come from Nix 2.35.6.
 
 test "vm eval: numbers" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("1 + 2", "3"),
             ("1 + 2.5", "3.5"),
@@ -40,7 +40,7 @@ test "vm eval: numbers" {
 }
 
 test "vm eval: only what is needed is evaluated" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"(x: 1) (throw "a")"#, "1"),
             (r#"{ a = throw "a"; b = 1; }.b"#, "1"),
@@ -62,7 +62,7 @@ test "vm eval: only what is needed is evaluated" {
 }
 
 test "vm eval: every value is evaluated once" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"let x = builtins.trace "once" 1; in x + x"#,
@@ -84,7 +84,7 @@ test "vm eval: every value is evaluated once" {
 }
 
 test "vm eval: loops are found" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("let x = x; in x", "error: infinite recursion encountered"),
             ("let x = x + 1; in x", "error: infinite recursion encountered"),
@@ -100,7 +100,7 @@ test "vm eval: loops are found" {
 }
 
 test "vm eval: functions" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("(x: x) 1", "1"),
             ("(x: y: x) 1 2", "1"),
@@ -133,7 +133,7 @@ test "vm eval: functions" {
 }
 
 test "vm eval: sets" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"{ a = 1; }.a"#, "1"),
             (r#"{ a = 1; }.b"#, "error: attribute 'b' missing"),
@@ -163,7 +163,7 @@ test "vm eval: sets" {
 }
 
 test "vm eval: equality" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"1 == "1""#, "false"),
             ("[ 1 2 ] == [ 1 2 ]", "true"),
@@ -191,7 +191,7 @@ test "vm eval: equality" {
 }
 
 test "vm eval: order" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#""a" < "b""#, "true"),
             (r#""a" < "B""#, "false"),
@@ -224,7 +224,7 @@ test "vm eval: order" {
 }
 
 test "vm eval: strings and paths" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#""${1}""#, "error: cannot coerce an integer to a string: 1"),
             (r#""${null}""#, "error: cannot coerce null to a string: null"),
@@ -252,7 +252,7 @@ test "vm eval: strings and paths" {
 }
 
 test "vm eval: assertions and conditions" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("assert true; 1", "1"),
             ("assert false; 1", "error: assertion 'false' failed"),
@@ -290,7 +290,7 @@ test "vm eval: assertions and conditions" {
 }
 
 test "vm eval: the same set and a copy of it" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong_lazy([
             (r#"let s = { a = throw "a"; }; in builtins.elem s [ s ]"#, "true"),
             (r#"let s = { a = throw "a"; }; in [ s ] == [ s ]"#, "true"),
@@ -320,13 +320,13 @@ test "vm eval: the same set and a copy of it" {
 
 /// What `nix-instantiate --eval --strict` prints for `text` in the root directory: the log,
 /// then the value or the message of the error.
-priv fn shown(text: str) -> str needs { std.sys.Fs } {
+priv fn shown(text: str) -> str needs { World } {
     let vm = new()
     vm.files_allowed = true
     shown_by(mut vm, text)
 }
 
-priv fn shown_by(mut vm: Vm, text: str) -> str needs { std.sys.Fs } {
+priv fn shown_by(mut vm: Vm, text: str) -> str needs { World } {
     let value = ""
     let done: Result<(), Fail> = try {
         let v = vm.eval_text(text, "/")?
@@ -339,7 +339,7 @@ priv fn shown_by(mut vm: Vm, text: str) -> str needs { std.sys.Fs } {
 }
 
 /// The same for `nix-instantiate --parse`.
-priv fn shown_parsed(text: str) -> str needs { std.sys.Fs } {
+priv fn shown_parsed(text: str) -> str needs { World } {
     let vm = new()
     let r: Result<Vec<u8>, Fail> = try { .Ok(vm.unparse(text, "/")?) } catch { e => .Err(e) }
     match r {
@@ -349,7 +349,7 @@ priv fn shown_parsed(text: str) -> str needs { std.sys.Fs } {
 }
 
 /// The first of the pairs of an expression and its result for which something else comes out.
-priv fn wrong(cases: [(str, str)]) -> str needs { std.sys.Fs } {
+priv fn wrong(cases: [(str, str)]) -> str needs { World } {
     for c in cases {
         let got = shown(c.0)
         if got != c.1 { return "${c.0}\n  gives $got\n  and not ${c.1}" }
@@ -358,7 +358,7 @@ priv fn wrong(cases: [(str, str)]) -> str needs { std.sys.Fs } {
 }
 
 /// The same without `--strict`: what nothing asked for is shown as `<CODE>`.
-priv fn wrong_lazy(cases: [(str, str)]) -> str needs { std.sys.Fs } {
+priv fn wrong_lazy(cases: [(str, str)]) -> str needs { World } {
     for c in cases {
         let vm = new()
         let r: Result<u64, Fail> = try { .Ok(vm.eval_text(c.0, "/")?) } catch { e => .Err(e) }
@@ -371,7 +371,7 @@ priv fn wrong_lazy(cases: [(str, str)]) -> str needs { std.sys.Fs } {
     ""
 }
 
-priv fn wrong_parse(cases: [(str, str)]) -> str needs { std.sys.Fs } {
+priv fn wrong_parse(cases: [(str, str)]) -> str needs { World } {
     for c in cases {
         let got = shown_parsed(c.0)
         if got != c.1 { return "${c.0}\n  gives $got\n  and not ${c.1}" }

@@ -59,8 +59,8 @@ priv fn show(mut vm: Vm, mut out: Vec<u8>, v: u64, cell: u64, depth: u64, mut le
     }
     if t == T_ATTRS {
         let n = attrs_len(v)
-        if n == 0 { out.push_bytes("{ }"); return }
         if repeated(vm, v, cell, mut seen) { out.push_bytes("«repeated»"); return }
+        if n == 0 { out.push_bytes("{ }"); return }
         if depth >= left.depth { out.push_bytes("{ ... }"); return }
         out.push_bytes("{ ")
         let order = vm.name_order(v)
@@ -164,6 +164,70 @@ priv fn push_path(mut out: Vec<u8>, path: [u8]) {
     } else {
         out.push_bytes(path)
     }
+}
+
+/// What `nix eval` prints. Everything in the value is evaluated, a derivation is only its path, and in the
+/// place of a part that fails there is its error.
+pub fn Vm.print_deep(mut vm: Vm, w: u64) -> Vec<u8> needs { World } fails { Fail } {
+    let out: Vec<u8> = []
+    let seen: std.Set<u64> = std.Set.new()
+    print_deeper(mut vm, mut out, w, 0, 0, mut seen)?
+    out
+}
+
+/// The value `w`, or the one in `cell`.
+priv fn print_deeper(
+    mut vm: Vm, mut out: Vec<u8>, w: u64, cell: u64, depth: u64, mut seen: std.Set<u64>,
+) needs { World } fails { Fail } {
+    if depth > vm.limits.calls { fail vm.err(.Depth, "stack overflow; max-call-depth exceeded", 0) }
+    let m = vm.mark()
+    print_forced(mut vm, mut out, w, cell, depth, mut seen) catch { e => {
+        if e == .Depth { fail e }
+        let text = for_terminal(vm.message())
+        vm.reset(m)
+        out.push_bytes("«error: $text»")
+    } }
+}
+
+priv fn print_forced(
+    mut vm: Vm, mut out: Vec<u8>, w: u64, cell: u64, depth: u64, mut seen: std.Set<u64>,
+) needs { World } fails { Fail } {
+    let v = if cell == 0 { force_word(mut vm, w)? } else { force(mut vm, cell)? }
+    let t = tag(v)
+    if t != T_ATTRS && t != T_LIST {
+        let left = Budget { depth: u64.MAX, attrs: u64.MAX, items: u64.MAX, chars: u64.MAX }
+        show(mut vm, mut out, v, cell, 0, mut left, mut seen)
+        return
+    }
+    if (t == T_ATTRS || mid(v) != 0) && repeated(vm, v, cell, mut seen) { out.push_bytes("«repeated»"); return }
+    if t == T_LIST {
+        out.push('[')
+        for i in 0..mid(v) {
+            out.push(' ')
+            print_deeper(mut vm, mut out, 0, idx(v) + i, depth + 1, mut seen)?
+        }
+        out.push_bytes(" ]")
+        return
+    }
+    if is_derivation(mut vm, v)? {
+        let at = vm.find(v, vm.s.drv_path)
+        if at == 0 { out.push_bytes("«derivation»"); return }
+        let d = force(mut vm, at)?
+        let s = coerce(mut vm, d, false, false, vm.attr_pos(v, at))?
+        let path = canon_path(mut vm, "/", vm.text_str(s))
+        if store_path_len(vm, path) != path.len() { fail vm.err(.Other, "path '${vm.text_str(s)}' is not in the Nix store", 0) }
+        out.push_bytes("«derivation $path»")
+        return
+    }
+    out.push('{')
+    for i in vm.name_order(v) {
+        out.push(' ')
+        push_attr_name(mut out, vm.name(vm.key_sym(v, i)))
+        out.push_bytes(" = ")
+        print_deeper(mut vm, mut out, 0, idx(v) + 1 + i, depth + 1, mut seen)?
+        out.push(';')
+    }
+    out.push_bytes(" }")
 }
 
 /// `printAmbiguous`: what `nix-instantiate --eval` prints.

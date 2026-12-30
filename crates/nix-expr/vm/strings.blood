@@ -9,7 +9,7 @@ priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
 
 /// `substring start length string`: a negative length means the rest of the string.
-priv fn substring(mut vm: Vm, a: u64, b: u64, c: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn substring(mut vm: Vm, a: u64, b: u64, c: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let start = want_int(mut vm, a, pos)?
     if start < 0 { fail vm.err(.Other, "negative start position in 'substring'", pos) }
     let want = want_int(mut vm, b, pos)?
@@ -26,7 +26,7 @@ priv fn substring(mut vm: Vm, a: u64, b: u64, c: u64, pos: u32) -> u64 needs { s
 }
 
 /// `concatStringsSep separator list`
-priv fn concat_strings_sep(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn concat_strings_sep(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let sep = want_string(mut vm, a, pos)?
     let l = want_list(mut vm, b, pos)?
     let ctx = vm.context(sep)
@@ -45,7 +45,7 @@ priv fn concat_strings_sep(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { 
 }
 
 /// `replaceStrings from to string`
-priv fn replace_strings(mut vm: Vm, a: u64, b: u64, c: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn replace_strings(mut vm: Vm, a: u64, b: u64, c: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let from = want_list(mut vm, a, pos)?
     let to = want_list(mut vm, b, pos)?
     let n = mid(from)
@@ -170,7 +170,7 @@ priv fn compare_versions(a: [u8], b: [u8]) -> i64 {
 // ---- contexts ----
 
 /// `unsafeDiscardOutputDependency`: derivations with all they need become plain paths.
-priv fn discard_output_dependency(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn discard_output_dependency(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let v = force_word(mut vm, a)?
     let s = coerce(mut vm, v, false, true, pos)?
     let ctx = vm.context(s)
@@ -185,7 +185,7 @@ priv fn discard_output_dependency(mut vm: Vm, a: u64, pos: u32) -> u64 needs { s
 }
 
 /// `addDrvOutputDependencies`: the opposite, for a string with one element of context.
-priv fn add_output_dependencies(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn add_output_dependencies(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let v = force_word(mut vm, a)?
     let s = coerce(mut vm, v, false, true, pos)?
     let ctx = vm.context(s)
@@ -213,7 +213,7 @@ priv fn add_output_dependencies(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std
 }
 
 /// `getContext string`
-priv fn get_context(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn get_context(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let s = want_string(mut vm, a, pos)?
     let ctx = vm.context(s)
     if ctx == 0 { return EMPTY_ATTRS }
@@ -264,7 +264,7 @@ priv fn get_context(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fa
 }
 
 /// `appendContext string context`
-priv fn append_context(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn append_context(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let s = want_string(mut vm, a, pos)?
     let set = want_attrs(mut vm, b, pos)?
     let ctx = vm.context(s)

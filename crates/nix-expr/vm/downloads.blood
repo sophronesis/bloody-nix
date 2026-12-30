@@ -1,0 +1,433 @@
+namespace nix_expr.vm
+
+// Inputs from other machines: files, archives, and what GitHub, GitLab and SourceHut make of a
+// commit. This is what Nix has in `tarball.cc` and `github.cc` of libfetchers. What was downloaded
+// stays in the cache, and for a while (`FetchSettings.ttl`) nobody asks the server again.
+
+/// A file that was downloaded.
+priv struct Download {
+    /// Where it is now.
+    path: str
+    /// The SHA-256 of its contents, and that of its NAR.
+    flat: Vec<u8>
+    nar: Vec<u8>
+}
+
+/// An archive that was downloaded.
+priv struct Unpacked {
+    dir: str
+    /// The SHA-256 of the NAR of its files.
+    hash: Vec<u8>
+    /// The time of its newest file.
+    time: u64
+    /// The URL that leads to these files forever, if the server knows one.
+    immutable_url: str
+}
+
+priv fn fact(facts: std.Map<str, str>, name: str) -> str { facts.lookup(name) ?? "" }
+
+/// Whether nobody has to ask the server for something newer.
+priv fn is_fresh(vm: Vm, facts: std.Map<str, str>) -> bool {
+    let time = std.text.parse_u64(fact(facts, "time")) ?? 0
+    vm.fetch.ttl != 0 && time + vm.fetch.ttl >= std.num.max(vm.now, 0).to_u64()
+}
+
+/// Writes down that something is still the newest version.
+priv fn refresh(mut vm: Vm, key: str, facts: std.Map<str, str>, etag: str) needs { World } {
+    let new = facts.clone()
+    new.insert("time", "${vm.now}")
+    new.insert("etag", etag.clone())
+    vm.cache.remember(key, new)
+}
+
+/// The file that `facts` tell about, if it is still in the cache.
+priv fn known_file(mut vm: Vm, facts: std.Map<str, str>) -> Option<Download> needs { World } {
+    let .Some((path, nar)) = known_tree(mut vm, facts) else { return .None }
+    let flat = hash_of(fact(facts, "flatHash"))
+    if flat.is_empty() { .None } else { .Some(Download { path: path.clone(), flat: flat, nar: nar.clone() }) }
+}
+
+/// The file with the SHA-256 `flat`, if it was downloaded before, from wherever.
+priv fn file_with(mut vm: Vm, flat: [u8]) -> Option<Download> needs { World } {
+    let facts = vm.cache.facts("flat ${sri_text(flat)}") ?? Map.new()
+    let .Some((path, nar)) = known_tree(mut vm, facts) else { return .None }
+    .Some(Download { path: path.clone(), flat: flat.to_vec(), nar: nar.clone() })
+}
+
+/// Says what is odd about a URL, but nothing that would be an error.
+priv fn log_url_warnings(mut vm: Vm, url: str) {
+    let warnings: Vec<str> = []
+    warn_url(mut warnings, url)
+    for w in warnings { log_line(mut vm, "warning: $w") }
+}
+
+/// Downloads something. What there is to say comes first, because this can take a while.
+priv fn ask_for_file(mut vm: Vm, request: nix_fetchers.remote.Request) -> nix_fetchers.remote.Reply needs { World } {
+    show_log(mut vm)
+    nix_fetchers.remote.Remote.download(request)
+}
+
+/// The file behind a URL: `downloadFile`. `headers` are for the server.
+priv fn download_file(mut vm: Vm, url: str, headers: Vec<str>) -> Download needs { World } fails { Fail } {
+    let key = "file $url"
+    let facts = vm.cache.facts(key) ?? Map.new()
+    let known = known_file(mut vm, facts)
+    if known is .Some(old) { if is_fresh(vm, facts) { return old.clone() } }
+    let file = new_tree(mut vm)?
+    let reply = ask_for_file(mut vm, nix_fetchers.remote.Request {
+        url: url.clone(), headers: headers.clone(), etag: if known is .Some(_) { fact(facts, "etag") } else { "" }, file: file.clone(), notice: "",
+    })
+    if known is .Some(old) {
+        if reply.error != "" || reply.unchanged {
+            vm.cache.drop(file)
+            if reply.error != "" {
+                log_line(mut vm, "warning: ${reply.error}; using cached version")
+            } else {
+                refresh(mut vm, key, facts, reply.etag)
+            }
+            return old.clone()
+        }
+    }
+    if reply.error != "" {
+        vm.cache.drop(file)
+        fail vm.err(.Other, reply.error, 0)
+    }
+    let data = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(file, mut data) catch { e => {
+        // For an empty file, curl does not write one.
+        if e.kind is .NotFound {
+            nix_fetchers.git_source.write_file(file, [], false) catch { e => fail not_cached(mut vm, e) }
+        } else {
+            fail not_cached(mut vm, e)
+        }
+    } }
+    let flat = sha256(data)
+    let new: std.Map<str, str> = Map.new()
+    new.insert("flatHash", sri_text(flat))
+    new.insert("etag", reply.etag.clone())
+    new.insert("time", "${vm.now}")
+    let (path, nar) = keep_tree(mut vm, file, key, new)?
+    let same: std.Map<str, str> = Map.new()
+    same.insert("narHash", sri_text(nar))
+    vm.cache.remember("flat ${sri_text(flat)}", same)
+    Download { path: path, flat: flat, nar: nar }
+}
+
+/// The bytes of a hash such as `sha256-...`, or none.
+priv fn hash_of(text: str) -> Vec<u8> {
+    let parsed: Result<nix_util.hash.Hash, nix_util.hash.BadHash> = try { .Ok(nix_util.hash.parse_sri(text)?) } catch { e => .Err(e) }
+    if parsed is .Ok(h) { h.bytes.clone() } else { [] }
+}
+
+/// The files in the archive behind a URL: `downloadTarball_`.
+priv fn download_archive(mut vm: Vm, url: str) -> Unpacked needs { World } fails { Fail } {
+    let parsed = nix_util.url.parse_url(url, false) catch { e => fail vm.err(.Other, e.message(url), 0) }
+    if parsed.scheme == "file" { check_archive_file(mut vm, parsed)? }
+    let shown = url_text(parsed)
+    let key = "tarball $shown"
+    let facts = vm.cache.facts(key) ?? Map.new()
+    let known: Option<Unpacked> = if known_tree(mut vm, facts) is .Some((dir, hash)) {
+        .Some(Unpacked {
+            dir: dir, hash: hash, time: std.text.parse_u64(fact(facts, "lastModified")) ?? 0,
+            immutable_url: fact(facts, "immutableUrl"),
+        })
+    } else { .None }
+    if known is .Some(old) { if is_fresh(vm, facts) { return old.clone() } }
+    let file = new_tree(mut vm)?
+    let reply = ask_for_file(mut vm, nix_fetchers.remote.Request {
+        url: shown.clone(), headers: [], etag: if known is .Some(_) { fact(facts, "etag") } else { "" }, file: file.clone(),
+        notice: "unpacking '$shown' into the cache...",
+    })
+    if reply.error != "" {
+        vm.cache.drop(file)
+        fail not_opened(mut vm, reply.error)
+    }
+    if known is .Some(old) {
+        if reply.unchanged {
+            vm.cache.drop(file)
+            refresh(mut vm, key, facts, reply.etag)
+            return old.clone()
+        }
+    }
+    let new: std.Map<str, str> = Map.new()
+    new.insert("etag", reply.etag.clone())
+    new.insert("time", "${vm.now}")
+    if reply.immutable_url != "" { new.insert("immutableUrl", reply.immutable_url.clone()) }
+    let (dir, hash, time) = unpacked(mut vm, file, key, std.text.ascii_lower_str(std.text.join(parsed.path, "/")).ends_with(".zip"), new)?
+    Unpacked { dir: dir, hash: hash, time: time, immutable_url: reply.immutable_url.clone() }
+}
+
+/// The error for an archive that could not be downloaded. Nix only notices it while it unpacks.
+@cold
+priv fn not_opened(mut vm: Vm, why: str) -> Fail {
+    let lines = why.split("\n").map({ l => if l == "" { "" } else { "       $l" } })
+    let text = std.text.join(lines, "\n").trim_start().clone()
+    vm.err(.Other, "Failed to open archive (Source threw exception: error: $text)", 0)
+}
+
+/// Says it if a URL leads to something on this disk that cannot be an archive.
+priv fn check_archive_file(mut vm: Vm, url: nix_util.url.ParsedURL) needs { World } fails { Fail } {
+    let shown = url_text(url)
+    let path = nix_util.url.url_path_to_path(url.path) catch { e => fail vm.err(.Other, e.message(shown), 0) }
+    if !path.starts_with("/") {
+        fail vm.err(.Other, "tarball '$shown' must use an absolute path. The 'file' scheme does not support relative paths.", 0)
+    }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => fail vm.err(.Other, "tarball \"$path\" does not exist.", 0) }
+    if st.kind is .Dir {
+        let why = if std.sys.Fs.exists("$path/.git") ?? false {
+            "is a git repository, not a tarball. Please use `git+file` as the scheme."
+        } else {
+            "is a directory, not a file."
+        }
+        fail vm.err(.Other, "tarball \"$path\" $why", 0)
+    }
+}
+
+/// Unpacks the archive `file` into the cache, and writes down that it belongs to `key`. The result
+/// is where the files are, the hash of their NAR, and the time of the newest one.
+priv fn unpacked(
+    mut vm: Vm, file: str, key: str, is_named_zip: bool, move facts: std.Map<str, str>,
+) -> (str, Vec<u8>, u64) needs { World } fails { Fail } {
+    let dir = new_tree(mut vm)?
+    let done: Result<i64, nix_fetchers.unpack.BadArchive> = try {
+        .Ok(nix_fetchers.unpack.unpack(file, dir, is_named_zip)?)
+    } catch { e => .Err(e) }
+    vm.cache.drop(file)
+    let time = match done {
+        .Ok(t) => std.num.max(t, 0).to_u64()
+        .Err(e) => {
+            vm.cache.drop(dir)
+            fail vm.err(.Other, e.text, 0)
+        }
+    }
+    // Most archives have everything in one directory, which says which version it is.
+    let top = std.sys.Fs.list(dir) catch { e => fail not_cached(mut vm, e) }
+    if top.len() == 1 && top[0].kind is .Dir {
+        let outer = dir
+        dir = new_tree(mut vm)?
+        std.sys.Fs.rename("$outer/${top[0].name}", dir) catch { e => fail not_cached(mut vm, e) }
+        vm.cache.drop(outer)
+    }
+    facts.insert("lastModified", "$time")
+    let (kept, hash) = keep_tree(mut vm, dir, key, facts)?
+    (kept, hash, time)
+}
+
+// ---- inputs ----
+
+/// An input of the type `file`.
+priv fn fetch_web_file(mut vm: Vm, input: std.Map<str, RefAttr>) -> (Tree, std.Map<str, RefAttr>) needs { World } fails { Fail } {
+    let url = need_ref_text(input, "url") catch { e => fail as_fail(mut vm, e) }
+    log_url_warnings(mut vm, url)
+    let got = download_file(mut vm, url, [])?
+    let locked = input.clone()
+    locked.insert("narHash", .Text { s: sri_text(got.nar) })
+    let shown = input_url(mut vm, locked)?
+    let tree = whole_tree(got.path, "«$shown»")
+    tree.hash = got.nar.clone()
+    (tree, locked)
+}
+
+/// An input of the type `tarball`.
+priv fn fetch_web_archive(mut vm: Vm, input: std.Map<str, RefAttr>) -> (Tree, std.Map<str, RefAttr>) needs { World } fails { Fail } {
+    let url = need_ref_text(input, "url") catch { e => fail as_fail(mut vm, e) }
+    log_url_warnings(mut vm, url)
+    let shown = input_url(mut vm, input)?
+    let got = download_archive(mut vm, url)?
+    let locked = input.clone()
+    if got.immutable_url != "" {
+        // The server knows a better URL for what it sent.
+        let parsed = nix_util.url.parse_url(got.immutable_url, false) catch { e => fail vm.err(.Other, e.message(got.immutable_url), 0) }
+        locked = ref_from_url(vm, parsed, true, mut []) catch { e => fail as_fail(mut vm, e) }
+        if input_type(locked) != "tarball" {
+            fail vm.err(.Other, "tarball 'Link' headers that redirect to non-tarball URLs are not supported", 0)
+        }
+    }
+    if got.time != 0 && !locked.contains("lastModified") { locked.insert("lastModified", .Number { n: got.time }) }
+    locked.insert("narHash", .Text { s: sri_text(got.hash) })
+    let tree = whole_tree(got.dir, "«$shown»")
+    tree.hash = got.hash.clone()
+    (tree, locked)
+}
+
+/// An input of the types `github`, `gitlab` and `sourcehut`: `GitArchiveInputScheme::getAccessor`.
+priv fn fetch_forge(mut vm: Vm, input: std.Map<str, RefAttr>) -> (Tree, std.Map<str, RefAttr>) needs { World } fails { Fail } {
+    let site = forge_site(mut vm, input)?
+    let rev = input_rev(mut vm, input)? ?? newest_rev(mut vm, input, site)?
+    let locked = input.clone()
+    locked.remove("ref")
+    locked.insert("rev", .Text { s: rev.clone() })
+    let shown = input_url(mut vm, locked)?
+    let key = "archive $rev"
+    let facts = vm.cache.facts(key) ?? Map.new()
+    let (dir, hash, time) = if known_tree(mut vm, facts) is .Some((dir, hash)) {
+        (dir, hash, std.text.parse_u64(fact(facts, "lastModified")) ?? 0)
+    } else {
+        let file = new_tree(mut vm)?
+        let reply = ask_for_file(mut vm, nix_fetchers.remote.Request {
+            url: site.archive_url(rev), headers: site.headers.clone(), etag: "", file: file.clone(),
+            notice: "unpacking '$shown' into the cache...",
+        })
+        if reply.error != "" {
+            vm.cache.drop(file)
+            fail not_opened(mut vm, reply.error)
+        }
+        unpacked(mut vm, file, key, false, Map.new())?
+    }
+    locked.insert("lastModified", .Number { n: time })
+    let tree = whole_tree(dir, "«$shown»")
+    tree.hash = hash
+    (tree, locked)
+}
+
+/// Where GitHub, GitLab or SourceHut have a repository.
+priv struct ForgeSite {
+    kind: str
+    host: str
+    owner: str
+    repo: str
+    /// Lines for the head of a request, with a password if the settings have one.
+    headers: Vec<str>
+}
+
+priv fn forge_site(mut vm: Vm, input: std.Map<str, RefAttr>) -> ForgeSite fails { Fail } {
+    let kind = input_type(input)
+    let owner = need_ref_text(input, "owner") catch { e => fail as_fail(mut vm, e) }
+    let repo = need_ref_text(input, "repo") catch { e => fail as_fail(mut vm, e) }
+    let usual = match kind { "github" => "github.com", "gitlab" => "gitlab.com", _ => "git.sr.ht" }
+    let host = input_text(mut vm, input, "host")? ?? usual
+    let headers: Vec<str> = []
+    if access_token(vm.fetch.tokens, host, "$host/$owner/$repo") is .Some(token) { headers.push(token_header(mut vm, kind, token)) }
+    ForgeSite { kind: kind, host: host, owner: owner, repo: repo, headers: headers }
+}
+
+/// The password for a repository: the one for the longest start of `place`, or that of the host.
+priv fn access_token(tokens: std.Map<str, str>, host: str, place: str) -> Option<str> {
+    let best = ""
+    let out = ""
+    for (start, token) in tokens.entries() {
+        if start.len() <= best.len() || !place.starts_with(start) { continue }
+        if place.len() != start.len() && place.byte(start.len()) != '/' { continue }
+        best = start.clone()
+        out = token.clone()
+    }
+    if out != "" { return .Some(out) }
+    tokens.lookup(host)
+}
+
+/// The line that shows a password to the server.
+priv fn token_header(mut vm: Vm, kind: str, token: str) -> str {
+    if kind == "github" { return "Authorization: token $token" }
+    if kind == "sourcehut" { return "Authorization: Bearer $token" }
+    let cut = std.bytes.find_byte(token, 0, token.len(), ':')
+    let name = token[0..cut].clone()
+    let rest = if cut < token.len() { token[cut + 1..token.len()].clone() } else { token.clone() }
+    match name {
+        "OAuth2" => "Authorization: Bearer $rest"
+        "PAT" => "Private-token: $rest"
+        _ => {
+            // Nix prints the name here, but without a colon that is the password itself.
+            log_line(mut vm, "warning: Unrecognized GitLab token type${if cut < token.len() { " $name" } else { "" }}")
+            "$name: $rest"
+        }
+    }
+}
+
+/// The archive of a commit.
+priv fn ForgeSite.archive_url(s: ForgeSite, rev: str) -> str {
+    let ForgeSite { kind, host, owner, repo, headers } = s.clone()
+    match kind {
+        "github" => {
+            if host != "github.com" { return "https://$host/api/v3/repos/$owner/$repo/tarball/$rev" }
+            // Without a password, this one has no limit on how often it can be used.
+            if headers.is_empty() { "https://$host/$owner/$repo/archive/$rev.tar.gz" } else { "https://api.$host/repos/$owner/$repo/tarball/$rev" }
+        }
+        "gitlab" => "https://$host/api/v4/projects/$owner%2F$repo/repository/archive.tar.gz?sha=$rev"
+        _ => "https://$host/$owner/$repo/archive/$rev.tar.gz"
+    }
+}
+
+/// The commit that a branch or tag is now, or the newest one: `getRevFromRef`.
+priv fn newest_rev(mut vm: Vm, input: std.Map<str, RefAttr>, site: ForgeSite) -> str needs { World } fails { Fail } {
+    let name = input_text(mut vm, input, "ref")? ?? "HEAD"
+    let ForgeSite { kind, host, owner, repo, headers } = site.clone()
+    let found = match kind {
+        "github" => {
+            let api = if host == "github.com" { "https://api.$host" } else { "https://$host/api/v3" }
+            let answer = json_answer(mut vm, "$api/repos/$owner/$repo/commits/$name", headers)?
+            json_member_text(mut vm, answer, "sha")?
+        }
+        "gitlab" => {
+            let answer = json_answer(mut vm, "https://$host/api/v4/projects/$owner%2F$repo/repository/commits?ref_name=$name", headers)?
+            let first: Option<std.json.Value> = if answer is .List { items } {
+                if items.len() == 0 { fail vm.err(.Other, "No commits returned by GitLab API -- does the git ref really exist?", 0) }
+                .Some(items[0].clone())
+            } else { .None }
+            let id = if first is .Some(v) { if v.get_view("id") is .Some(x) { if x is .Str { value } { value.clone() } else { "" } } else { "" } } else { "" }
+            if id == "" { fail vm.err(.Other, "Unexpected response received from GitLab: ${answer.encode()}", 0) }
+            id
+        }
+        _ => {
+            let base = "https://$host/$owner/$repo"
+            let shown = input_url(mut vm, input)?
+            let want: Vec<str> = if name == "HEAD" {
+                let head = text_answer(mut vm, "$base/HEAD", headers)?
+                let .Some((target, _)) = remote_ref(head.split("\n")[0]) else {
+                    fail vm.err(.Other, "in '$shown', couldn't resolve HEAD ref '$name'", 0)
+                }
+                [target]
+            } else {
+                ["refs/heads/$name", "refs/tags/$name"]
+            }
+            let out = ""
+            for line in text_answer(mut vm, "$base/info/refs", headers)?.split("\n") {
+                let .Some((id, ref_name)) = remote_ref(line) else { continue }
+                if want.contains(ref_name) { out = id; break }
+            }
+            if out == "" { fail vm.err(.Other, "in '$shown', couldn't find ref '$name'", 0) }
+            out
+        }
+    }
+    ref_commit(found) catch { e => fail as_fail(mut vm, e) }
+}
+
+priv fn text_answer(mut vm: Vm, url: str, headers: Vec<str>) -> str needs { World } fails { Fail } {
+    let got = download_file(mut vm, url, headers)?
+    let data = std.sys.Fs.read(got.path) catch { e => fail not_cached(mut vm, e) }
+    std.text.from_utf8_lossy(data)
+}
+
+priv fn json_answer(mut vm: Vm, url: str, headers: Vec<str>) -> std.json.Value needs { World } fails { Fail } {
+    let text = text_answer(mut vm, url, headers)?
+    let doc = std.json.Doc.parse_bytes(bytes_of(text)) catch { std.json.Bad { .. } => {
+        fail vm.err(.Other, json_problem(bytes_of(text)), 0)
+    } }
+    doc.to_value()
+}
+
+priv fn json_member_text(mut vm: Vm, v: std.json.Value, name: str) -> str fails { Fail } {
+    let problem = ""
+    let found = member(v, name) catch { BadJson { text } => { problem = text; .Null } }
+    if problem == "" {
+        if found is .Str { value } { return value.clone() }
+        problem = wrong_json("string", found).text
+    }
+    fail vm.err(.Other, "[json.exception.type_error.$problem", 0)
+}
+
+/// A line as `git ls-remote --symref` prints it: what it leads to, and what has that name.
+priv fn remote_ref(line: str) -> Option<(str, str)> {
+    let rest = line.clone()
+    if rest.starts_with("ref:") {
+        let from: u64 = 4
+        while from < rest.len() && rest.byte(from) == ' ' { from += 1 }
+        rest = rest[from..rest.len()].clone()
+    }
+    let end: u64 = 0
+    while end < rest.len() && !is_space(rest.byte(end)) { end += 1 }
+    if end == 0 { return .None }
+    let at = end
+    while at < rest.len() && rest.byte(at) == '\t' { at += 1 }
+    if at == end && end < rest.len() { return .None }
+    .Some((rest[0..end].clone(), rest[at..rest.len()].clone()))
+}

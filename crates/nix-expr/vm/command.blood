@@ -1,0 +1,279 @@
+namespace nix_expr.vm
+
+// Flakes on the command line, as in `nix eval nixpkgs#hello.drvPath`. This is what Nix has in
+// `installable-flake.cc`, and the part of `flakeref.cc` that depends on the working directory.
+
+/// The value that `text` stands for, such as `nixpkgs#hello.drvPath` or `.#checks`. Unless the name starts with
+/// a dot, the packages of the flake for `system` come first.
+pub fn Vm.eval_flake(mut vm: Vm, text: str, system: str) -> u64 needs { World } fails { Fail } {
+    let name = ""
+    let r = typed_ref(mut vm, text, false, mut name)?
+    need_feature(mut vm, "flakes", 0)?
+    // Somebody who names a flake here can use names from a registry and branches, also if the evaluation is pure.
+    let rules = LockRules { registries: vm.fetch.use_registries, unlocked: true, replaced: vm.replaced.clone() }
+    let flake = fetch_flake(mut vm, r, if rules.registries { .All } else { .None }, "")?
+    use_config(mut vm, flake.config)
+    let l = lock_flake(mut vm, r, flake, rules)?
+
+    let paths: Vec<str> = if name == "" { ["packages.$system.default", "defaultPackage.$system"] }
+        else if name.starts_with(".") { [name[1..name.len()].clone()] }
+        else { ["packages.$system.$name", "legacyPackages.$system.$name", name.clone()] }
+    let found: u64 = 0
+    let near: Vec<(u64, u32)> = []
+    let whole = call_locked(mut vm, flake, l) catch { e => { if !is_type_error(vm, e) { fail e }; EMPTY_ATTRS } }
+    let outputs = vm.find(whole, vm.intern("outputs"))
+    // Nix looks for all of them, so an error on the way to a later one counts.
+    for path in paths {
+        let names = attr_path(mut vm, path)?
+        if outputs == 0 { continue }
+        let cell = cell_at(mut vm, outputs, names, mut near) catch { e => {
+            if !is_type_error(vm, e) { fail e }
+            continue
+        } }
+        if found == 0 { found = cell }
+    }
+    if found != 0 { return force(mut vm, found)? }
+    let url = flake_text(mut vm, r)?
+    let shown = ""
+    for i in 0..paths.len() {
+        if i > 0 { shown.push(if i + 1 == paths.len() { " or " } else { ", " }) }
+        shown.push("'${paths[i]}'")
+    }
+    let e = vm.err(.Missing, "flake '$url' does not provide attribute $shown", 0)
+    vm.error.hint = suggestion(vm, near)
+    fail e
+}
+
+/// Whether an error is a `TypeError` for Nix, which does not mind one while it looks for an attribute. It
+/// does not count two values that do not go together as one.
+priv fn is_type_error(vm: Vm, e: Fail) -> bool {
+    let is_other = vm.error.text.starts_with("cannot add ") || vm.error.text.starts_with("cannot compare ")
+    e == .MissingArg || e == .UnexpectedArg || (e == .Type && !is_other)
+}
+
+/// The cell of the attribute at the end of `names`, or 0 if there is none. Then `near` gets the names that look
+/// like the missing one.
+priv fn cell_at(
+    mut vm: Vm, set: u64, names: Vec<Vec<u8>>, mut near: Vec<(u64, u32)>,
+) -> u64 needs { World } fails { Fail } {
+    let cell = set
+    for name in names {
+        let v = force(mut vm, cell)?
+        if tag(v) != T_ATTRS { return 0 }
+        cell = vm.find(v, vm.intern(name))
+        if cell == 0 {
+            add_near(vm, mut near, attr_syms(vm, v), name)
+            return 0
+        }
+    }
+    cell
+}
+
+// ---- settings of a flake ----
+
+/// Settings of which the evaluation can depend, and which a flake cannot change here.
+priv const EVAL_SETTINGS: str = """
+    abort-on-warn access-tokens allow-dirty allow-import-from-derivation allowed-uris eval-system
+    lint-absolute-path-literals lint-short-path-literals lint-url-literals max-call-depth nix-path pure-eval
+    restrict-eval store system tarball-ttl trace-verbose trust-tarballs-from-git-forges use-registries
+    """
+
+/// Uses the settings of a flake, `nixConfig`, as far as somebody allowed that: `ConfigFile::apply`.
+priv fn use_config(mut vm: Vm, config: Vec<(str, str)>) {
+    for (name, value) in config {
+        let is_more = name.starts_with("extra-")
+        let base = if is_more { name[6..name.len()].clone() } else { name.clone() }
+        // They are about the shell and about commits.
+        if is_one_of(["bash-prompt", "bash-prompt-prefix", "bash-prompt-suffix", "commit-lock-file-summary", "commit-lockfile-summary"], base) {
+            continue
+        }
+        if base == "flake-registry" {
+            vm.fetch.registry = value.clone()
+        } else if !vm.fetch.accept_config {
+            log_line(mut vm, "warning: ignoring untrusted flake configuration setting '$name'.\nPass '--accept-flake-config' to trust it")
+        } else if base == "experimental-features" {
+            if !is_more { vm.features = [] }
+            vm.features.append_move(nix_util.strings.tokenize_ws(value))
+        } else if nix_util.strings.tokenize_ws(EVAL_SETTINGS).contains(base) {
+            log_line(mut vm, "warning: the flake configuration setting '$name' is not supported here and changes nothing")
+        }
+    }
+}
+
+// ---- options ----
+
+/// Makes `from` stand for `to`, whatever the registries say: the option `--override-flake`.
+pub fn Vm.override_flake(mut vm: Vm, from: str, to: str) needs { World } fails { Fail } {
+    let a = typed_flake(mut vm, from, false)?
+    let b = typed_flake(mut vm, to, false)?
+    vm.registry.push(RegistryEntry { from: a.input, to: b.input, dir: b.dir, exact: false, limited: true })
+}
+
+/// Puts another flake in the place of an input of the one that `Vm.eval_flake` evaluates: the option
+/// `--override-input`. An input further down has a path like `nixops/nixpkgs`.
+pub fn Vm.override_input(mut vm: Vm, path: str, to: str) needs { World } fails { Fail } {
+    let at = parse_input_path(path) catch { e => fail as_fail(mut vm, e) }
+    if at == "" {
+        let text = "--override-input was passed a zero-length input path, which would refer to the flake itself, not an input"
+        fail vm.err(.Other, text, 0)
+    }
+    let r = typed_flake(mut vm, to, true)?
+    vm.replaced.insert(at, r)
+}
+
+/// A reference that cannot have a name behind it.
+priv fn typed_flake(mut vm: Vm, text: str, missing: bool) -> FlakeRef needs { World } fails { Fail } {
+    let name = ""
+    let r = typed_ref(mut vm, text, missing, mut name)?
+    if name != "" { fail vm.err(.Other, "unexpected fragment '$name' in flake reference '$text'", 0) }
+    r
+}
+
+// ---- references ----
+
+/// Reads a reference that somebody typed: `parseFlakeRefWithFragment`. Paths start at the working directory. With
+/// `missing` there does not have to be a `flake.nix`. What comes after `#` goes to `name`.
+priv fn typed_ref(mut vm: Vm, text: str, missing: bool, mut name: str) -> FlakeRef needs { World } fails { Fail } {
+    let base = vm.absolute(".")?
+    let warnings: Vec<str> = []
+    let done: Result<std.Map<str, RefAttr>, BadRef> = try {
+        .Ok(typed_url(mut vm, text, base, mut name, mut warnings)?)
+    } catch { e => .Err(e) }
+    for w in warnings { log_line(mut vm, "warning: $w") }
+    let attrs = match done {
+        .Ok(a) => a
+        .Err(e) => {
+            if !e.is_url { fail as_fail(mut vm, e) }
+            typed_path(mut vm, text, base, missing, mut name)?
+        }
+    }
+    let dir = input_text(mut vm, attrs, "dir")? ?? ""
+    attrs.remove("dir")
+    FlakeRef { input: attrs, dir: dir }
+}
+
+/// A name such as `nixpkgs`, or a URL.
+priv fn typed_url(
+    mut vm: Vm, text: str, base: str, mut name: str, mut warnings: Vec<str>,
+) -> std.Map<str, RefAttr> fails { BadRef } {
+    if short_flake_ref(vm, text, mut name)? is .Some(attrs) { return attrs }
+    let url = nix_util.url.parse_url(text, true) catch { e => fail bad_ref_url(e.message(text)) }
+    if url.scheme == "path" || url.scheme == "git+file" {
+        let path = nix_util.url.url_path_to_path(url.path) catch { e => fail bad_ref_url(e.message(text)) }
+        if !path.starts_with("/") { url.path = nix_util.url.path_to_url_path(canon_path(mut vm, base, path)) }
+    }
+    warn_url(mut warnings, text)
+    flake_ref_of(vm, url, true, mut name, mut warnings)?
+}
+
+/// A path. In a Git repository it means the repository and a directory in it.
+priv fn typed_path(
+    mut vm: Vm, text: str, base: str, missing: bool, mut name: str,
+) -> std.Map<str, RefAttr> needs { World } fails { Fail } {
+    let warnings: Vec<str> = []
+    let parts: Result<(str, std.Map<str, str>), BadRef> = try {
+        .Ok(path_and_query(text, mut name, mut warnings)?)
+    } catch { e => .Err(e) }
+    for w in warnings { log_line(mut vm, "warning: $w") }
+    let (path, query) = match parts {
+        .Ok(p) => p
+        .Err(e) => fail as_fail(mut vm, e)
+    }
+    let dir = flake_dir_above(mut vm, if path.starts_with("/") { path } else { "$base/$path" }, missing)?
+    let scheme = "path"
+    let root = dir.clone()
+    let sub = ""
+    while root != "/" {
+        if is_there(vm, "$root/.git") {
+            scheme = "git+file"
+            break
+        }
+        let last = std.text.from_utf8_lossy(base_name(bytes_of(root)))
+        sub = if sub == "" { last } else { "$last/$sub" }
+        root = std.text.from_utf8_lossy(parent_dir(root))
+    }
+    if scheme == "path" {
+        root = dir
+    } else {
+        if sub != "" {
+            if query.contains("dir") { fail vm.err(.Other, "flake URL '$text' has an inconsistent 'dir' parameter", 0) }
+            query.insert("dir", sub)
+        }
+        if is_there(vm, "$root/.git/shallow") { query.insert("shallow", "1") }
+    }
+    let more: Vec<str> = []
+    let done: Result<std.Map<str, RefAttr>, BadRef> = try {
+        .Ok(flake_ref_of(vm, url_of_path(scheme, root, query), true, mut "", mut more)?)
+    } catch { e => .Err(e) }
+    for w in more { log_line(mut vm, "warning: $w") }
+    match done {
+        .Ok(attrs) => attrs
+        .Err(e) => fail as_fail(mut vm, e)
+    }
+}
+
+/// The directory with the `flake.nix` for a path: the path, or the next directory above. With `missing` it is always
+/// the path. Links lead to where they go.
+priv fn flake_dir_above(mut vm: Vm, path: str, missing: bool) -> str needs { World } fails { Fail } {
+    let dir = without_any_links(mut vm, path)?
+    let st = typed_stat(mut vm, dir)?
+    if st.kind != .Dir {
+        if !dir.ends_with("/flake.nix") { fail vm.err(.Other, "path \"$dir\" is not a flake (because it's not a directory)", 0) }
+        let file = dir.clone()
+        dir = std.text.from_utf8_lossy(parent_dir(file))
+        let hint = "should point at the directory containing the 'flake.nix' file, not the file itself. Pretending that you meant"
+        log_line(mut vm, "warning: Path \"$file\" $hint \"$dir\"")
+    }
+    if missing || is_there(vm, "$dir/flake.nix") { return dir }
+    log_line(mut vm, "path \"$dir\" does not contain a 'flake.nix', searching up")
+    while dir != "/" {
+        if is_there(vm, "$dir/flake.nix") { return dir }
+        if is_there(vm, "$dir/.git") {
+            fail vm.err(.Other, "path \"$dir\" is not part of a flake (neither it nor its parent directories contain a 'flake.nix' file)", 0)
+        }
+        if typed_stat(mut vm, dir)?.dev != st.dev {
+            fail vm.err(.Other, "unable to find a flake before encountering filesystem boundary at \"$dir\"", 0)
+        }
+        dir = std.text.from_utf8_lossy(parent_dir(dir))
+    }
+    fail vm.err(.Other, "could not find a flake.nix file", 0)
+}
+
+/// `path` without links, `.` and `..`: `canonPath`. What is not there stays as it is. Unlike with `resolved` it does
+/// not matter what the evaluation may read.
+priv fn without_any_links(mut vm: Vm, path: str) -> str needs { World } fails { Fail } {
+    // The names that are still to come, the last one first.
+    let todo = path.split("/")
+    todo.reverse()
+    let out = ""
+    let links: u64 = 0
+    while !todo.is_empty() {
+        let name = todo.pop() ?? ""
+        if name == "" || name == "." { continue }
+        if name == ".." {
+            out = out[0..std.bytes.rfind_byte(out, '/') ?? 0].clone()
+            continue
+        }
+        let link: Option<str> = try { .Some(std.sys.Fs.read_link("$out/$name")?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(target) = link else {
+            out = "$out/$name"
+            continue
+        }
+        links += 1
+        if links == 1024 {
+            let rest = ""
+            while !todo.is_empty() { rest.push("/${todo.pop() ?? ""}") }
+            fail vm.err(.Other, "infinite symlink recursion in path '$rest'", 0)
+        }
+        if target.starts_with("/") { out = "" }
+        let more = target.split("/")
+        more.reverse()
+        todo.append_move(more)
+    }
+    if out == "" { "/" } else { out }
+}
+
+/// What is at a path that somebody typed. It does not matter what the evaluation may read.
+priv fn typed_stat(mut vm: Vm, path: str) -> std.sys.Stat needs { World } fails { Fail } {
+    std.sys.Fs.stat(path) catch { e => fail vm.err(.Other, "getting status of \"$path\": ${e.kind.message()}", 0) }
+}

@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/store.blood`. The expected results come from Nix 2.35.6.
 
 test "vm store: paths of files written by the evaluation" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"builtins.toFile "a" "x""#, r#""/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a""#),
             (r#"builtins.toFile "a" """#, r#""/nix/store/rjpa7kdyl9a1irk0c5q47h80g8sam5p8-a""#),
@@ -32,7 +32,7 @@ test "vm store: paths of files written by the evaluation" {
 }
 
 test "vm store: contexts" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"builtins.getContext "a""#, r#"{ }"#),
             (
@@ -94,7 +94,7 @@ test "vm store: contexts" {
 }
 
 test "vm store: placeholders" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"builtins.placeholder "out""#, r#""/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9""#),
             (r#"builtins.placeholder "dev""#, r#""/02qcpld1y6xhs5gz9bchpxaw0xdhmsp5dv88lh25r2ss44kh8dxz""#),

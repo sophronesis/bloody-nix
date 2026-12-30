@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/scope.blood`. The expected results come from Nix 2.35.6.
 
 test "vm scope: names are looked up from the inside out" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("let a = 1; in let a = 2; in a", "2"),
             (r#"let a = 1; in with { a = 2; }; a"#, "1"),
@@ -31,7 +31,7 @@ test "vm scope: names are looked up from the inside out" {
 }
 
 test "vm scope: unknown names" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("a", "error: undefined variable 'a'"),
             ("let b = 1; in a", "error: undefined variable 'a'"),
@@ -50,7 +50,7 @@ test "vm scope: unknown names" {
 }
 
 test "vm scope: special names" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("let __add = a: b: a; in 1 + 2", "3"),
             ("let __sub = a: b: 42; in 5 - 3", "42"),

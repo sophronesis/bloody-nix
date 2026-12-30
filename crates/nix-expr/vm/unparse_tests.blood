@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/unparse.blood`. The expected results come from Nix 2.35.6.
 
 test "vm unparse: everything" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong_parse([
             (r#"{ a, b, c, d, e, f }: 1"#, r#"({ a, b, c, d, e, f }: 1)"#),
             (r#"{ a, b, c, d, e, f }: 1.5"#, r#"({ a, b, c, d, e, f }: 1.5)"#),

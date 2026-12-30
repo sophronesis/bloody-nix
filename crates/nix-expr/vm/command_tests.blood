@@ -1,0 +1,287 @@
+namespace nix_expr.vm
+
+// Tests for `vm/command.blood`. The expected results come from Nix 2.35.6.
+
+test "vm command: names of outputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            (
+                "out/flake.nix",
+                r#"{
+  outputs = { self }: {
+    packages.x86_64-linux = {
+      default = derivation { name = "def"; system = "x86_64-linux"; builder = "b"; };
+      both = "from packages"; "a.b" = "dotted"; near1 = 1; set.inner = 3;
+    };
+    legacyPackages.x86_64-linux = { both = "from legacy"; leg = "legacy"; };
+    both = "top"; top = "top"; "with space" = 1; near2 = 1;
+    vals = { int = 1; s = "a\n"; p = ./flake.nix; l = [ 1 [ ] { } { } ]; f = x: x; g = { a, b ? 1 }: a; prim = builtins.map; papp = builtins.map 1; bad = throw "no"; deep.er = null; };
+    list = [ 1 { x = 3; } ]; lazy = throw "never"; inf = let x = x; in x; cyc = let a = { b = a; }; in a; twice = let a = { q = 1; }; in [ a a ];
+    sys = builtins.currentSystem or "none"; outside = builtins.pathExists "/etc";
+  };
+}
+"#,
+            ),
+            ("none/flake.nix", r#"{ outputs = { self }: { v = 1; }; }"#),
+            ("old/flake.nix", r#"{ outputs = { self }: { defaultPackage.x86_64-linux = "old"; }; }"#),
+            ("fails/flake.nix", r#"{ outputs = { self }: { packages = throw "packages fail"; v = 1; }; }"#),
+            ("types/flake.nix", r#"{ outputs = { self }: { packages = 1 + { }; legacyPackages = 1; v = 1; }; }"#),
+        ], [
+            (r#"$ path:DIR/out#"#, "«derivation /nix/store/hjbg3qpf0hb1yz6m2ih4j4iis1dg1hv6-def.drv»"),
+            (r#"$ path:DIR/out#default.name"#, r#""def""#),
+            (r#"$ path:DIR/out#both"#, r#""from packages""#),
+            (r#"$ path:DIR/out#.both"#, r#""top""#),
+            (r#"$ path:DIR/out#leg"#, r#""legacy""#),
+            (r#"$ path:DIR/out#top"#, r#""top""#),
+            (r#"$ path:DIR/out#.leg"#, "error: flake 'path:DIR/out' does not provide attribute 'leg'"),
+            (
+                r#"$ path:DIR/out#a.b"#,
+                "error: flake 'path:DIR/out' does not provide attribute 'packages.x86_64-linux.a.b', 'legacyPackages.x86_64-linux.a.b' or 'a.b'",
+            ),
+            (r#"$ path:DIR/out#"a.b""#, r#""dotted""#),
+            (r#"$ path:DIR/out#with%20space"#, "1"),
+            (r#"$ path:DIR/out#set.inner"#, "3"),
+            (
+                r#"$ path:DIR/out#vals"#,
+                r#"{ bad = «error: no»; deep = { er = null; }; f = «lambda f @ /nix/store/sqbfj3w14ihy0qqqn58qfqpjmm6dz3fl-source/flake.nix:9:78»; g = «lambda g @ /nix/store/sqbfj3w14ihy0qqqn58qfqpjmm6dz3fl-source/flake.nix:9:88»; int = 1; l = [ 1 [ ] { } «repeated» ]; p = /nix/store/sqbfj3w14ihy0qqqn58qfqpjmm6dz3fl-source/flake.nix; papp = «partially applied primop map»; prim = «primop map»; s = "a\n"; }"#,
+            ),
+            (
+                r#"$ path:DIR/out#list.1.x"#,
+                "error: flake 'path:DIR/out' does not provide attribute 'packages.x86_64-linux.list.1.x', 'legacyPackages.x86_64-linux.list.1.x' or 'list.1.x'",
+            ),
+            (
+                r#"$ path:DIR/out#list.2"#,
+                "error: flake 'path:DIR/out' does not provide attribute 'packages.x86_64-linux.list.2', 'legacyPackages.x86_64-linux.list.2' or 'list.2'",
+            ),
+            (r#"$ path:DIR/out#lazy"#, "error: never"),
+            (r#"$ path:DIR/out#inf"#, "error: infinite recursion encountered"),
+            (r#"$ path:DIR/out#cyc"#, r#"{ b = «repeated»; }"#),
+            (r#"$ path:DIR/out#twice"#, r#"[ { q = 1; } «repeated» ]"#),
+            (r#"$ path:DIR/out#sys"#, r#""none""#),
+            (r#"$ path:DIR/out#outside"#, "false"),
+            (
+                r#"$ path:DIR/out#near"#,
+                "error: flake 'path:DIR/out' does not provide attribute 'packages.x86_64-linux.near', 'legacyPackages.x86_64-linux.near' or 'near'",
+            ),
+            (
+                r#"$ path:DIR/out#top.x"#,
+                "error: flake 'path:DIR/out' does not provide attribute 'packages.x86_64-linux.top.x', 'legacyPackages.x86_64-linux.top.x' or 'top.x'",
+            ),
+            (
+                r#"$ path:DIR/out#vals.int.x"#,
+                "error: flake 'path:DIR/out' does not provide attribute 'packages.x86_64-linux.vals.int.x', 'legacyPackages.x86_64-linux.vals.int.x' or 'vals.int.x'",
+            ),
+            (
+                r#"$ path:DIR/out#."#,
+                r#"{ both = "top"; cyc = { b = «repeated»; }; inf = «error: infinite recursion encountered»; lazy = «error: never»; legacyPackages = { x86_64-linux = { both = "from legacy"; leg = "legacy"; }; }; list = [ 1 { x = 3; } ]; near2 = 1; outside = false; packages = { x86_64-linux = { "a.b" = "dotted"; both = "from packages"; default = «derivation /nix/store/hjbg3qpf0hb1yz6m2ih4j4iis1dg1hv6-def.drv»; near1 = 1; set = { inner = 3; }; }; }; sys = "none"; top = "top"; twice = [ { q = 1; } «repeated» ]; vals = { bad = «error: no»; deep = { er = null; }; f = «lambda f @ /nix/store/sqbfj3w14ihy0qqqn58qfqpjmm6dz3fl-source/flake.nix:9:78»; g = «lambda g @ /nix/store/sqbfj3w14ihy0qqqn58qfqpjmm6dz3fl-source/flake.nix:9:88»; int = 1; l = [ 1 [ ] { } «repeated» ]; p = /nix/store/sqbfj3w14ihy0qqqn58qfqpjmm6dz3fl-source/flake.nix; papp = «partially applied primop map»; prim = «primop map»; s = "a\n"; }; "with space" = 1; }"#,
+            ),
+            (
+                r#"$ path:DIR/out#a..b"#,
+                "error: flake 'path:DIR/out' does not provide attribute 'packages.x86_64-linux.a..b', 'legacyPackages.x86_64-linux.a..b' or 'a..b'",
+            ),
+            (
+                r#"$ path:DIR/out#"a"#,
+                r#"error: missing closing quote in selection path 'packages.x86_64-linux."a'"#,
+            ),
+            (
+                r#"$ path:DIR/none"#,
+                "error: flake 'path:DIR/none' does not provide attribute 'packages.x86_64-linux.default' or 'defaultPackage.x86_64-linux'",
+            ),
+            (r#"$ path:DIR/none#v"#, "1"),
+            (r#"$ path:DIR/old"#, r#""old""#),
+            (r#"$ path:DIR/fails#v"#, "error: packages fail"),
+            (r#"$ path:DIR/types#v"#, "error: cannot add a set to an integer"),
+            (r#"[pure-eval false] $ path:DIR/out#outside"#, "true"),
+        ])? == ""
+    }
+}
+
+test "vm command: which flake a reference means" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            ("a/flake.nix", r#"{ outputs = { self }: { v = "a"; d = builtins.readDir ./.; }; }"#),
+            ("a/in/deep/f", "x"),
+            ("a/in/flake.nix", r#"{ outputs = { self }: { v = "in"; }; }"#),
+            ("no/f", "x"),
+            ("l -> a", ""),
+            ("loop -> loop", ""),
+            (
+                "r.git",
+                r#"@1000 main
+flake.nix={ outputs = { self }: { v = self.rev; }; }
+@2000 side
+flake.nix={ outputs = { self }: { v = "side"; }; }"#,
+            ),
+            (
+                "named.json",
+                r#"{ "version": 2, "flakes": [ { "from": { "type": "indirect", "id": "n" }, "to": { "type": "path", "path": "DIR/a", "dir": "in" } } ] }"#,
+            ),
+        ], [
+            (r#"$ DIR/a#v"#, r#""a""#),
+            (r#"$ DIR/a/#v"#, r#""a""#),
+            (r#"$ DIR/a/in#v"#, r#""in""#),
+            (
+                r#"$ DIR/a/in/deep#v"#,
+                r#"path "DIR/a/in/deep" does not contain a 'flake.nix', searching up
+"in""#,
+            ),
+            (
+                r#"$ DIR/a/flake.nix#v"#,
+                r#"warning: Path "DIR/a/flake.nix" should point at the directory containing the 'flake.nix' file, not the file itself. Pretending that you meant "DIR/a"
+"a""#,
+            ),
+            (r#"$ DIR/l#v"#, r#""a""#),
+            (
+                r#"$ DIR/l/../no#v"#,
+                r#"path "DIR/no" does not contain a 'flake.nix', searching up
+error: could not find a flake.nix file"#,
+            ),
+            (
+                r#"$ DIR/no#v"#,
+                r#"path "DIR/no" does not contain a 'flake.nix', searching up
+error: could not find a flake.nix file"#,
+            ),
+            (r#"$ DIR/no/f#v"#, r#"error: path "DIR/no/f" is not a flake (because it's not a directory)"#),
+            (r#"$ DIR/nope#v"#, r#"error: getting status of "DIR/nope": No such file or directory"#),
+            (r#"$ DIR/loop#v"#, "error: infinite symlink recursion in path ''"),
+            (r#"$ path:DIR/a#v"#, r#""a""#),
+            (
+                r#"$ path:DIR/no#v"#,
+                "error: path '/nix/store/ry4hnpngighsqg1ad1dfmb9qks8ka4wl-source/flake.nix' does not exist",
+            ),
+            (r#"$ path:DIR/a?dir=in#v"#, r#""in""#),
+            (r#"$ DIR/a?dir=in#v"#, r#""in""#),
+            (r#"$ git+file://DIR/r.git#v"#, r#""f563d7160457d7b983509f63677bbe7ae975c27f""#),
+            (r#"$ git+file://DIR/r.git?ref=side#v"#, r#""side""#),
+            (r#"$ DIR/::#v"#, r#"error: getting status of "DIR/::": No such file or directory"#),
+            (r#"[flake-registry DIR/named.json] $ n#v"#, r#""in""#),
+            (
+                r#"[flake-registry DIR/named.json; use-registries false] $ n#v"#,
+                "error: 'flake:n' is an indirect flake reference, but registry lookups are not allowed",
+            ),
+            (r#"[flake-registry ] $ n#v"#, "error: cannot find flake 'flake:n' in the flake registries"),
+        ])? == ""
+    }
+}
+
+test "vm command: other flakes in the place of inputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            ("a/flake.nix", r#"{ outputs = { self }: { v = "a"; }; }"#),
+            ("b/flake.nix", r#"{ outputs = { self }: { v = "b"; }; }"#),
+            ("c/flake.nix", r#"{ outputs = { self, a }: { v = "c ${a.v}"; }; }"#),
+            ("d/f", "x"),
+            (
+                "r.json",
+                r#"{ "version": 2, "flakes": [ { "from": { "type": "indirect", "id": "a" }, "to": { "type": "path", "path": "DIR/a" } }, { "from": { "type": "indirect", "id": "b" }, "to": { "type": "path", "path": "DIR/b" } }, { "from": { "type": "indirect", "id": "c" }, "to": { "type": "path", "path": "DIR/c" } } ] }"#,
+            ),
+            ("m/flake.nix", r#"{ outputs = { self, a, c }: { v = [ a.v c.v ]; }; }"#),
+        ], [
+            (
+                r#"[flake-registry DIR/r.json] $ DIR/m#v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/m':
+• Added input 'a':
+    'path:DIR/a?lastModified=1000000000&narHash=sha256-nyPZx0CkD/loIUQWQq7Ndqv%2BSzUf/HwsNOWOdOd3MTU%3D' (2001-09-09)
+• Added input 'c':
+    'path:DIR/c?lastModified=1000000000&narHash=sha256-5IxP5TdkdXWqjMvX28dwRF/Sz%2BrRbpysRxGZGQES7ps%3D' (2001-09-09)
+• Added input 'c/a':
+    'path:DIR/a?lastModified=1000000000&narHash=sha256-nyPZx0CkD/loIUQWQq7Ndqv%2BSzUf/HwsNOWOdOd3MTU%3D' (2001-09-09)
+[ "a" "c a" ]"#,
+            ),
+            (
+                r#"[flake-registry DIR/r.json; --override-input a path:DIR/b] $ DIR/m#v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/m':
+• Added input 'a':
+    'path:DIR/b?lastModified=1000000000&narHash=sha256-JjRuU62nQgc0aSuSONagwSS5mSgtqFy9ciCgtfAlBK4%3D' (2001-09-09)
+• Added input 'c':
+    'path:DIR/c?lastModified=1000000000&narHash=sha256-5IxP5TdkdXWqjMvX28dwRF/Sz%2BrRbpysRxGZGQES7ps%3D' (2001-09-09)
+• Added input 'c/a':
+    'path:DIR/a?lastModified=1000000000&narHash=sha256-nyPZx0CkD/loIUQWQq7Ndqv%2BSzUf/HwsNOWOdOd3MTU%3D' (2001-09-09)
+[ "b" "c a" ]"#,
+            ),
+            (
+                r#"[flake-registry DIR/r.json; --override-input c/a DIR/b] $ DIR/m#v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/m':
+• Added input 'a':
+    'path:DIR/a?lastModified=1000000000&narHash=sha256-nyPZx0CkD/loIUQWQq7Ndqv%2BSzUf/HwsNOWOdOd3MTU%3D' (2001-09-09)
+• Added input 'c':
+    'path:DIR/c?lastModified=1000000000&narHash=sha256-5IxP5TdkdXWqjMvX28dwRF/Sz%2BrRbpysRxGZGQES7ps%3D' (2001-09-09)
+• Added input 'c/a':
+    'path:DIR/b?lastModified=1000000000&narHash=sha256-JjRuU62nQgc0aSuSONagwSS5mSgtqFy9ciCgtfAlBK4%3D' (2001-09-09)
+[ "a" "c b" ]"#,
+            ),
+            (
+                r#"[flake-registry DIR/r.json; --override-input nope path:DIR/b] $ DIR/m#v"#,
+                r#"warning: input '' has an override for a non-existent input 'nope'
+warning: the flag '--override-input nope path:DIR/b' does not match any input
+warning: not writing modified lock file of flake 'path:DIR/m':
+• Added input 'a':
+    'path:DIR/a?lastModified=1000000000&narHash=sha256-nyPZx0CkD/loIUQWQq7Ndqv%2BSzUf/HwsNOWOdOd3MTU%3D' (2001-09-09)
+• Added input 'c':
+    'path:DIR/c?lastModified=1000000000&narHash=sha256-5IxP5TdkdXWqjMvX28dwRF/Sz%2BrRbpysRxGZGQES7ps%3D' (2001-09-09)
+• Added input 'c/a':
+    'path:DIR/a?lastModified=1000000000&narHash=sha256-nyPZx0CkD/loIUQWQq7Ndqv%2BSzUf/HwsNOWOdOd3MTU%3D' (2001-09-09)
+[ "a" "c a" ]"#,
+            ),
+            (
+                r#"[flake-registry DIR/r.json; --override-input a path:DIR/d] $ DIR/m#v"#,
+                "error: path '/nix/store/ry4hnpngighsqg1ad1dfmb9qks8ka4wl-source/flake.nix' does not exist",
+            ),
+            (
+                r#"[flake-registry DIR/r.json; --override-input a path:DIR/b#x] $ DIR/m#v"#,
+                "error: unexpected fragment 'x' in flake reference 'path:DIR/b#x'",
+            ),
+            (r#"[flake-registry ; --override-flake x path:DIR/b] $ x#v"#, r#""b""#),
+            (
+                r#"[flake-registry ; --override-flake x DIR/nope] $ x#v"#,
+                r#"error: getting status of "DIR/nope": No such file or directory"#,
+            ),
+        ])? == ""
+    }
+}
+
+test "vm command: the settings of a flake" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            (
+                "s/flake.nix",
+                r#"{ nixConfig = { sandbox = false; bash-prompt = "x"; extra-experimental-features = [ "pipe-operators" ]; }; outputs = { self }: { v = 1; w = import ./w.nix; }; }"#,
+            ),
+            ("s/w.nix", "1 |> (x: x + 1)"),
+            (
+                "r/flake.nix",
+                r#"{ nixConfig.flake-registry = "DIR/r.json"; inputs.n.url = "n"; outputs = { self, n }: { v = n.v; }; }"#,
+            ),
+            ("n/flake.nix", r#"{ outputs = { self }: { v = "n"; }; }"#),
+            (
+                "r.json",
+                r#"{ "version": 2, "flakes": [ { "from": { "type": "indirect", "id": "n" }, "to": { "type": "path", "path": "DIR/n" } } ] }"#,
+            ),
+        ], [
+            (
+                r#"$ path:DIR/s#v"#,
+                r#"warning: ignoring untrusted flake configuration setting 'extra-experimental-features'.
+Pass '--accept-flake-config' to trust it
+warning: ignoring untrusted flake configuration setting 'sandbox'.
+Pass '--accept-flake-config' to trust it
+1"#,
+            ),
+            (
+                r#"$ path:DIR/s#w"#,
+                r#"warning: ignoring untrusted flake configuration setting 'extra-experimental-features'.
+Pass '--accept-flake-config' to trust it
+warning: ignoring untrusted flake configuration setting 'sandbox'.
+Pass '--accept-flake-config' to trust it
+error: experimental Nix feature 'pipe-operators' is disabled; add '--extra-experimental-features pipe-operators' to enable it"#,
+            ),
+            (r#"[accept-flake-config true] $ path:DIR/s#w"#, "2"),
+            (
+                r#"$ path:DIR/r#v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/r':
+• Added input 'n':
+    'path:DIR/n?lastModified=1000000000&narHash=sha256-2bJUx%2BJ3N8rS7CNTlgfpbMe5wpPNsxGhKjjV7THgdmo%3D' (2001-09-09)
+"n""#,
+            ),
+        ])? == ""
+    }
+}

@@ -1,0 +1,140 @@
+namespace nix_expr.vm
+
+// Tests for `vm/downloads.blood`. The expected results come from Nix 2.35.6.
+
+test "vm downloads: files and archives, with a hash and without" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            (
+                "f",
+                r#"text
+"#,
+            ),
+            (
+                "a.tar",
+                r#"@1000000000
+top/f=text
+@1000000100
+top/d/g=deep
+*top/run=#!x
+top/l -> f"#,
+            ),
+            (
+                "flat.tar",
+                r#"f=1
+g=2"#,
+            ),
+            ("notar.tar.txt", "no archive"),
+        ], [
+            (r#"builtins.readFile (builtins.fetchurl "WEB/f")"#, r#""text\n""#),
+            (
+                r#"builtins.fetchurl { url = "WEB/f"; name = "n"; }"#,
+                r#""/nix/store/2nfz1d68qgicwrhvibh377g78s04k7a4-n""#,
+            ),
+            (
+                r#"builtins.fetchurl { url = "WEB/f"; sha256 = "0000000000000000000000000000000000000000000000000000"; }"#,
+                r#"error: hash mismatch in file downloaded from 'WEB/f':
+  specified: sha256:0000000000000000000000000000000000000000000000000000
+  got:       sha256:0cz729xf10lrw014jj2hlbxalgdpahxbg61gdg51jnryx8dqxrmr"#,
+            ),
+            (
+                r#"builtins.fetchurl { url = "WEB/f"; sha256 = "0cz729xf10lrw014jj2hlbxalgdpahxbg61gdg51jnryx8dqxrmr"; }"#,
+                r#""/nix/store/lppkakhll2hf5zmid0x1iwpy5m1a2p5c-f""#,
+            ),
+            (
+                r#"builtins.fetchurl "WEB/a b""#,
+                "error: invalid store path name when fetching URL 'WEB/a b': name 'a b' contains illegal character ' '. Please pass an attribute set with 'url' and 'name' attributes to 'fetchurl',  so that it can create a valid store path.",
+            ),
+            (r#"builtins.fetchurl { url = "WEB/f"; foo = 1; }"#, "error: unsupported argument 'foo' to 'fetchurl'"),
+            (r#"builtins.fetchurl { }"#, "error: 'url' argument required"),
+            (r#"builtins.fetchTarball "WEB/a.tar""#, r#""/nix/store/7j4nvhjp3cqvs8jcxgi4klyjjjn37fyr-source""#),
+            (
+                r#"builtins.readDir (builtins.fetchTarball "WEB/a.tar")"#,
+                r#"{ d = "directory"; f = "regular"; l = "symlink"; run = "regular"; }"#,
+            ),
+            (r#"builtins.readDir (builtins.fetchTarball "WEB/flat.tar")"#, r#"{ f = "regular"; g = "regular"; }"#),
+            (
+                r#"builtins.fetchTarball { url = "WEB/a.tar"; sha256 = "0000000000000000000000000000000000000000000000000000"; }"#,
+                "error: NAR hash mismatch in input 'WEB/a.tar?narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D', expected 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' but got 'sha256-xrbV5xRcz2ZgxQZcYUvqfLNQkP/FA17Q8kzRrySULB4='",
+            ),
+            (
+                r#"builtins.fetchTarball { url = "WEB/a.tar"; name = "x"; }"#,
+                r#""/nix/store/hh47x0rwz8577kk58y7fwyfyv88mal51-x""#,
+            ),
+            (
+                r#"builtins.fetchTarball "file://DIR/a.tar""#,
+                r#""/nix/store/7j4nvhjp3cqvs8jcxgi4klyjjjn37fyr-source""#,
+            ),
+            (r#"builtins.fetchTarball "file://DIR/nope.tar""#, r#"error: tarball "DIR/nope.tar" does not exist."#),
+            (
+                r#"builtins.fetchTree "WEB/a.tar""#,
+                r#"{ lastModified = 1000000100; lastModifiedDate = "20010909014820"; narHash = "sha256-xrbV5xRcz2ZgxQZcYUvqfLNQkP/FA17Q8kzRrySULB4="; outPath = "/nix/store/7j4nvhjp3cqvs8jcxgi4klyjjjn37fyr-source"; }"#,
+            ),
+            (
+                r#"builtins.fetchTree { type = "tarball"; url = "WEB/a.tar"; }"#,
+                r#"{ lastModified = 1000000100; lastModifiedDate = "20010909014820"; narHash = "sha256-xrbV5xRcz2ZgxQZcYUvqfLNQkP/FA17Q8kzRrySULB4="; outPath = "/nix/store/7j4nvhjp3cqvs8jcxgi4klyjjjn37fyr-source"; }"#,
+            ),
+            (
+                r#"builtins.fetchTree { type = "file"; url = "WEB/f"; }"#,
+                r#"{ narHash = "sha256-1p1dAqqQ3yUR3UiA23QubW4ePc+6z/oB9/49zBrZy7M="; outPath = "/nix/store/yz4p12x9npavmph77cav1m8qq88n7s4c-source"; }"#,
+            ),
+            (
+                r#"builtins.fetchTree { type = "file"; url = "WEB/f"; narHash = "sha256-1p1dAqqQ3yUR3UiA23QubW4ePc+6z/oB9/49zBrZy7M="; }"#,
+                r#"{ narHash = "sha256-1p1dAqqQ3yUR3UiA23QubW4ePc+6z/oB9/49zBrZy7M="; outPath = "/nix/store/yz4p12x9npavmph77cav1m8qq88n7s4c-source"; }"#,
+            ),
+            (r#"builtins.readFile ((builtins.fetchTree "WEB/a.tar") + "/f")"#, r#""text""#),
+            (
+                r#"(import <nix/fetchurl.nix> { url = "WEB/f"; hash = "sha256-1p1dAqqQ3yUR3UiA23QubW4ePc+6z/oB9/49zBrZy7M="; }).outPath"#,
+                r#""/nix/store/3mw641azrwj65h0yv1wnl3m0im2gwg2h-f""#,
+            ),
+            (
+                r#"[pure-eval true] builtins.fetchurl "WEB/f""#,
+                "error: in pure evaluation mode, 'fetchurl' requires a 'sha256' argument",
+            ),
+            (
+                r#"[pure-eval true] builtins.fetchTarball "WEB/a.tar""#,
+                "error: in pure evaluation mode, 'fetchTarball' requires a 'sha256' argument",
+            ),
+            (
+                r#"[pure-eval true] builtins.readFile (builtins.fetchurl { url = "WEB/f"; sha256 = "0cz729xf10lrw014jj2hlbxalgdpahxbg61gdg51jnryx8dqxrmr"; })"#,
+                r#""text\n""#,
+            ),
+            (
+                r#"[restrict-eval true] builtins.fetchurl "WEB/f""#,
+                "error: access to URI 'WEB/f' is forbidden in restricted mode",
+            ),
+            (
+                r#"[restrict-eval true; allowed-uris WEB/] builtins.readFile (builtins.fetchurl "WEB/f")"#,
+                r#""text\n""#,
+            ),
+        ])? == ""
+    }
+}
+
+test "vm downloads: what was downloaded is still there" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            (
+                "f",
+                r#"text
+"#,
+            ),
+            (
+                "a.tar",
+                r#"@1000000000
+top/f=text
+@1000000100
+top/d/g=deep
+*top/run=#!x
+top/l -> f"#,
+            ),
+        ], [
+            (r#"builtins.readFile (builtins.fetchurl "WEB/f")"#, r#""text\n""#),
+            (r#"> builtins.readFile (builtins.fetchurl "WEB/f")"#, r#""text\n""#),
+            (r#"> [tarball-ttl 0] builtins.readFile (builtins.fetchurl "WEB/f")"#, r#""text\n""#),
+            (r#"(builtins.fetchTree "WEB/a.tar").lastModified"#, "1000000100"),
+            (r#"> (builtins.fetchTree "WEB/a.tar").lastModified"#, "1000000100"),
+            (r#"> [tarball-ttl 0] (builtins.fetchTree "WEB/a.tar").lastModified"#, "1000000100"),
+        ])? == ""
+    }
+}

@@ -1,0 +1,336 @@
+namespace bloody_nix_eval
+
+// How this program reaches other machines: with the programs `curl` and `git`. Nix uses the library
+// of curl and the program `git`, so what is allowed, proxies and certificates work as they do there.
+// Nothing in here has to know how encryption works.
+
+/// Nix's settings for downloads.
+struct RemoteSettings {
+    /// What this program calls itself.
+    agent: str
+    /// `connect-timeout` and `stalled-download-timeout`, in seconds. 0 is no limit for the first.
+    connect_timeout: u64
+    stalled_timeout: u64
+    /// `filetransfer-retry-attempts`: how often to try.
+    attempts: u64
+    /// `filetransfer-retry-delay`, `filetransfer-retry-delay-rate-limited` and
+    /// `filetransfer-retry-max-delay`, in milliseconds.
+    delay: u64
+    busy_delay: u64
+    max_delay: u64
+    /// `filetransfer-retry-jitter`: whether the time between two attempts is random.
+    jitter: bool
+    /// `download-speed`, in kilobytes per second. 0 is no limit.
+    speed: u64
+    http2: bool
+    /// `netrc-file`: passwords by host.
+    netrc: str
+    /// `ssl-cert-file`: whom to trust, or nothing for what curl does on its own.
+    certificates: str
+}
+
+impl std.Default for RemoteSettings {
+    fn default() -> RemoteSettings {
+        RemoteSettings {
+            agent: "bloody-nix", connect_timeout: 15, stalled_timeout: 300, attempts: 5, delay: 100, busy_delay: 5000,
+            max_delay: 60_000, jitter: true, speed: 0, http2: true, netrc: "", certificates: "",
+        }
+    }
+}
+
+layer Programs(move settings: RemoteSettings): nix_fetchers.remote.Remote
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+{
+    fn available() -> bool { true }
+    fn download(request: nix_fetchers.remote.Request) -> nix_fetchers.remote.Reply { download(settings, request) }
+    fn git(args: Vec<str>) -> nix_fetchers.remote.GitReply { run_git(args) }
+    fn say(text: [u8]) -> bool { try { std.sys.Stdio.write_err_bytes(text)?; true } catch { std.sys.IoError { .. } => false } }
+}
+
+// ---- downloads ----
+
+/// What curl reports about one attempt.
+@derive(Default)
+priv struct Attempt {
+    /// The status of the last answer, or 0 without one or for something else than HTTP.
+    status: u64
+    /// What curl ended with, 0 is good.
+    code: u64
+    message: str
+    etag: str
+    immutable_url: str
+    /// How many milliseconds the server wants us to wait before the next attempt.
+    wait: u64
+}
+
+/// Downloads a file, with as many attempts as the settings allow.
+priv fn download(
+    settings: RemoteSettings, request: nix_fetchers.remote.Request,
+) -> nix_fetchers.remote.Reply needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if request.notice != "" { std.sys.Stdio.eprintln(request.notice) }
+    let n: u64 = 1
+    loop {
+        let got = run_curl(settings, request) catch { e => {
+            let why = "executing '${e.path}': ${e.kind.message()}"
+            return nix_fetchers.remote.Reply { error: failure(request.url, why), ..nix_fetchers.remote.Reply.default() }
+        } }
+        if got.code == 0 && is_good(got.status) {
+            // GitHub sends the whole file although it knows that it is the same.
+            let same = request.etag != "" && (got.status == 304 || got.etag == request.etag)
+            if same { drop_file(request.file) }
+            let etag = if same && got.etag == "" { request.etag.clone() } else { got.etag.clone() }
+            return nix_fetchers.remote.Reply { error: "", unchanged: same, etag: etag, immutable_url: got.immutable_url.clone() }
+        }
+        let error = attempt_error(request, got)
+        if n >= settings.attempts || !can_change(got) {
+            drop_file(request.file)
+            return nix_fetchers.remote.Reply { error: error, ..nix_fetchers.remote.Reply.default() }
+        }
+        let ms = pause(settings, got, n, std.sys.Clock.now())
+        std.sys.Stdio.eprintln("warning: $error; retrying in $ms ms (attempt $n/${settings.attempts})")
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        n += 1
+    }
+}
+
+/// Whether the status of an answer means that the file is there. 0 is for what is not HTTP.
+priv fn is_good(status: u64) -> bool {
+    match status { 0 | 200 | 201 | 204 | 206 | 304 => true, _ => false }
+}
+
+/// Deletes a file. One that stays is in nobody's way.
+priv fn drop_file(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn failure(url: str, why: str) -> str { "unable to download '${without_password(url)}': $why" }
+
+/// A URL as it can be shown, exactly as it was written except for a name and a password in it.
+priv fn without_password(url: str) -> str {
+    let start = std.bytes.find(url, 0, url.len(), "://") + 3
+    if start > url.len() { return url.clone() }
+    let end = start
+    while end < url.len() {
+        match url.byte(end) { '/' | '?' | '#' => { break }, _ => { end += 1 } }
+    }
+    let user = std.bytes.rfind_byte(url[start..end], '@') ?? return url.clone()
+    "${url[..start]}${url[start + user + 1..]}"
+}
+
+/// What was wrong with an attempt, with the answer of the server if somebody could want to read it.
+priv fn attempt_error(request: nix_fetchers.remote.Request, got: Attempt) -> str needs { std.sys.Fs } {
+    let why = if got.status == 0 {
+        "${curl_error(got.code)} (${got.code}) ${got.message}"
+    } else {
+        "HTTP error ${got.status}${if got.code == 0 { "" } else { " (curl error: ${curl_error(got.code)})" }}"
+    }
+    let out = failure(request.url, why)
+    if is_good(got.status) { return out }
+    let body = std.sys.Fs.read_regular_bounded(request.file, 1 << 20) catch { std.sys.IoError { .. } => return out }
+    if body.is_empty() { return out }
+    let text = std.text.from_utf8_lossy(body)
+    if body.len() >= 1024 && !text.contains("<html>") { return out }
+    "$out\n\nresponse body:\n\n${nix_util.util.chomp(text)}"
+}
+
+/// Whether another attempt can have another outcome.
+priv fn can_change(got: Attempt) -> bool {
+    match got.status {
+        408 | 429 => {}
+        501 | 505 | 511 => return false
+        s if s >= 400 && s < 500 => return false
+        _ => {}
+    }
+    // A bad URL, something that this curl cannot do, a missing file, too many redirects, ...
+    match got.code {
+        1 | 2 | 3 | 4 | 9 | 23 | 37 | 41 | 42 | 43 | 45 | 47 | 48 | 61 | 77 => false
+        _ => true
+    }
+}
+
+/// How many milliseconds to wait after attempt `n`: twice as long every time.
+priv fn pause(settings: RemoteSettings, got: Attempt, n: u64, dice: u64) -> u64 {
+    let base = if got.status == 429 || got.status == 503 { settings.busy_delay } else { settings.delay }
+    let backoff = std.num.min(base << std.num.min(n - 1, 31), settings.max_delay)
+    if !settings.jitter { return std.num.max(got.wait, backoff) }
+    got.wait + dice % (backoff + 1)
+}
+
+/// Lets curl do its work once. Everything that it has to know goes through a pipe, because other
+/// users of this machine can see the arguments of a program.
+priv fn run_curl(
+    settings: RemoteSettings, request: nix_fetchers.remote.Request,
+) -> Attempt needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let head = "${request.file}.head"
+    let cmd = std.sys.command("curl")
+    // Without `-q`, `~/.curlrc` could change anything.
+    for a in ["-q", "--config", "-"] { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+    }) catch { e => fail std.sys.IoError { path: "curl", kind: e.kind } }
+    // If curl does not read it, it says why.
+    let _ = try { child.write_all(std.bytes.of_str(curl_config(settings, request, head)))?; true } catch { std.sys.IoError { .. } => false }
+    let done = std.sys.IoChild.close(move child)?
+    let out = Attempt { code: if done.status is .Code { code } { code.to_u64() } else { 2 }, ..Attempt.default() }
+    let lines = done.stdout.split("\n")
+    if lines.len() < 3 {
+        // It did not even start.
+        if out.code == 0 { out.code = 2 }
+        out.message = nix_util.util.chomp(done.stderr)
+        drop_file(head)
+        return out
+    }
+    // Older ones have it in capitals.
+    let scheme = std.text.ascii_lower_str(lines[1])
+    if scheme == "http" || scheme == "https" { out.status = std.text.parse_u64(lines[0]) ?? 0 }
+    out.message = nix_util.util.chomp(std.text.join(lines[2..lines.len()].to_vec(), "\n"))
+    let answers = std.sys.Fs.read_regular_bounded(head, 1 << 20) catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    read_head(mut out, std.text.from_utf8_lossy(answers), std.sys.Clock.wall().ns / 1_000_000_000)
+    drop_file(head)
+    out
+}
+
+/// A value in a configuration file of curl.
+priv fn quoted(s: str) -> str {
+    let out = s.clone()
+    for (c, escape) in [("\\", "\\\\"), ("\"", "\\\""), ("\n", "\\n"), ("\r", "\\r"), ("\t", "\\t")] {
+        out = std.text.replace(out, c, escape)
+    }
+    "\"$out\""
+}
+
+priv fn put(mut config: str, name: str, value: str) { config.push("$name = ${quoted(value)}\n") }
+
+/// The options for curl, as Nix sets them for its library.
+priv fn curl_config(settings: RemoteSettings, request: nix_fetchers.remote.Request, head: str) -> str needs { std.sys.Fs } {
+    let out = """
+        silent
+        globoff
+        location
+        compressed
+        max-redirs = 10
+        keepalive-time = 30
+        speed-limit = 1
+        speed-time = ${settings.stalled_timeout}
+        write-out = "%{http_code}\\n%{scheme}\\n%{errormsg}\\n"
+
+        """
+    put(mut out, "url", request.url)
+    put(mut out, "output", request.file)
+    put(mut out, "dump-header", head)
+    put(mut out, "user-agent", settings.agent)
+    if request.etag != "" { put(mut out, "header", "If-None-Match: ${request.etag}") }
+    for h in request.headers { put(mut out, "header", h) }
+    if settings.connect_timeout != 0 { out.push("connect-timeout = ${settings.connect_timeout}\n") }
+    if settings.speed != 0 { out.push("limit-rate = ${settings.speed}K\n") }
+    if !settings.http2 { out.push("http1.1\n") }
+    if settings.certificates != "" { put(mut out, "cacert", settings.certificates) }
+    if settings.netrc != "" && (std.sys.Fs.exists(settings.netrc) ?? false) {
+        out.push("netrc-optional\n")
+        put(mut out, "netrc-file", settings.netrc)
+    }
+    out
+}
+
+/// Takes in what the heads of the answers say. There is one for every redirect.
+priv fn read_head(mut a: Attempt, text: str, now: i64) {
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if std.text.ascii_lower_str(line).starts_with("http/") {
+            a.etag = ""
+            a.wait = 0
+            continue
+        }
+        let cut = std.bytes.find_byte(line, 0, line.len(), ':')
+        if cut == line.len() { continue }
+        let value = line[cut + 1..line.len()].trim()
+        match std.text.ascii_lower_str(line[0..cut].trim()) {
+            "etag" => a.etag = value
+            "link" | "x-amz-meta-link" => if immutable_link(value) is .Some(url) { a.immutable_url = url }
+            "retry-after" => a.wait = wait_time(value, now)
+            _ => {}
+        }
+    }
+}
+
+/// The URL in `<URL>; rel="immutable"`.
+priv fn immutable_link(value: str) -> Option<str> {
+    let end = "; rel=\"immutable\""
+    if !value.starts_with("<") || !std.text.ascii_lower_str(value).ends_with(">$end") { return .None }
+    let url = value[1..value.len() - end.len() - 1].clone()
+    if url.contains(">") { .None } else { .Some(url) }
+}
+
+/// How many milliseconds a `Retry-After` stands for: it is a number of seconds or a date.
+priv fn wait_time(value: str, now: i64) -> u64 {
+    let seconds = std.text.parse_u64(value) ?? u64.MAX
+    if seconds != u64.MAX { return std.num.min(seconds, 86_400) * 1000 }
+    // Such as `Wed, 30 Dec 2026 18:00:00 GMT`.
+    let parts = value.split(" ")
+    if parts.len() != 6 || parts[2].len() != 3 { return 0 }
+    let month = ("JanFebMarAprMayJunJulAugSepOctNovDec".find(parts[2]) ?? 0) / 3 + 1
+    let date = "${parts[3]}-${if month < 10 { "0" } else { "" }}$month-${parts[1]}T${parts[4]}Z"
+    let time = std.time.parse_rfc3339(date) catch { std.Malformed { .. } => return 0 }
+    std.num.clamp(time.ns / 1_000_000_000 - now, 0, 86_400).to_u64() * 1000
+}
+
+/// What the library of curl calls its errors: `curl_easy_strerror`.
+priv fn curl_error(code: u64) -> str {
+    match code {
+        1 => "Unsupported protocol"
+        2 => "Failed initialization"
+        3 => "URL using bad/illegal format or missing URL"
+        4 => "A requested feature, protocol or option was not found built-in in this libcurl due to a build-time decision."
+        5 => "Could not resolve proxy name"
+        6 => "Could not resolve hostname"
+        7 => "Could not connect to server"
+        8 => "Weird server reply"
+        9 => "Access denied to remote resource"
+        16 => "Error in the HTTP2 framing layer"
+        18 => "Transferred a partial file"
+        22 => "HTTP response code said error"
+        23 => "Failed writing received data to disk/application"
+        26 => "Failed to open/read local data from file/application"
+        27 => "Out of memory"
+        28 => "Timeout was reached"
+        35 => "SSL connect error"
+        37 => "Could not read a file:// file"
+        43 => "A libcurl function was given a bad argument"
+        45 => "Failed binding local connection end"
+        47 => "Number of redirects hit maximum amount"
+        48 => "An unknown option was passed in to libcurl"
+        52 => "Server returned nothing (no headers, no data)"
+        53 => "SSL crypto engine not found"
+        55 => "Failed sending data to the peer"
+        56 => "Failure when receiving data from the peer"
+        58 => "Problem with the local SSL certificate"
+        59 => "Could not use specified SSL cipher"
+        60 => "SSL peer certificate or SSH remote key was not OK"
+        61 => "Unrecognized or bad HTTP Content or Transfer-Encoding"
+        67 => "Login denied"
+        77 => "Problem with the SSL CA cert (path? access rights?)"
+        78 => "Remote file not found"
+        91 => "SSL server certificate status verification FAILED"
+        92 => "Stream error in the HTTP/2 framing layer"
+        95 => "HTTP/3 error"
+        96 => "QUIC connection error"
+        97 => "proxy handshake error"
+        _ => "curl failed"
+    }
+}
+
+// ---- Git ----
+
+/// Runs `git`. What it prints about its progress and errors goes to the user.
+priv fn run_git(args: Vec<str>) -> nix_fetchers.remote.GitReply needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stderr = .Inherit
+    let done = std.sys.Process.run_status(cmd) catch { e => {
+        return nix_fetchers.remote.GitReply { error: "executing 'git': ${e.kind.message()}", output: "" }
+    } }
+    match done.status {
+        .Code { code: 0 } => nix_fetchers.remote.GitReply { error: "", output: done.stdout.clone() }
+        s => nix_fetchers.remote.GitReply { error: "program 'git' failed: $s", output: "" }
+    }
+}

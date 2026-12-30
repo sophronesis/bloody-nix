@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/print.blood`. The expected results come from Nix 2.35.6.
 
 test "vm print: values" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("1", "1"),
             ("-1", "-1"),
@@ -44,7 +44,7 @@ test "vm print: values" {
 }
 
 test "vm print: in messages" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"throw (toString (1 + "a"))"#, "error: cannot add a string to an integer"),
             ("[ 1 2 3 ] + 1", "error: cannot coerce a list to a string: [ 1 2 3 ]"),
@@ -87,7 +87,7 @@ test "vm print: in messages" {
 }
 
 test "vm print: what nothing asked for" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong_lazy([
             (
                 r#"{ a = x: x; b = { y }: y; c = map; d = builtins.map; e = map (x: x); f = rec { }; g = { }; h = [ (x: x) { } [ ] 1 ]; i = -1; j = [ ]; k = 1 + 1; l = null; m = true; n = builtins.true; }"#,

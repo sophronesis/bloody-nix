@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/convert.blood`. The expected results come from Nix 2.35.6.
 
 test "vm convert: toJSON" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"builtins.toJSON { b = 1; a = [ null true 1.5 "x" ]; }"#,
@@ -28,7 +28,7 @@ test "vm convert: toJSON" {
 }
 
 test "vm convert: fromJSON" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"builtins.fromJSON "{\"a\": [1, -2, 3.5, 1e2, true, false, null, \"x\"]}""#,
@@ -59,7 +59,7 @@ test "vm convert: fromJSON" {
 }
 
 test "vm convert: fromTOML" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"builtins.fromTOML "a = 1\nb.c = [ 1, 2 ]\n[d]\ne = \"f\"\n[[g]]\nh = true\n[[g]]\nh = false\n""#,
@@ -82,7 +82,7 @@ test "vm convert: fromTOML" {
 }
 
 test "vm convert: toXML" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"builtins.toXML { a = 1; b = [ true null "x<&>\"" ]; c = 1.5; d = /e; }"#,

@@ -1,109 +1,124 @@
 namespace nix_expr.vm
 
 // Flake registries: what the name of a flake stands for. The search path of NixOS relies on them
-// with `nixpkgs=flake:nixpkgs`, where the name leads to a directory in the store. That works. What
-// a registry has on a server does not, because there are no downloads.
+// with `nixpkgs=flake:nixpkgs`, too.
 
 /// An entry of a registry: `to` is what `from` stands for. If it is not `exact`, `from` also
 /// covers references that add a branch or a commit.
 priv struct RegistryEntry {
     from: std.Map<str, RefAttr>
     to: std.Map<str, RefAttr>
+    /// The directory with the `flake.nix` in `to`, or nothing.
+    dir: str
     exact: bool
+    /// Whether it counts for `Registries.Limited`.
+    limited: bool
 }
 
-/// Makes `from` stand for `to`, whatever the registries say: the option `--override-flake`.
-pub fn Vm.override_flake(mut vm: Vm, from: str, to: str) fails { Fail } {
-    let entry: Result<RegistryEntry, BadRef> = try {
-        let warnings: Vec<str> = []
-        .Ok(RegistryEntry { from: parse_flake_ref(from, mut warnings)?, to: parse_flake_ref(to, mut warnings)?, exact: false })
-    } catch { e => .Err(e) }
-    match entry {
-        .Ok(e) => vm.registry.push(e)
-        .Err(e) => fail vm.err(.Other, e.text, 0)
-    }
-}
-
-/// The directory for an entry `flake:<text>` of the search path. Nix copies one that is not in the
-/// store. Here, it is used where it is.
-priv fn flake_dir(mut vm: Vm, text: str, pos: u32) -> str needs { std.sys.Fs } fails { Fail } {
+/// The directory for an entry `flake:<text>` of the search path.
+priv fn flake_dir(mut vm: Vm, text: str, pos: u32) -> str needs { World } fails { Fail } {
     need_feature(mut vm, "flakes", pos)?
-    for file in std.mem.take(mut vm.registries) { read_registry(mut vm, file) }
     let warnings: Vec<str> = []
-    let target: Result<(str, str), BadRef> = try { .Ok(flake_target(vm, text, mut warnings)?) } catch { e => .Err(e) }
+    let parsed: Result<std.Map<str, RefAttr>, BadRef> = try { .Ok(parse_flake_ref(vm, text, mut warnings)?) } catch { e => .Err(e) }
     for w in warnings { log_line(mut vm, "warning: $w") }
-    let (path, url) = match target {
-        .Ok(t) => t
-        .Err(e) => fail vm.err(.Other, e.text, pos)
+    let input = match parsed {
+        .Ok(attrs) => attrs
+        .Err(e) => fail as_fail(mut vm, e)
     }
-    if path.is_empty() {
-        fail vm.err(.Other, "'flake:$text' needs to download '$url', which is not supported yet", pos)
-    }
-    let doing = "while fetching the input '$url'"
-    if !path.starts_with("/") {
-        fail vm.while_(vm.err(.Other, "cannot fetch input '$url' because it uses a relative path", 0), doing, pos)
-    }
-    let real = resolved(mut vm, path, true, pos)?
-    if !is_there(real) { fail vm.while_(vm.err(.Other, "opening file \"$path\": No such file or directory", 0), doing, pos) }
-    path
+    // Which directory the `flake.nix` is in does not matter here.
+    input.remove("dir")
+    let i = fetched_input(mut vm, input, .All)?
+    mount_tree(mut vm, vm.fetched[i].tree, vm.fetched[i].locked.clone())?
 }
 
-/// What a flake reference leads to: a path, if it is a directory, and the URL of it.
-priv fn flake_target(vm: Vm, text: str, mut warnings: Vec<str>) -> (str, str) fails { BadRef } {
-    let at = parse_flake_ref(text, mut warnings)?
+/// The registry that Nix has if nobody says another one. All it has is names.
+pub const NIX_REGISTRY: str = "https://channels.nixos.org/flake-registry.json"
+
+/// What the name of a flake stands for: `lookupInRegistries`. The result is an input that needs no
+/// registry, and the directory with its `flake.nix` if an entry says one.
+priv fn look_up_registries(
+    mut vm: Vm, input: std.Map<str, RefAttr>, which: Registries,
+) -> (std.Map<str, RefAttr>, str) needs { World } fails { Fail } {
+    for file in std.mem.take(mut vm.registries) { read_registry(mut vm, file, false) }
+    let at = input.clone()
+    let dir = ""
     let steps: u64 = 0
-    while registry_match(vm, at)? is .Some(to) {
-        at = to
-        steps += 1
-        if steps >= 100 { fail bad_ref("cycle detected in flake registry for '${flake_ref_text(at, mut [])?}'") }
-    }
-    let url = flake_ref_text(at.clone(), mut [])?
-    match need_ref_text(at, "type")? {
-        "path" => (need_ref_text(at, "path")?, url)
-        "indirect" => {
-            let missing = vm.missing_registry
-            let hint = if missing.is_empty() { "" } else { ", without the one at '$missing', because there are no downloads yet" }
-            fail bad_ref("cannot find flake '$url' in the flake registries$hint")
+    loop {
+        let found = registry_match(vm, at, which) catch { e => fail as_fail(mut vm, e) }
+        if found is .Some((to, sub)) {
+            at = to
+            dir = sub
+            steps += 1
+            if steps < 100 { continue }
+            let url = input_url(mut vm, at)?
+            fail vm.err(.Other, "cycle detected in flake registry for '$url'", 0)
         }
-        _ => ("", url)
+        // The last one can be on a server, so it is only read if it is needed.
+        if is_direct(at) && vm.fetch.registry == NIX_REGISTRY { break }
+        let global = std.mem.take(mut vm.fetch.registry)
+        if global == "" { break }
+        read_registry(mut vm, if global.starts_with("/") { global } else { download_file(mut vm, global, [])?.path }, true)
     }
+    if is_direct(at) { return (at, dir) }
+    let url = input_url(mut vm, at)?
+    fail vm.err(.Other, "cannot find flake '$url' in the flake registries", 0)
 }
 
 /// What the registries replace `at` by, if one of them knows it.
-priv fn registry_match(vm: Vm, at: std.Map<str, RefAttr>) -> Option<std.Map<str, RefAttr>> fails { BadRef } {
+priv fn registry_match(
+    vm: Vm, at: std.Map<str, RefAttr>, which: Registries,
+) -> Option<(std.Map<str, RefAttr>, str)> fails { BadRef } {
     let whole = ref_json(at)
     let plain = at.clone()
     plain.remove("ref")
     plain.remove("rev")
     let short = ref_json(plain)
     for e in vm.registry {
+        if which == .Limited && !e.limited { continue }
         let from = ref_json(e.from)
-        if from == whole { return .Some(e.to.clone()) }
+        if from == whole { return .Some((e.to.clone(), e.dir.clone())) }
         if e.exact || from != short { continue }
         // The branch or the commit is an addition to what the entry says.
-        let to = e.to.clone()
-        let kind = need_ref_text(to, "type")?
-        for name in ["ref", "rev"] {
-            let .Some(s) = ref_text(at, name)? else { continue }
-            if kind == "path" || kind == "tarball" || kind == "file" {
-                let what = if name == "ref" { "branch/tag name" } else { "revision" }
-                fail bad_ref("don't know how to set $what of input '${flake_ref_text(to, mut [])?}' to '$s'")
-            }
-            to.insert(name.clone(), .Text { s: s })
-        }
-        return .Some(to)
+        let rev = if ref_text(at, "rev")? is .Some(s) { ref_commit(s)? } else { "" }
+        return .Some((with_version(e.to, ref_text(at, "ref")? ?? "", rev)?, e.dir.clone()))
     }
     .None
 }
 
+/// An input with another branch or commit, if they are not empty: `applyOverrides`.
+priv fn with_version(input: std.Map<str, RefAttr>, name: str, rev: str) -> std.Map<str, RefAttr> fails { BadRef } {
+    let kind = input_type(input)
+    let out = input.clone()
+    let url = url_text(ref_to_url(input, mut [])?)
+    match kind {
+        "github" | "gitlab" | "sourcehut" => {
+            if name != "" && rev != "" {
+                fail bad_ref("cannot apply both a commit hash ($rev) and a branch/tag name ('$name') to input '$url'")
+            }
+            if rev != "" { out.remove("ref") }
+            if name != "" { out.remove("rev") }
+        }
+        "git" => {
+            if name == "" && !out.contains("ref") && (rev != "" || out.contains("rev")) {
+                if rev != "" { out.insert("rev", .Text { s: rev.clone() }) }
+                fail bad_ref("Git input '${url_text(ref_to_url(out, mut [])?)}' has a commit hash but no branch/tag name")
+            }
+        }
+        "indirect" | "hg" => {}
+        _ => {
+            if name != "" { fail bad_ref("don't know how to set branch/tag name of input '$url' to '$name'") }
+            if rev != "" { fail bad_ref("don't know how to set revision of input '$url' to '$rev'") }
+        }
+    }
+    if rev != "" { out.insert("rev", .Text { s: rev.clone() }) }
+    if name != "" { out.insert("ref", .Text { s: name.clone() }) }
+    out
+}
+
 /// Adds the entries of a registry file, if there is one. As in Nix, a bad one is only a warning, and
 /// the entries before the bad place count.
-priv fn read_registry(mut vm: Vm, path: str) needs { std.sys.Fs } {
-    if !path.starts_with("/") {
-        vm.missing_registry = path.clone()
-        return
-    }
-    if !is_there(path) { return }
+priv fn read_registry(mut vm: Vm, path: str, limited: bool) needs { World } {
+    if !is_there(vm, path) { return }
     let data = std.bytes.Bytes.new()
     std.sys.Fs.read_into(path, mut data) catch { e => {
         log_line(mut vm, "warning: cannot read flake registry '$path': ${e.kind.message()}")
@@ -115,7 +130,7 @@ priv fn read_registry(mut vm: Vm, path: str) needs { std.sys.Fs } {
     } }
     let entries: Vec<RegistryEntry> = []
     let done: Result<(), str> = try {
-        registry_entries(doc.to_value(), path, mut entries)?
+        registry_entries(vm, doc.to_value(), path, limited, mut entries)?
         .Ok(())
     } catch {
         BadRef { text, .. } => .Err("read flake registry '$path': error: $text")
@@ -128,7 +143,7 @@ priv fn read_registry(mut vm: Vm, path: str) needs { std.sys.Fs } {
 /// JSON with other types than expected: the number and the text of the error in the library of Nix.
 priv struct BadJson { text: str }
 
-priv fn registry_entries(v: std.json.Value, path: str, mut out: Vec<RegistryEntry>) fails { BadRef, BadJson } {
+priv fn registry_entries(vm: Vm, v: std.json.Value, path: str, limited: bool, mut out: Vec<RegistryEntry>) fails { BadRef, BadJson } {
     if !v.is_object() { fail BadJson { text: "306] cannot use value() with ${nix_util.json_utils.kind_name(v)}" } }
     let version: i32 = 0
     if v.get_view("version") is .Some(n) {
@@ -137,17 +152,17 @@ priv fn registry_entries(v: std.json.Value, path: str, mut out: Vec<RegistryEntr
     if version != 2 { fail bad_ref("flake registry '$path' has unsupported version $version") }
     for (_, e) in json_items(member(v, "flakes")?) {
         let to = registry_attrs(member(e, "to")?)?
-        // The directory of the `flake.nix`, which only matters for the outputs of a flake.
+        let dir = ref_text(to, "dir")? ?? ""
         to.remove("dir")
         let from = registry_attrs(member(e, "from")?)?
-        check_ref_attrs(mut from, mut [])?
-        check_ref_attrs(mut to, mut [])?
+        check_ref_attrs(vm, mut from, mut [])?
+        check_ref_attrs(vm, mut to, mut [])?
         let exact = match member(e, "exact")? {
             .Bool { value } => value
             .Null if e.get_view("exact") is .None => false
             x => fail wrong_json("boolean", x)
         }
-        out.push(RegistryEntry { from: from, to: to, exact: exact })
+        out.push(RegistryEntry { from: from, to: to, dir: dir, exact: exact, limited: limited })
     }
 }
 

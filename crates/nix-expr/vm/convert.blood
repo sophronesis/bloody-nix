@@ -21,7 +21,7 @@ priv const JSON: JsonMode = JsonMode { copy: true, strict: true, for_env: false 
 priv const JSON_ENV: JsonMode = JsonMode { copy: true, strict: true, for_env: true }
 
 /// Appends `w` as JSON to `out` and the contexts of its strings to `ctx`.
-priv fn to_json(mut vm: Vm, mut out: Vec<u8>, w: u64, mode: JsonMode, mut ctx: u64, pos: u32) needs { std.sys.Fs } fails { Fail } {
+priv fn to_json(mut vm: Vm, mut out: Vec<u8>, w: u64, mode: JsonMode, mut ctx: u64, pos: u32) needs { World } fails { Fail } {
     deeper_call(mut vm, pos)?
     let v = if mode.strict { force_word(mut vm, w)? } else { behind_refs(vm, w) }
     write_json(mut vm, mut out, v, mode, mut ctx, pos)?
@@ -29,7 +29,7 @@ priv fn to_json(mut vm: Vm, mut out: Vec<u8>, w: u64, mode: JsonMode, mut ctx: u
 }
 
 @inline(always)
-priv fn write_json(mut vm: Vm, mut out: Vec<u8>, v: u64, mode: JsonMode, mut ctx: u64, pos: u32) needs { std.sys.Fs } fails { Fail } {
+priv fn write_json(mut vm: Vm, mut out: Vec<u8>, v: u64, mode: JsonMode, mut ctx: u64, pos: u32) needs { World } fails { Fail } {
     let t = tag(v)
     if t == T_STR {
         ctx = merge_context(mut vm, ctx, vm.context(v))
@@ -546,7 +546,7 @@ pub struct XmlMode {
 }
 
 /// A value as an XML document: `printValueAsXML`. Adds the contexts of its strings to `ctx`.
-priv fn xml_document(mut vm: Vm, w: u64, mode: XmlMode, mut ctx: u64, pos: u32) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+priv fn xml_document(mut vm: Vm, w: u64, mode: XmlMode, mut ctx: u64, pos: u32) -> Vec<u8> needs { World } fails { Fail } {
     let out: Vec<u8> = []
     let seen: std.Set<u32> = std.Set.new()
     out.push_bytes("<?xml version='1.0' encoding='utf-8'?>\n<expr>\n")
@@ -558,7 +558,7 @@ priv fn xml_document(mut vm: Vm, w: u64, mode: XmlMode, mut ctx: u64, pos: u32) 
 /// The element of one value.
 priv fn to_xml(
     mut vm: Vm, mut out: Vec<u8>, w: u64, mode: XmlMode, depth: u64, mut ctx: u64, mut seen: std.Set<u32>, pos: u32,
-) needs { std.sys.Fs } fails { Fail } {
+) needs { World } fails { Fail } {
     deeper_call(mut vm, pos)?
     let v = if mode.strict {
         force_word(mut vm, w) catch { e => fail needed_at(mut vm, e, pos) }
@@ -621,7 +621,7 @@ priv fn to_xml(
 }
 
 /// The start of a derivation's element. False if the derivation was written before.
-priv fn xml_derivation(mut vm: Vm, mut out: Vec<u8>, v: u64, mode: XmlMode, mut seen: std.Set<u32>) -> bool needs { std.sys.Fs } fails { Fail } {
+priv fn xml_derivation(mut vm: Vm, mut out: Vec<u8>, v: u64, mode: XmlMode, mut seen: std.Set<u32>) -> bool needs { World } fails { Fail } {
     let is_new = false
     out.push_bytes("<derivation")
     for k in 0..2 {

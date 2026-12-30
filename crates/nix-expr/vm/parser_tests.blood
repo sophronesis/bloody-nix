@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/parser.blood`. The expected results come from Nix 2.35.6.
 
 test "vm parser: operators bind as in Nix" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong_parse([
             (
                 r#"{ a, b, c, d, e, f }: 1 + 2 * 3 - 4 / 5"#,
@@ -38,7 +38,7 @@ test "vm parser: operators bind as in Nix" {
 }
 
 test "vm parser: sets" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong_parse([
             (
                 r#"{ a, b, c, d, e, f }: { a.b.c = 1; a.b.d = 2; }"#,
@@ -76,7 +76,7 @@ test "vm parser: sets" {
 }
 
 test "vm parser: functions" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong_parse([
             (r#"{ a, b, c, d, e, f }: { a, b ? 1, ... }: a"#, r#"({ a, b, c, d, e, f }: ({ a, b ? 1, ... }: a))"#),
             (r#"{ a, b, c, d, e, f }: { }: 1"#, r#"({ a, b, c, d, e, f }: ({  }: 1))"#),
@@ -91,7 +91,7 @@ test "vm parser: functions" {
 }
 
 test "vm parser: which clash is reported" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"{ a.c = 1; a = 2; a.c = 3; }"#, "error: attribute 'a' already defined at «string»:1:3"),
             (r#"{ a.c = 1; a.c = 2; a = 3; }"#, "error: attribute 'a.c' already defined at «string»:1:3"),
@@ -127,7 +127,7 @@ test "vm parser: which clash is reported" {
 }
 
 test "vm parser: what is refused" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"{ a = 1; a = 2; }"#, "error: attribute 'a' already defined at «string»:1:3"),
             (r#"{ a.b = 1; a.b = 2; }"#, "error: attribute 'a.b' already defined at «string»:1:3"),
@@ -158,7 +158,7 @@ test "vm parser: what is refused" {
 }
 
 test "vm parser: evaluated" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"{ a.b = 1; a.c = 2; }"#, r#"{ a = { b = 1; c = 2; }; }"#),
             (r#"{ a = { b = 1; }; a.c = 2; }"#, r#"{ a = { b = 1; c = 2; }; }"#),

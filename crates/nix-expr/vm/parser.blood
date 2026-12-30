@@ -839,6 +839,9 @@ priv fn parse_path(mut vm: Vm, mut p: Parser, t: Token) -> u32 fails { Fail } {
     let at = t.at.to_u64()
     let len = (t.end - t.at).to_u64()
     let fixed = t.kind == .HomePath || vm.bytes[at] == '/'
+    if vm.pure && t.kind == .HomePath {
+        fail vm.err(.Other, "the path '${source_text(vm, t)}' can not be resolved in pure mode", 0)
+    }
     if fixed && vm.lints.absolute_paths != .Ignore {
         let s = source_text(vm, t)
         let kind = if t.kind == .HomePath { "home" } else { "absolute" }

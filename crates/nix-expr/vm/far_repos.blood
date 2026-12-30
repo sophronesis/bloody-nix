@@ -1,0 +1,125 @@
+namespace nix_expr.vm
+
+// Git repositories on other machines. The program `git` brings what is needed to a copy in the
+// cache, and everything else reads that copy. This is the part for URLs of `getAccessorFromCommit`
+// in Nix's `git.cc`.
+
+/// Makes sure that the copy of the repository at `url` has what an input asks for. The result is
+/// where the copy is, and the name of the branch.
+priv fn fetch_repo(mut vm: Vm, input: std.Map<str, RefAttr>, url: str) -> (str, str) needs { World } fails { Fail } {
+    if !nix_fetchers.remote.Remote.available() {
+        fail vm.err(.Other, "cannot fetch Git repository '$url': this program does not download anything", 0)
+    }
+    if vm.cache.dir == "" { fail no_cache(mut vm) }
+    let shallow = input_flag(mut vm, input, "shallow")?
+    let dir = vm.cache.repo(url, shallow)
+    std.sys.Fs.make_dir_all("${vm.cache.dir}/git") catch { e => fail not_cached(mut vm, e) }
+    let lock = std.sys.Fs.lock_path(dir) catch { e => fail not_cached(mut vm, e) }
+    let done: Result<str, Fail> = try { .Ok(update_repo(mut vm, input, url, dir, shallow)?) } catch { e => .Err(e) }
+    std.sys.Fs.Lock.release(move lock)
+    match done {
+        .Ok(name) => (dir, name)
+        .Err(e) => fail e
+    }
+}
+
+/// The part of `fetch_repo` while nobody else can change the copy at `dir`.
+priv fn update_repo(
+    mut vm: Vm, input: std.Map<str, RefAttr>, url: str, dir: str, shallow: bool,
+) -> str needs { World } fails { Fail } {
+    let given = input_text(mut vm, input, "ref")?
+    let all = input_flag(mut vm, input, "allRefs")?
+    let rev = input_rev(mut vm, input)?
+    let name = given.clone() ?? far_head(mut vm, url, dir)
+    if !(std.sys.Fs.exists("$dir/HEAD") ?? false) {
+        // The name of the first branch says that nobody knows it yet.
+        run_git(mut vm, ["init", "--quiet", "--bare", "--template=", "--initial-branch=unknown", "--", dir.clone()], url)?
+        // Submodules can have a URL that starts here.
+        run_git(mut vm, ["-C", dir.clone(), "--git-dir", ".", "config", "remote.origin.url", url.clone()], url)?
+    }
+    let file = if name.starts_with("refs/") { "$dir/$name" } else { "$dir/refs/heads/$name" }
+    let is_missing = match rev {
+        .Some(r) => !has_commit(mut vm, dir, r)?
+        .None => all || !is_recent(vm, file)
+    }
+    if is_missing {
+        // Left by a `git` that somebody stopped.
+        let _ = try { std.sys.Fs.remove("$dir/shallow.lock")?; true } catch { std.sys.IoError { .. } => false }
+        let what = if all { "refs/*:refs/*" }
+            else if rev is .Some(r) { r.clone() }
+            else if name.starts_with("refs/") || name == "HEAD" { "$name:$name" }
+            else { "refs/heads/$name:refs/heads/$name" }
+        let args: Vec<str> = ["-C", dir.clone(), "--git-dir", ".", "fetch", "--progress", "--force"]
+        if shallow { args.push("--depth"); args.push("1") }
+        for a in ["--", url.clone(), what] { args.push(a.clone()) }
+        if ask_git(mut vm, args).error != "" {
+            let text = "Failed to fetch git repository '$url'"
+            if !(std.sys.Fs.exists(file) ?? false) { fail vm.err(.Other, text, 0) }
+            log_line(mut vm, "error: $text")
+            log_line(mut vm, "warning: could not update local clone of Git repository '$url'; continuing with the most recent version")
+        }
+        // This is how long ago somebody asked, and not when something changed.
+        if rev is .None {
+            // If this does not work, somebody asks again too early.
+            let _ = try { std.sys.Fs.set_times(file, .Now, .Now)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        if given is .None && name.starts_with("refs/") {
+            run_git(mut vm, ["-C", dir.clone(), "--git-dir", ".", "symbolic-ref", "--", "HEAD", name.clone()], url)?
+        }
+    }
+    if rev is .Some(r) {
+        if !has_commit(mut vm, dir, r)? {
+            fail vm.err(.Other, "Cannot find Git revision '$r' in ref '$name' of repository '$url'! Please make sure that the rev exists on the ref you've specified or add allRefs = true; to fetchGit.", 0)
+        }
+    }
+    name
+}
+
+/// Runs `git`, which says something itself.
+priv fn ask_git(mut vm: Vm, args: Vec<str>) -> nix_fetchers.remote.GitReply needs { World } {
+    show_log(mut vm)
+    nix_fetchers.remote.Remote.git(args)
+}
+
+priv fn run_git(mut vm: Vm, args: Vec<str>, url: str) needs { World } fails { Fail } {
+    let reply = ask_git(mut vm, args)
+    if reply.error != "" { fail vm.err(.Other, "cannot make a copy of Git repository '$url': ${reply.error}", 0) }
+}
+
+priv fn has_commit(mut vm: Vm, dir: str, rev: str) -> bool needs { World } fails { Fail } {
+    let source = nix_fetchers.git_source.open(dir) catch { e => fail git_failed(mut vm, e) }
+    source.has(rev)
+}
+
+/// Whether a file of the cache is new enough.
+priv fn is_recent(vm: Vm, file: str) -> bool needs { World } {
+    let st = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => return false }
+    st.modified.ns / 1_000_000_000 + vm.fetch.ttl.to_i64() > vm.now
+}
+
+/// The branch that the repository at `url` has as its `HEAD`: `readHeadCached`.
+priv fn far_head(mut vm: Vm, url: str, dir: str) -> str needs { World } {
+    let known = ""
+    if std.sys.Fs.exists("$dir/HEAD") ?? false {
+        let found: Result<str, nix_fetchers.git_source.GitProblem> = try { .Ok(known_head(dir)?) } catch { e => .Err(e) }
+        if found is .Ok(name) { known = name }
+        if known != "" && is_recent(vm, "$dir/HEAD") { return known }
+    }
+    let reply = ask_git(mut vm, ["ls-remote", "--symref", "--", url.clone(), "HEAD"])
+    if reply.error == "" {
+        if remote_ref(reply.output.split("\n")[0]) is .Some((target, name)) { if name == "HEAD" { return target } }
+    }
+    if known != "" {
+        log_line(mut vm, "warning: could not get HEAD ref for repository '$url'; using expired cached ref '$known'")
+        return known
+    }
+    log_line(mut vm, "warning: could not read HEAD ref from repo at '$url', using 'master'")
+    "master"
+}
+
+/// The same for a copy that is here. It says nothing as long as it does not have that branch.
+priv fn known_head(dir: str) -> str needs { std.sys.Fs } fails { nix_fetchers.git_source.GitProblem } {
+    let source = nix_fetchers.git_source.open(dir)?
+    if source.head()? is .None { return "" }
+    source.head_ref()? ?? ""
+}

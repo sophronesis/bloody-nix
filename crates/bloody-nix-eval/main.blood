@@ -5,7 +5,7 @@ namespace bloody_nix_eval
 pub const VERSION: str = "bloody-nix-eval 0.1.0 (Blood 0.0.26, zero C FFI)"
 
 priv const USAGE: str = """
-    usage: bloody-nix-eval [options] (--expr <expr>.. | <path>.. | -)
+    usage: bloody-nix-eval [options] (--expr <expr>.. | --flake <ref>.. | <path>.. | -)
            bloody-nix-eval --version
 
     The options are those of nix-instantiate. A path can be <name>, to look it up in the
@@ -13,6 +13,9 @@ priv const USAGE: str = """
 
       -E, --expr             the arguments are expressions instead of paths
       -f, --file <path>      a path, also with --expr
+      --flake <ref>          an output of a flake, such as nixpkgs#hello.drvPath or .#checks, as
+                             for nix eval: the evaluation is pure without --impure, and names
+                             are looked up in packages.<system> and legacyPackages.<system> too
       --eval                 only evaluate parts of the value that something needs; without
                              this option everything is evaluated, as with --strict
       --strict               evaluate the whole value
@@ -23,6 +26,11 @@ priv const USAGE: str = """
       --argstr <name> <text> the same for a string
       --arg-from-file <name> <path>, --arg-from-stdin <name>
                              the same for the text of a file
+      --apply <expr>         a function to call with the value before it is printed
+      --override-flake <ref> <ref>
+                             use the second flake where the first one is meant
+      --override-input <path> <ref>
+                             use a flake instead of an input of the one after --flake
       -I <path>              an entry of the search path, before those of $$NIX_PATH
       --json                 print JSON instead of a Nix value
       --xml                  print XML, with the place in the source of every attribute
@@ -36,7 +44,8 @@ priv const USAGE: str = """
       --trace-verbose        builtins.traceVerbose prints something
       --max-call-depth <n>   how deep function calls can nest
       --extra-experimental-features <names>
-                             pipe-operators turns on |> and <|
+                             flakes is needed for --flake and builtins.getFlake,
+                             pipe-operators for |> and <|
       --nix-path <entries>   the search path, instead of $$NIX_PATH
       --system <name>        the value of builtins.currentSystem
       --lint-url-literals, --lint-short-path-literals, --lint-absolute-path-literals
@@ -58,7 +67,7 @@ priv enum Output { Nix, Json, Xml, Raw }
 
 /// `Plain` is an argument that is not an option.
 @derive(Copy)
-priv enum Source { Text, File, Stdin, Plain }
+priv enum Source { Text, File, Flake, Stdin, Plain }
 
 priv enum Arg {
     Text { name: str, value: str }
@@ -74,10 +83,15 @@ struct Job {
     sources: Vec<(Source, str)>
     stdin: std.bytes.Bytes
     attrs: Vec<str>
+    /// A function for the value, or nothing.
+    apply: str
     args: Vec<Arg>
     task: Task
     output: Output
     strict: bool
+    /// What the evaluation may depend on: Nix's `pure-eval` and `restrict-eval`.
+    pure: bool
+    restricted: bool
     location: bool
     show_trace: bool
     trace_verbose: bool
@@ -88,20 +102,29 @@ struct Job {
     /// The search path.
     include: Vec<str>
     registries: Vec<str>
+    fetch: nix_expr.vm.FetchSettings
+    remote: RemoteSettings
+    /// The directory for what is fetched, if there can be one.
+    cache: str
     overrides: Vec<(str, str)>
+    input_overrides: Vec<(str, str)>
     /// The store directory and the system, if they are not the usual ones.
     store_dir: str
     system: str
+    /// The system whose packages a flake is asked for.
+    flake_system: str
     env: Vec<std.bytes.Bytes>
     now: i64
 }
 
 priv fn new_job() -> Job {
     Job {
-        answer: "", sources: [], stdin: std.bytes.Bytes.new(), attrs: [], args: [], task: .Eval, output: .Nix, strict: false,
+        answer: "", sources: [], stdin: std.bytes.Bytes.new(), attrs: [], apply: "", args: [], task: .Eval, output: .Nix, strict: false,
+        pure: false, restricted: false,
         location: true, show_trace: false, trace_verbose: false, abort_on_warn: false, calls: nix_expr.vm.BIG_STACK.calls,
         lints: nix_expr.vm.Lints { urls: .Ignore, short_paths: .Ignore, absolute_paths: .Ignore },
-        features: [], include: [], registries: [], overrides: [], store_dir: "", system: "", env: [], now: 0,
+        features: [], include: [], registries: [], fetch: nix_expr.vm.FetchSettings.default(), remote: RemoteSettings.default(), cache: "",
+        overrides: [], input_overrides: [], store_dir: "", system: "", flake_system: "x86_64-linux", env: [], now: 0,
     }
 }
 
@@ -109,9 +132,11 @@ priv struct Outcome {
     out: Vec<u8>
     log: Vec<u8>
     error: str
+    /// What the program ends with because of the error.
+    status: u8
 }
 
-priv fn evaluate(mut vm: nix_expr.vm.Vm, mut out: Vec<u8>, job: Job, source: Source, text: str) needs { std.sys.Fs } fails { nix_expr.vm.Fail } {
+priv fn evaluate(mut vm: nix_expr.vm.Vm, mut out: Vec<u8>, job: Job, source: Source, text: str) needs { nix_expr.vm.World } fails { nix_expr.vm.Fail } {
     let dir = vm.absolute(".")?
     if job.task is .Parse {
         let shown = match source {
@@ -126,12 +151,26 @@ priv fn evaluate(mut vm: nix_expr.vm.Vm, mut out: Vec<u8>, job: Job, source: Sou
     let root = match source {
         .Text => vm.eval_text(text, dir)?
         .Stdin => vm.eval_text(job.stdin, dir)?
+        .Flake => vm.eval_flake(text, job.flake_system)?
         _ => vm.eval_file(text)?
     }
     for path in job.attrs {
         let v = vm.select(root, path)?
         if !job.args.is_empty() { v = vm.auto_call(v)? }
+        if job.apply != "" {
+            let f = vm.eval_text(job.apply, dir)?
+            v = vm.call(f, v)?
+        }
+        let is_flake = source is .Flake
         match job.output {
+            .Nix if is_flake && job.strict => {
+                out.push_bytes(vm.print_deep(v)?)
+                out.push('\n')
+            }
+            .Json if is_flake => {
+                out.push_bytes(vm.json_with_paths(v)?)
+                out.push('\n')
+            }
             .Nix => {
                 if job.strict { vm.force_deep(v)? }
                 out.push_bytes(vm.print(v))
@@ -153,8 +192,13 @@ fn Job.needs_stdin(job: Job) -> bool {
     false
 }
 
+fn Job.has_flake(job: Job) -> bool {
+    for s in job.sources { if s.0 is .Flake { return true } }
+    false
+}
+
 /// Adds an argument for functions that are evaluated.
-priv fn add_arg(mut vm: nix_expr.vm.Vm, arg: Arg, stdin: [u8], dir: str) needs { std.sys.Fs } fails { nix_expr.vm.Fail } {
+priv fn add_arg(mut vm: nix_expr.vm.Vm, arg: Arg, stdin: [u8], dir: str) needs { nix_expr.vm.World } fails { nix_expr.vm.Fail } {
     match arg {
         .Text { name, value } => vm.add_string_arg(name, value)
         .Expr { name, value } => vm.add_arg(name, value, dir)?
@@ -166,17 +210,24 @@ priv fn add_arg(mut vm: nix_expr.vm.Vm, arg: Arg, stdin: [u8], dir: str) needs {
     }
 }
 
-priv fn run(move job: Job) -> Outcome needs { std.sys.Fs } {
-    let vm = nix_expr.vm.new()
+/// Does what the job says, with everything that this program can use.
+priv fn run(move job: Job) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let remote = std.mem.take(mut job.remote)
+    provide { Programs(move remote) } { work(move job) }
+}
+
+priv fn work(move job: Job) -> Outcome needs { nix_expr.vm.World } {
+    let vm = nix_expr.vm.new_with(nix_expr.vm.Setup { pure: job.pure, features: job.features.clone() })
     vm.limits = nix_expr.vm.BIG_STACK
     vm.limits.calls = job.calls
     vm.lints = job.lints
-    vm.features = job.features.clone()
     vm.files_allowed = true
     vm.show_trace = job.show_trace
     vm.trace_verbose = job.trace_verbose
     vm.abort_on_warn = job.abort_on_warn
     vm.registries = std.mem.take(mut job.registries)
+    vm.fetch = std.mem.take(mut job.fetch)
+    vm.cache.dir = job.cache.clone()
     vm.set_env(std.mem.take(mut job.env))
     vm.set_time(job.now)
     vm.set_search_path(job.include)
@@ -186,6 +237,8 @@ priv fn run(move job: Job) -> Outcome needs { std.sys.Fs } {
     let done: Result<(), nix_expr.vm.Fail> = try {
         let dir = vm.absolute(".")?
         for (from, to) in job.overrides { vm.override_flake(from, to)? }
+        for (path, to) in job.input_overrides { vm.override_input(path, to)? }
+        if job.restricted { vm.restrict(job.include)? }
         for a in job.args { add_arg(mut vm, a, job.stdin, dir)? }
         for s in job.sources {
             if job.task is .Find {
@@ -199,17 +252,18 @@ priv fn run(move job: Job) -> Outcome needs { std.sys.Fs } {
         .Ok(())
     } catch { e => .Err(e) }
     let error = if done.is_err() { vm.error_text() } else { "" }
-    Outcome { out: out, log: std.mem.take(mut vm.log), error: error }
+    let status: u8 = if vm.error.status == 0 { 1 } else { vm.error.status.to_u8() }
+    Outcome { out: out, log: std.mem.take(mut vm.log), error: error, status: status }
 }
 
-fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let args = std.os.args()
     let job = new_job()
     let settings = new_settings()
     let ready: Result<(), BadArgs> = try {
         settings.load()?
         read_args(args, mut job, mut settings)?
-        job.configure(settings)?
+        job.configure(settings)
         .Ok(())
     } catch { e => .Err(e) }
     if !job.answer.is_empty() {
@@ -228,14 +282,14 @@ fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } 
     let done = provide { std.sys.Threads.Live } {
         match std.sys.Thread.spawn(move job, std.sys.Thread.Options { stack_bytes: .Some(STACK_BYTES) }, run) {
             .Ok(t) => std.sys.Thread.join(move t)
-            .Err(e) => Outcome { out: [], log: [], error: "error: cannot start a thread: ${e.error}" }
+            .Err(e) => Outcome { out: [], log: [], error: "error: cannot start a thread: ${e.error}", status: 1 }
         }
     }
     std.sys.Stdio.write_err_bytes(done.log)?
     std.sys.Stdio.write_out(done.out)?
     if !done.error.is_empty() {
         std.sys.Stdio.eprintln(done.error)
-        return 1
+        return done.status
     }
     0
 }

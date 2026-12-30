@@ -7,32 +7,37 @@ namespace nix_expr.vm
 // Links are resolved here, as in Nix, and not by the system: it gives up after 40 of them, and
 // does not say which part of a path is the problem.
 
-/// Whether there is something at `path`, be it a link that leads nowhere.
-priv fn is_there(path: str) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+/// Whether there is something at `path`, be it a link that leads nowhere. Nobody has to be allowed
+/// to read it.
+priv fn is_there(vm: Vm, path: str) -> bool needs { World } {
+    match place_of(vm, path) {
+        .Real { path: real } => std.sys.Fs.exists(real) catch { std.sys.IoError { .. } => false }
+        .Gap => true
+        .Hidden => false
+    }
 }
 
 /// The message for a missing path that would be there if something had been downloaded.
-priv fn not_fetched(vm: Vm, path: str) -> Option<str> needs { std.sys.Fs } {
+priv fn not_fetched(vm: Vm, path: str) -> Option<str> needs { World } {
     for (at, url) in vm.downloads {
-        if path.starts_with(at) && !is_there(at) {
-            return .Some("path '$path' needs a download of '$url', which is not supported yet")
+        if path.starts_with(at) && !is_there(vm, at) {
+            return .Some("path '$path' needs a download of '$url', which is not possible here")
         }
     }
     .None
 }
 
-/// The error for something that did not work with a file, such as "opening" it.
+/// The error for something that did not work with the file at `path`, such as "opening" it.
 @cold
-priv fn io_failed(mut vm: Vm, doing: str, e: std.sys.IoError, pos: u32) -> Fail needs { std.sys.Fs } {
-    let path = e.path.clone()
-    let there = is_there(path)
-    let text = match e.kind {
-        .NotDir if there => "'$path' is not a directory"
-        .NotFound | .NotDir => not_fetched(vm, path) ?? "path '$path' does not exist"
-        .IsDir if path == "/" => "'/' is not a regular file"
-        .IsDir => "file '$path' is not a regular file"
-        _ => "$doing '$path': ${e.kind.message()}"
+priv fn io_failed(mut vm: Vm, doing: str, path: str, kind: std.sys.IoKind, pos: u32) -> Fail needs { World } {
+    let there = is_there(vm, path)
+    let own = own_name(vm, path)
+    let text = match kind {
+        .NotDir if there => "'${own.text}' is not a directory"
+        .NotFound | .NotDir => not_fetched(vm, path) ?? "path '${shown_path(vm, path)}' does not exist"
+        .IsDir if own.is_top || own.in_commit => "'${own.text}' is not a regular file"
+        .IsDir => "file '${own.text}' is not a regular file"
+        _ => "$doing '${own.text}': ${kind.message()}"
     }
     vm.err(.Other, text, pos)
 }
@@ -43,43 +48,128 @@ priv fn may_read(mut vm: Vm, path: str, pos: u32) fails { Fail } {
     fail vm.err(.Other, "access to path '$path' is forbidden: files are not available to this evaluation", pos)
 }
 
-/// What is at `path`, if anything is. Its directories must not be links.
-priv fn look_at(mut vm: Vm, path: str, pos: u32) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Fail } {
+/// What is at `path`, if anything is and may be known. Its directories must not be links.
+priv fn look_at(mut vm: Vm, path: str, pos: u32) -> Option<std.sys.Stat> needs { World } fails { Fail } {
     if in_core(path) { return core_stat(path) }
-    let st = std.sys.Fs.stat(path) catch {
+    if !is_allowed(vm, path) { return .None }
+    let real = match place_of(vm, path) {
+        .Real { path: p } => p
+        .Gap => return .Some(made_stat(.Dir))
+        .Hidden => return .None
+    }
+    let st = std.sys.Fs.stat(real) catch {
         std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => {
             if not_fetched(vm, path) is .Some(why) { fail vm.err(.Other, why, pos) }
             return .None
         }
-        e => fail io_failed(mut vm, "getting status of", e, pos)
+        e => fail io_failed(mut vm, "getting status of", path, e.kind, pos)
     }
     .Some(st)
 }
 
 /// The same for something that has to be there.
-priv fn status(mut vm: Vm, path: str, pos: u32) -> std.sys.Stat needs { std.sys.Fs } fails { Fail } {
-    let .Some(st) = look_at(mut vm, path, pos)? else {
-        fail vm.err(.Other, "path '${shown_path(path)}' does not exist", pos)
-    }
+priv fn status(mut vm: Vm, path: str, pos: u32) -> std.sys.Stat needs { World } fails { Fail } {
+    check_allowed(mut vm, path, pos)?
+    let .Some(st) = look_at(mut vm, path, pos)? else { fail missing(mut vm, .Look, path, pos) }
     st
 }
 
+/// What someone wanted to do with a path that is not there.
+@derive(Copy, Eq)
+priv enum Wanted { Look, Read, List }
+
+/// The error for a file or directory that is not there, or that nobody may know of. In a pure
+/// evaluation the words come from the tree that the path is in, and each kind has its own.
+@cold
+priv fn missing(mut vm: Vm, wanted: Wanted, path: str, pos: u32) -> Fail needs { World } {
+    let shown = shown_path(vm, path)
+    let text = "path '$shown' does not exist"
+    if vm.pure || is_early(vm, path) {
+        if mount_of(vm, path) is .Some((i, end)) {
+            if untracked(vm.trees[i], path[end..path.len()].clone()) is .Some(why) { return vm.err(.Other, why, pos) }
+        }
+        if wanted != .Look {
+            let above: Result<Option<std.sys.Stat>, Fail> = try {
+                .Ok(look_at(mut vm, std.text.from_utf8_lossy(parent_dir(path)), 0)?)
+            } catch { e => .Err(e) }
+            let has_dir = if above is .Ok(.Some(st)) { st.kind == .Dir } else { false }
+            if own_name(vm, path).in_commit {
+                text = "'$shown' does not exist"
+            } else if has_dir && wanted == .List {
+                text = "opening directory '$shown': No such file or directory"
+            } else if has_dir {
+                text = "file '$shown' does not exist"
+            }
+        }
+    }
+    vm.err(.Other, text, pos)
+}
+
+/// Where the file system has something that has to be there.
+priv fn real_place(mut vm: Vm, wanted: Wanted, path: str, pos: u32) -> str needs { World } fails { Fail } {
+    check_allowed(mut vm, path, pos)?
+    match place_of(vm, path) {
+        .Real { path: p } => p
+        .Gap => fail io_failed(mut vm, "opening", path, .IsDir, pos)
+        .Hidden => fail missing(mut vm, wanted, path, pos)
+    }
+}
+
 /// The entries of a directory.
-priv fn entries_of(mut vm: Vm, path: str, pos: u32) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Fail } {
+priv fn entries_of(mut vm: Vm, path: str, pos: u32) -> Vec<std.sys.DirEntry> needs { World } fails { Fail } {
     if path == CORE_DIR { return [std.sys.DirEntry { name: CORE_FILE, kind: .File }] }
     if in_core(path) { fail core_failed(mut vm, path, "a directory", pos) }
-    std.sys.Fs.list(path) catch { e => fail io_failed(mut vm, "opening directory", e, pos) }
+    if place_of(vm, path) is .Gap { return [] }
+    let real = real_place(mut vm, .List, path, pos)?
+    let found = std.sys.Fs.list_lossless(real) catch { e => {
+        if (vm.pure || is_early(vm, path)) && !is_there(vm, path) { fail missing(mut vm, .List, path, pos) }
+        fail io_failed(mut vm, "opening directory", path, e.kind, pos)
+    } }
+    // Paths are text here. Nothing is left out without a word.
+    for name in found.invalid {
+        let child = "$path/${std.text.from_utf8_lossy(name)}"
+        if place_of(vm, child) is .Hidden || !is_allowed(vm, child) { continue }
+        fail vm.err(.Other, "the name of the file '${shown_path(vm, child)}' is not UTF-8, which is not supported yet", pos)
+    }
+    let all = found.entries
+    if is_plain(vm, path) { return all }
+    let seen: Vec<std.sys.DirEntry> = []
+    for e in move all {
+        let child = if path == "/" { "/${e.name}" } else { "$path/${e.name}" }
+        match place_of(vm, child) {
+            .Real { .. } => if is_allowed(vm, child) { seen.push(e) }
+            .Gap => seen.push(std.sys.DirEntry { name: e.name.clone(), kind: .Dir })
+            .Hidden => {}
+        }
+    }
+    seen
+}
+
+/// Where a symbolic link leads.
+priv fn link_target(mut vm: Vm, path: str, pos: u32) -> str needs { World } fails { Fail } {
+    let real = real_place(mut vm, .Look, path, pos)?
+    std.sys.Fs.read_link(real) catch { e => {
+        if e.kind == .Invalid && is_link(real) {
+            fail vm.err(.Other, "the symbolic link '${shown_path(vm, path)}' leads to a name that is not UTF-8, which is not supported yet", pos)
+        }
+        fail io_failed(mut vm, "reading symbolic link", path, e.kind, pos)
+    } }
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Symlink
 }
 
 /// The path without the links on the way to its last component and, with `last`, without one
 /// there: `resolveSymlinks`. What does not exist stays as it is.
-priv fn resolved(mut vm: Vm, path: str, last: bool, pos: u32) -> str needs { std.sys.Fs } fails { Fail } {
+priv fn resolved(mut vm: Vm, path: str, last: bool, pos: u32) -> str needs { World } fails { Fail } {
     let links: u64 = 0
     without_links(mut vm, path, last, path, mut links, pos)?
 }
 
 /// The same for `path`, which was found on the way through `whole`, after `links` others.
-priv fn without_links(mut vm: Vm, path: str, last: bool, whole: str, mut links: u64, pos: u32) -> str needs { std.sys.Fs } fails { Fail } {
+priv fn without_links(mut vm: Vm, path: str, last: bool, whole: str, mut links: u64, pos: u32) -> str needs { World } fails { Fail } {
     let b = bytes_of(path)
     let end = b.len()
     while end > 0 && b[end - 1] == '/' { end -= 1 }
@@ -88,20 +178,27 @@ priv fn without_links(mut vm: Vm, path: str, last: bool, whole: str, mut links: 
     let dir = real_dir(mut vm, path[0..cut].clone(), whole, mut links, pos)?
     let name = path[cut..end].clone()
     if name == "" || name == "." { return dir }
-    if name == ".." { return std.text.from_utf8_lossy(parent_dir(dir)) }
+    let top = tree_top(vm, dir)
+    if name == ".." { return if dir == top { dir } else { std.text.from_utf8_lossy(parent_dir(dir)) } }
     let here = if dir == "/" { "/$name" } else { "$dir/$name" }
     if !last { return here }
     let .Some(st) = look_at(mut vm, here, pos)? else { return here }
     if st.kind != .Symlink { return here }
     links += 1
-    if links > 1024 { fail vm.err(.Other, "infinite symlink recursion in path '$whole'", pos) }
-    let to = std.sys.Fs.read_link(here) catch { e => fail io_failed(mut vm, "reading symbolic link", e, pos) }
-    without_links(mut vm, if to.starts_with("/") { to } else { "$dir/$to" }, true, whole, mut links, pos)?
+    if links > 1024 { fail vm.err(.Other, "infinite symlink recursion in path '${shown_path(vm, whole)}'", pos) }
+    let to = link_target(mut vm, here, pos)?
+    without_links(mut vm, if to.starts_with("/") { "$top$to" } else { "$dir/$to" }, true, whole, mut links, pos)?
+}
+
+/// The directory that links cannot leave: the tree with `path` as long as it has no store path. Later it
+/// is in the store with everything else, and there is no such directory.
+priv fn tree_top(vm: Vm, path: str) -> str {
+    if is_early(vm, path) && mount_of(vm, path) is .Some((_, end)) { path[0..end].clone() } else { "" }
 }
 
 /// A directory, given with the slash behind it, without links. An evaluation asks for the same
 /// ones over and over, so each is looked at only once.
-priv fn real_dir(mut vm: Vm, dir: str, whole: str, mut links: u64, pos: u32) -> str needs { std.sys.Fs } fails { Fail } {
+priv fn real_dir(mut vm: Vm, dir: str, whole: str, mut links: u64, pos: u32) -> str needs { World } fails { Fail } {
     if dir.len() <= 1 { return "/" }
     if vm.real_dirs.lookup(dir) is .Some(known) { return known }
     let here = without_links(mut vm, dir, true, whole, mut links, pos)?
@@ -110,7 +207,7 @@ priv fn real_dir(mut vm: Vm, dir: str, whole: str, mut links: u64, pos: u32) -> 
 }
 
 /// The contents of a file.
-priv fn read_contents(mut vm: Vm, path: str, pos: u32) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fail } {
+priv fn read_contents(mut vm: Vm, path: str, pos: u32) -> std.bytes.Bytes needs { World } fails { Fail } {
     let data = std.bytes.Bytes.new()
     if in_core(path) {
         if path != "$CORE_DIR/$CORE_FILE" { fail core_failed(mut vm, path, "a regular file", pos) }
@@ -118,10 +215,16 @@ priv fn read_contents(mut vm: Vm, path: str, pos: u32) -> std.bytes.Bytes needs 
         return data
     }
     // This nearly always works. If not, Nix's way tells why.
-    std.sys.Fs.read_into(path, mut data) catch { std.sys.IoError { .. } => {
+    if is_plain(vm, path) {
+        let done = try { std.sys.Fs.read_into(path, mut data)?; true } catch { std.sys.IoError { .. } => false }
+        if done { return data }
         data.clear()
-        let real = resolved(mut vm, path, true, pos)?
-        std.sys.Fs.read_into(real, mut data) catch { e => fail io_failed(mut vm, "opening", e, pos) }
+    }
+    let file = resolved(mut vm, path, true, pos)?
+    let real = real_place(mut vm, .Read, file, pos)?
+    std.sys.Fs.read_into(real, mut data) catch { e => {
+        if (vm.pure || is_early(vm, file)) && !is_there(vm, file) { fail missing(mut vm, .Read, file, pos) }
+        fail io_failed(mut vm, "opening", file, e.kind, pos)
     } }
     data
 }
@@ -157,8 +260,8 @@ priv fn parent_dir(file: str) -> [u8] from { file } {
 
 /// The value as a path: `coerceToPath`. The context of the string it came from is added
 /// to `ctx`.
-priv fn to_path(mut vm: Vm, w: u64, mut ctx: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
-    let v = force_word(mut vm, w)?
+priv fn to_path(mut vm: Vm, w: u64, mut ctx: u64, pos: u32) -> u64 needs { World } fails { Fail } {
+    let v = force_word(mut vm, w) catch { e => fail needed_at(mut vm, e, pos) }
     if tag(v) == T_PATH { return v }
     if tag(v) == T_ATTRS && vm.find(v, vm.s.to_string) == 0 {
         let cell = vm.find(v, vm.s.out_path)
@@ -177,7 +280,7 @@ priv fn to_path(mut vm: Vm, w: u64, mut ctx: u64, pos: u32) -> u64 needs { std.s
 }
 
 /// The value as a path that can be read now: `realisePath`.
-priv fn real_path(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn real_path(mut vm: Vm, w: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let ctx: u64 = 0
     let p = to_path(mut vm, w, mut ctx, pos)?
     let path = vm.text_str(p)
@@ -186,17 +289,24 @@ priv fn real_path(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fail
         let why = why_not_in_store(vm, e)
         fail vm.while_(vm.err(.Other, why, pos), "while realising the context of path '$path'", 0)
     }
+    // The result of a build can be read when it is there.
+    if (vm.pure || vm.restricted) && ctx != 0 {
+        for i in 1..vm.words[ctx] + 1 {
+            let n = store_path_len(vm, path)
+            if n != 0 && vm.name(vm.words[ctx + i].to_u32())[0] == '!' { allow(mut vm, path[0..n].clone()) }
+        }
+    }
     p
 }
 
 /// The part of a context that is not in the store, the first one for Nix: `realiseContext`. The
 /// result of a build has to be at `path`, because nothing is built.
-priv fn not_in_store(vm: Vm, ctx: u64, path: str) -> Option<u32> needs { std.sys.Fs } {
+priv fn not_in_store(vm: Vm, ctx: u64, path: str) -> Option<u32> needs { World } {
     if ctx == 0 { return .None }
     let missing: Vec<u32> = []
     for i in 1..vm.words[ctx] + 1 {
         let e = vm.words[ctx + i].to_u32()
-        let there = if vm.name(e)[0] == '!' { is_there(path) } else { is_there(context_path(vm, e)) }
+        let there = if vm.name(e)[0] == '!' { is_there(vm, path) } else { is_there(vm, context_path(vm, e)) }
         if !there { missing.push(e) }
     }
     sort_names(vm, mut missing)
@@ -205,7 +315,7 @@ priv fn not_in_store(vm: Vm, ctx: u64, path: str) -> Option<u32> needs { std.sys
 }
 
 /// What to say about it. Nothing is written, so Nix says the same about what an evaluation made.
-priv fn why_not_in_store(vm: Vm, e: u32) -> str needs { std.sys.Fs } {
+priv fn why_not_in_store(vm: Vm, e: u32) -> str needs { World } {
     let what = context_path(vm, e)
     if vm.name(e)[0] == '!' { return "cannot build '$what' during evaluation: import from derivation is not supported" }
     not_fetched(vm, what) ?? "path '$what' is not valid"
@@ -233,19 +343,54 @@ priv fn core_stat(path: str) -> Option<std.sys.Stat> {
     } else {
         return .None
     }
-    .Some(std.sys.Stat { kind, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 })
+    .Some(made_stat(kind))
+}
+
+/// The status of something that is not in the file system.
+priv fn made_stat(kind: std.sys.FileKind) -> std.sys.Stat {
+    std.sys.Stat { kind, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
 }
 
 /// The error for something there that is not `what`: "a directory" or "a regular file".
 @cold
 priv fn core_failed(mut vm: Vm, path: str, what: str, pos: u32) -> Fail {
     let problem = if core_stat(path).is_some() { "is not $what" } else { "does not exist" }
-    vm.err(.Other, "file '${shown_path(path)}' $problem", pos)
+    vm.err(.Other, "file '${shown_path(vm, path)}' $problem", pos)
 }
 
-/// A path as messages show it.
-priv fn shown_path(path: str) -> str {
+/// A path as messages show it. A pure evaluation can only read what came from an input, so the
+/// input is shown instead of its store path. That one is not even known at first.
+priv fn shown_path(vm: Vm, path: str) -> str {
+    if mount_of(vm, path) is .Some((i, end)) {
+        if vm.pure || is_early(vm, path) { return name_in(vm, i, path[end..path.len()].clone()) }
+    }
     let out: Vec<u8> = []
     push_path(mut out, path)
     std.text.from_utf8_lossy(out)
+}
+
+/// `rest` in the tree with that number.
+priv fn name_in(vm: Vm, i: u64, rest: str) -> str {
+    let name = if vm.trees[i].shown == "" { vm.trees[i].at.clone() } else { vm.trees[i].shown.clone() }
+    "$name$rest"
+}
+
+/// What the tree with a path calls it.
+priv struct OwnName {
+    text: str
+    /// Whether it is the tree itself.
+    is_top: bool
+    /// Whether the tree is not in the file system for Nix, but a commit.
+    in_commit: bool
+}
+
+priv fn own_name(vm: Vm, path: str) -> OwnName {
+    if mount_of(vm, path) is .Some((i, end)) {
+        let is_top = end == path.len()
+        let in_commit = vm.trees[i].shown.starts_with("«")
+        let rest = if is_top && in_commit { "/" } else { path[end..path.len()].clone() }
+        return OwnName { text: name_in(vm, i, rest), is_top, in_commit }
+    }
+    let is_top = path == "/" || (vm.pure && store_path_len(vm, path) == path.len())
+    OwnName { text: shown_path(vm, path), is_top, in_commit: false }
 }

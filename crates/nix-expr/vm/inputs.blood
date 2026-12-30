@@ -1,0 +1,645 @@
+namespace nix_expr.vm
+
+// Inputs: what `fetchTree`, `fetchGit` and the inputs of flakes stand for. An input is a set of
+// attributes, see `flakeref.blood`, and here it leads to files. This is what Nix has in
+// `fetchers.cc`, `input-cache.cc`, `path.cc` and `git.cc` of libfetchers, except that the files stay
+// where they are if they are on this disk, and that everything else goes through a cache of its own.
+
+/// Nix's settings for inputs.
+pub struct FetchSettings {
+    /// `allow-dirty` and `warn-dirty`: whether a work tree of Git can have changes.
+    pub allow_dirty: bool
+    pub warn_dirty: bool
+    /// `trust-tarballs-from-git-forges`: whether a commit alone is enough to lock an input of GitHub.
+    pub trust_forges: bool
+    /// `flake-registry`: the last registry, a file or a URL. Without one there is none.
+    pub registry: str
+    /// `use-registries`: whether the inputs of a flake can be names from a registry.
+    pub use_registries: bool
+    /// `allowed-uris`: what a restricted evaluation can use.
+    pub allowed_uris: Vec<str>
+    /// `tarball-ttl`: for how many seconds something that was downloaded is as good as new.
+    pub ttl: u64
+    /// `access-tokens`: passwords for GitHub and the like, by the start of a URL such as `host/owner`.
+    pub tokens: std.Map<str, str>
+    /// `accept-flake-config`: whether a flake on the command line can change every setting.
+    pub accept_config: bool
+}
+
+impl std.Default for FetchSettings {
+    fn default() -> FetchSettings {
+        FetchSettings { allow_dirty: true, warn_dirty: true, trust_forges: true, registry: "", use_registries: true, allowed_uris: [], ttl: 3600, tokens: Map.new(), accept_config: false }
+    }
+}
+
+/// An input that was fetched.
+priv struct Fetched {
+    /// Its files: a number in `Vm.trees`.
+    tree: u64
+    /// What a registry made of it.
+    resolved: std.Map<str, RefAttr>
+    /// The input itself, with everything that was found out about it, such as the commit of a branch.
+    locked: std.Map<str, RefAttr>
+    /// The directory with the `flake.nix`, if a registry says one.
+    dir: str
+}
+
+/// A number that is only counted if something needs it: how many commits there are up to one.
+priv struct RevCount {
+    repo: str
+    rev: str
+    /// What messages call the repository.
+    shown: str
+}
+
+/// Which registries can say what a name stands for.
+@derive(Copy, Eq)
+priv enum Registries {
+    None
+    /// The global one and the command line.
+    Limited
+    All
+}
+
+priv const ZERO_REV: str = "0000000000000000000000000000000000000000"
+
+// ---- attributes ----
+
+priv fn as_fail(mut vm: Vm, e: BadRef) -> Fail { vm.err(.Other, e.text.clone(), 0) }
+
+priv fn input_text(mut vm: Vm, input: std.Map<str, RefAttr>, name: str) -> Option<str> fails { Fail } {
+    ref_text(input, name) catch { e => fail as_fail(mut vm, e) }
+}
+
+priv fn input_flag(mut vm: Vm, input: std.Map<str, RefAttr>, name: str) -> bool fails { Fail } {
+    ref_flag(input, name) catch { e => fail as_fail(mut vm, e) }
+}
+
+/// The type of an input, such as `git`.
+priv fn input_type(input: std.Map<str, RefAttr>) -> str {
+    if input.lookup("type") is .Some(.Text { s }) { s } else { "" }
+}
+
+/// The commit of an input.
+priv fn input_rev(mut vm: Vm, input: std.Map<str, RefAttr>) -> Option<str> fails { Fail } {
+    let .Some(s) = input_text(mut vm, input, "rev")? else { return .None }
+    .Some(ref_commit(s) catch { e => fail as_fail(mut vm, e) })
+}
+
+/// The hash of the NAR of an input, if it has one.
+priv fn input_hash(mut vm: Vm, input: std.Map<str, RefAttr>) -> Option<Vec<u8>> fails { Fail } {
+    let hash = ref_hash(input) catch { e => fail as_fail(mut vm, e) }
+    if hash is .Some(h) { .Some(h.bytes.clone()) } else { .None }
+}
+
+/// A SHA-256 as in `narHash`.
+priv fn sri_text(hash: [u8]) -> str { "sha256-${nix_util.base64.encode(hash)}" }
+
+/// The URL of an input: `Input::to_string`.
+priv fn input_url(mut vm: Vm, input: std.Map<str, RefAttr>) -> str fails { Fail } {
+    let url = ref_to_url(input, mut []) catch { e => fail as_fail(mut vm, e) }
+    url_text(url)
+}
+
+/// Whether an input is exactly the one that somebody locked, so that nothing about it can change.
+priv fn is_final(input: std.Map<str, RefAttr>) -> bool {
+    if input.lookup("__final") is .Some(.Flag { b }) { b } else { false }
+}
+
+/// Whether an input can be fetched without a registry.
+priv fn is_direct(input: std.Map<str, RefAttr>) -> bool { input_type(input) != "indirect" }
+
+/// Whether an input always leads to the same files: `Input::isLocked`.
+priv fn is_locked(mut vm: Vm, input: std.Map<str, RefAttr>) -> bool fails { Fail } {
+    match input_type(input) {
+        "git" => if input_rev(mut vm, input)? is .Some(rev) { rev != ZERO_REV } else { false }
+        "hg" => input.contains("rev")
+        "github" | "gitlab" | "sourcehut" => input.contains("rev") && (vm.fetch.trust_forges || input.contains("narHash"))
+        "path" | "tarball" | "file" => input.contains("narHash")
+        _ => false
+    }
+}
+
+/// The store path that an input has or will have.
+priv fn input_store_path(mut vm: Vm, input: std.Map<str, RefAttr>, hash: [u8]) -> str fails { Fail } {
+    let name = input_text(mut vm, input, "name")? ?? "source"
+    let path = fixed_path(vm, true, b"sha256", hash, bytes_of(name))
+    check_store_name(mut vm, path, 0)?
+    std.text.from_utf8_lossy(path)
+}
+
+// ---- fetching ----
+
+/// Fetches an input, unless that was done before: `InputCache::getAccessor`. The result is its
+/// number in `Vm.fetched`.
+priv fn fetched_input(
+    mut vm: Vm, input: std.Map<str, RefAttr>, registries: Registries,
+) -> u64 needs { World } fails { Fail } {
+    let key = ref_json(input)
+    if vm.fetched_by.lookup(key) is .Some(i) { return i }
+    let done = if is_direct(input) {
+        let (tree, locked) = fetch_input(mut vm, input)?
+        Fetched { tree: tree, resolved: input.clone(), locked: locked, dir: "" }
+    } else {
+        if registries == .None {
+            let url = input_url(mut vm, input)?
+            fail vm.err(.Other, "'$url' is an indirect flake reference, but registry lookups are not allowed", 0)
+        }
+        let (found, dir) = look_up_registries(mut vm, input, registries)?
+        let i = fetched_input(mut vm, found, .None)?
+        Fetched { tree: vm.fetched[i].tree, resolved: found, locked: vm.fetched[i].locked.clone(), dir: dir }
+    }
+    let i = vm.fetched.len()
+    vm.fetched.push(done)
+    vm.fetched_by.insert(key, i)
+    i
+}
+
+/// Fetches an input that needs no registry, and checks that it is what was asked for:
+/// `Input::getAccessor`. The result is the number of its tree and what it is exactly.
+priv fn fetch_input(
+    mut vm: Vm, input: std.Map<str, RefAttr>,
+) -> (u64, std.Map<str, RefAttr>) needs { World } fails { Fail } {
+    let done: Result<(u64, std.Map<str, RefAttr>), Fail> = try {
+        let (tree, locked) = fetch_any(mut vm, input)?
+        locked.insert("__final", .Flag { b: true })
+        check_locks(mut vm, input, mut locked)?
+        .Ok((tree, locked))
+    } catch { e => .Err(e) }
+    match done {
+        .Ok(found) => found
+        .Err(e) => {
+            let error = vm.error.clone()
+            let url = input_url(mut vm, input)?
+            vm.error = error
+            fail vm.while_(e, "while fetching the input '$url'", 0)
+        }
+    }
+}
+
+priv fn fetch_any(
+    mut vm: Vm, input: std.Map<str, RefAttr>,
+) -> (u64, std.Map<str, RefAttr>) needs { World } fails { Fail } {
+    // Something that is known by its hash can be here already.
+    if is_final(input) {
+        if input_hash(mut vm, input)? is .Some(hash) {
+            let path = input_store_path(mut vm, input, hash)?
+            let dir = if std.sys.Fs.exists(path) ?? false { path } else {
+                vm.cache.tree(nix_util.base_nix32.encode(hash)) ?? ""
+            }
+            if dir != "" {
+                let url = input_url(mut vm, input)?
+                let tree = whole_tree(dir, "«$url»")
+                tree.hash = hash
+                return (add_tree(mut vm, tree), input.clone())
+            }
+        }
+    }
+    let (tree, locked) = match input_type(input) {
+        "path" => fetch_path(mut vm, input)?
+        "git" => fetch_git(mut vm, input)?
+        "file" => fetch_web_file(mut vm, input)?
+        "tarball" => fetch_web_archive(mut vm, input)?
+        "github" | "gitlab" | "sourcehut" => fetch_forge(mut vm, input)?
+        "hg" => fail vm.err(.Other, "Mercurial repositories are not supported", 0)
+        "indirect" => {
+            let url = input_url(mut vm, input)?
+            fail vm.err(.Other, "indirect input '$url' cannot be fetched directly", 0)
+        }
+        _ => fail vm.err(.Other, "cannot fetch unsupported input '${ref_json(input)}'", 0)
+    }
+    (add_tree(mut vm, tree), locked)
+}
+
+/// Fails if an input that was fetched is not the one that was asked for: `Input::checkLocks`.
+priv fn check_locks(
+    mut vm: Vm, wanted: std.Map<str, RefAttr>, mut got: std.Map<str, RefAttr>,
+) fails { Fail } {
+    let want_hash = input_hash(mut vm, wanted)?
+    let got_hash = input_hash(mut vm, got)?
+    if is_final(wanted) {
+        // A hash can be written in more than one way.
+        let want = wanted.clone()
+        if want_hash is .Some(h) { want.insert("narHash", .Text { s: sri_text(h) }) }
+        if got_hash is .Some(h) { got.insert("narHash", .Text { s: sri_text(h) }) }
+        for name in ref_names(want) {
+            let .Some(a) = want.lookup(name) else { continue }
+            let .Some(b) = got.lookup(name) else { continue }
+            if a != b {
+                let text = "mismatch in field '$name' of input '${ref_json(want)}', got '${ref_json(got)}'"
+                fail vm.err(.Other, text, 0)
+            }
+        }
+        got = want
+        return
+    }
+    if want_hash is .Some(h) {
+        let found = if got_hash is .Some(g) { if std.bytes.eq(g, h) { "" } else { "'${sri_text(g)}'" } } else { "none" }
+        if found != "" {
+            let url = input_url(mut vm, wanted)?
+            fail hash_mismatch(mut vm, "NAR hash mismatch in input '$url', expected '${sri_text(h)}' but got $found")
+        }
+    }
+    if input_rev(mut vm, wanted)? is .Some(rev) {
+        if input_rev(mut vm, got)? != .Some(rev.clone()) {
+            let url = input_url(mut vm, got)?
+            fail vm.err(.Other, "'rev' attribute mismatch in input '$url', expected $rev", 0)
+        }
+    }
+}
+
+/// The error for files that are not what somebody said. The Nix programs then end with 102.
+@cold
+priv fn hash_mismatch(mut vm: Vm, text: str) -> Fail {
+    let e = vm.err(.Other, text.clone(), 0)
+    vm.error.status = 102
+    e
+}
+
+// ---- directories ----
+
+/// A `path:` input. Nix copies it to the store, but only its hash is needed.
+priv fn fetch_path(mut vm: Vm, input: std.Map<str, RefAttr>) -> (Tree, std.Map<str, RefAttr>) needs { World } fails { Fail } {
+    let path = need_ref_text(input, "path") catch { e => fail as_fail(mut vm, e) }
+    if !path.starts_with("/") {
+        let url = input_url(mut vm, input)?
+        fail vm.err(.Other, "cannot fetch input '$url' because it uses a relative path", 0)
+    }
+    let dir = canon_path(mut vm, "/", path)
+    let tree = if mount_of(vm, dir) is .Some((i, end)) {
+        part_of_tree(vm.trees[i], dir[end..dir.len()].clone())
+    } else {
+        whole_tree(dir, "")
+    }
+    let locked = input.clone()
+    // The store path of a tree stays the same, but the times of files in the store say nothing.
+    let is_stored = is_store_path(vm, dir) && dir.len() == vm.store_dir.len() + 40 && dir.ends_with("-source")
+    if is_stored && (std.sys.Fs.exists(dir) ?? false) {
+        if !locked.contains("lastModified") { locked.insert("lastModified", .Number { n: 0 }) }
+        return (tree, locked)
+    }
+    if !(std.sys.Fs.exists(tree.dir) ?? false) {
+        fail vm.err(.Other, "opening file \"$dir\": No such file or directory", 0)
+    }
+    let i = add_tree(mut vm, tree.clone())
+    vm.newest = 0
+    tree.hash = tree_hash(mut vm, i, 0)?
+    // Nix has copied it already when somebody reads it.
+    tree.shown = input_store_path(mut vm, input, tree.hash.clone())?
+    if !locked.contains("lastModified") {
+        locked.insert("lastModified", .Number { n: std.num.max(vm.newest, 0).to_u64() })
+    }
+    (tree, locked)
+}
+
+// ---- Git ----
+
+priv fn git_failed(mut vm: Vm, e: nix_fetchers.git_source.GitProblem) -> Fail { vm.err(.Other, e.text.clone(), 0) }
+
+priv fn fetch_git(mut vm: Vm, input: std.Map<str, RefAttr>) -> (Tree, std.Map<str, RefAttr>) needs { World } fails { Fail } {
+    let has_keys = input.contains("publicKey") || input.contains("publicKeys")
+    if if input.contains("verifyCommit") { input_flag(mut vm, input, "verifyCommit")? } else { has_keys } {
+        fail vm.err(.Other, "the signatures of commits cannot be checked yet, so 'verifyCommit' and public keys are not supported", 0)
+    }
+    let text = need_ref_text(input, "url") catch { e => fail as_fail(mut vm, e) }
+    let url = nix_util.url.parse_url(text, false) catch { e => fail vm.err(.Other, e.message(text), 0) }
+    let rev = input_rev(mut vm, input)?
+    let local = ""
+    if url.scheme == "file" {
+        let path = nix_util.url.url_path_to_path(url.path) catch { e => fail vm.err(.Other, e.message(text), 0) }
+        // A bare repository is treated like one on another machine.
+        if !(std.sys.Fs.exists(path) ?? false) || (std.sys.Fs.exists("$path/.git") ?? false) {
+            if !path.starts_with("/") {
+                log_line(mut vm, "warning: Fetching Git repository '$text', which uses a path relative to the current directory. This is not supported and will stop working in a future release. See https://github.com/NixOS/nix/issues/12281 for details.")
+            }
+            local = vm.absolute(path)?
+        }
+    }
+    let submodules = input_flag(mut vm, input, "submodules")?
+    let export_ignore = input_flag(mut vm, input, "exportIgnore")?
+    if submodules && export_ignore {
+        fail vm.err(.Other, "exportIgnore and submodules are not supported together yet", 0)
+    }
+    if local != "" && rev is .None && !input.contains("ref") { return git_work_tree(mut vm, input, local)? }
+    git_commit(mut vm, input, local, url)?
+}
+
+/// The work tree of a repository with everything that is tracked, changed or not:
+/// `getAccessorFromWorkdir`.
+priv fn git_work_tree(
+    mut vm: Vm, input: std.Map<str, RefAttr>, path: str,
+) -> (Tree, std.Map<str, RefAttr>) needs { World } fails { Fail } {
+    let export_ignore = input_flag(mut vm, input, "exportIgnore")?
+    let with_submodules = input_flag(mut vm, input, "submodules")?
+    let source = nix_fetchers.git_source.open(path) catch { e => fail git_failed(mut vm, e) }
+    let found = source.work_tree(export_ignore) catch { e => fail git_failed(mut vm, e) }
+    let head = source.head() catch { e => fail git_failed(mut vm, e) }
+    let tree = Tree { dir: path.clone(), shown: path.clone(), is_work_tree: true, parts: Map.new(), hash: [], at: "" }
+    let dirty = found.dirty
+    for file in found.files { add_part(mut tree.parts, file, .Whole) }
+    for dir in found.dirs { if !tree.parts.contains(dir) { add_part(mut tree.parts, dir, .Dir) } }
+    for sub in found.submodules {
+        if !with_submodules || sub.url == "" {
+            add_part(mut tree.parts, sub.path, .Gap)
+            continue
+        }
+        let at = "$path/${sub.path}"
+        let attrs: std.Map<str, RefAttr> = Map.new()
+        attrs.insert("type", .Text { s: "git" })
+        attrs.insert("url", .Text { s: at.clone() })
+        attrs.insert("exportIgnore", .Flag { b: export_ignore })
+        attrs.insert("submodules", .Flag { b: true })
+        check_ref_attrs(vm, mut attrs, mut []) catch { e => fail as_fail(mut vm, e) }
+        let (i, locked) = fetch_input(mut vm, attrs)?
+        if !locked.contains("rev") { dirty = true }
+        if vm.trees[i].dir != at { fail vm.err(.Other, "Git submodule '$at' is not checked out", 0) }
+        add_part(mut tree.parts, sub.path, .Dir)
+        for (name, part) in vm.trees[i].parts.entries() { tree.parts.insert("${sub.path}/$name", part) }
+    }
+    let locked = input.clone()
+    if !dirty {
+        let name = source.head_ref() catch { e => fail git_failed(mut vm, e) }
+        if name is .Some(r) { locked.insert("ref", .Text { s: r }) }
+        locked.insert("rev", .Text { s: head.clone() ?? ZERO_REV })
+        if !input_flag(mut vm, input, "shallow")? {
+            locked.insert("revCount", if head is .Some(rev) { rev_count_later(mut vm, path, rev, path) } else { .Number { n: 0 } })
+        }
+    } else {
+        if !vm.fetch.allow_dirty { fail vm.err(.Other, "Git tree '$path' is dirty", 0) }
+        if vm.fetch.warn_dirty { log_line(mut vm, "warning: Git tree '$path' is dirty") }
+        if head is .Some(rev) {
+            locked.insert("dirtyRev", .Text { s: "$rev-dirty" })
+            locked.insert("dirtyShortRev", .Text { s: "${rev[0..7]}-dirty" })
+        }
+    }
+    let time: i64 = if head is .Some(rev) { source.time_of(rev) catch { e => fail git_failed(mut vm, e) } } else { 0 }
+    locked.insert("lastModified", .Number { n: std.num.max(time, 0).to_u64() })
+    (tree, locked)
+}
+
+priv fn rev_count_later(mut vm: Vm, repo: str, rev: str, shown: str) -> RefAttr {
+    vm.rev_counts.push(RevCount { repo: repo.clone(), rev: rev.clone(), shown: shown.clone() })
+    .Count { i: vm.rev_counts.len() - 1 }
+}
+
+/// Counts what `rev_count_later` promised.
+priv fn count_revs(mut vm: Vm, i: u64) -> u64 needs { World } fails { Fail } {
+    let RevCount { repo, rev, shown } = vm.rev_counts[i].clone()
+    let source = nix_fetchers.git_source.open(repo) catch { e => fail git_failed(mut vm, e) }
+    if source.is_shallow() {
+        fail vm.err(.Other, "'$shown' is a shallow Git repository, so 'revCount' is not available", 0)
+    }
+    let key = "git $rev count"
+    if vm.cache.facts(key) is .Some(facts) {
+        if facts.lookup("revCount") is .Some(s) { if ref_number(s) is .Some(n) { return n } }
+    }
+    let n = source.count(rev) catch { e => fail git_failed(mut vm, e) }
+    let facts: std.Map<str, str> = Map.new()
+    facts.insert("revCount", "$n")
+    vm.cache.remember(key, facts)
+    n
+}
+
+/// A commit of a repository: `getAccessorFromCommit`. `local` is where the repository is, or empty
+/// if `url` leads to another machine or to a bare one.
+priv fn git_commit(
+    mut vm: Vm, input: std.Map<str, RefAttr>, local: str, url: nix_util.url.ParsedURL,
+) -> (Tree, std.Map<str, RefAttr>) needs { World } fails { Fail } {
+    let repo = local.clone()
+    let shown_repo = local.clone()
+    let name = ""
+    if local == "" {
+        // Parameters of a URL mean something for a server, but not for a file. An old lock file can
+        // have the directory of the flake as one.
+        let far = url.clone()
+        if url.scheme == "file" { far.query = Map.new() } else { far.query.remove("dir") }
+        shown_repo = url_text(far)
+        let (copy, branch) = fetch_repo(mut vm, input, shown_repo)?
+        repo = copy
+        name = branch
+    }
+    let source = nix_fetchers.git_source.open(repo) catch { e => fail git_failed(mut vm, e) }
+    if name == "" {
+        name = input_text(mut vm, input, "ref")? ?? (source.head_ref() catch { e => fail git_failed(mut vm, e) }) ?? "HEAD"
+    }
+    let rev = input_rev(mut vm, input)? ?? (source.resolve(name) catch { e => fail git_failed(mut vm, e) })
+    let locked = input.clone()
+    locked.insert("ref", .Text { s: name.clone() })
+    locked.insert("rev", .Text { s: rev.clone() })
+    if !locked.contains("lastModified") {
+        let time = source.time_of(rev) catch { e => fail git_failed(mut vm, e) }
+        locked.insert("lastModified", .Number { n: std.num.max(time, 0).to_u64() })
+    }
+    if !locked.contains("revCount") && !input_flag(mut vm, input, "shallow")? {
+        locked.insert("revCount", rev_count_later(mut vm, repo, rev, shown_repo))
+    }
+    let shown = input_url(mut vm, locked)?
+    let (dir, hash) = commit_files(mut vm, mut source, locked, name, rev)?
+    let tree = whole_tree(dir, "«$shown»")
+    tree.hash = hash
+    (tree, locked)
+}
+
+/// Where the files of a commit are, and the hash of their NAR.
+priv fn commit_files(
+    mut vm: Vm, mut source: nix_fetchers.git_source.GitSource, input: std.Map<str, RefAttr>, name: str, rev: str,
+) -> (str, Vec<u8>) needs { World } fails { Fail } {
+    let export_ignore = input_flag(mut vm, input, "exportIgnore")?
+    let submodules = input_flag(mut vm, input, "submodules")?
+    let lfs = input_flag(mut vm, input, "lfs")?
+    let key = "git $rev${if submodules { ";s" } else { "" }}${if export_ignore { ";e" } else { "" }}${if lfs { ";l" } else { "" }}"
+    if vm.cache.facts(key) is .Some(facts) {
+        if known_tree(mut vm, facts) is .Some(found) { return found }
+    }
+    let dir = new_tree(mut vm)?
+    let done: Result<(str, Vec<u8>), Fail> = try {
+        std.sys.Fs.create_dir_mode(dir, 0o755) catch { e => fail not_cached(mut vm, e) }
+        let options = nix_fetchers.git_source.FileOptions { export_ignore: export_ignore, lfs: lfs }
+        source.write_files(rev, dir, options) catch { e => fail git_failed(mut vm, e) }
+        if submodules { add_submodules(mut vm, mut source, dir, name, rev, lfs)? }
+        .Ok(keep_tree(mut vm, dir, key, Map.new())?)
+    } catch { e => .Err(e) }
+    if done is .Err(_) { vm.cache.drop(dir) }
+    match done {
+        .Ok(found) => found
+        .Err(e) => fail e
+    }
+}
+
+/// Puts the submodules of a commit to its files at `dir`.
+priv fn add_submodules(
+    mut vm: Vm, mut source: nix_fetchers.git_source.GitSource, dir: str, name: str, rev: str, lfs: bool,
+) needs { World } fails { Fail } {
+    for sub in (source.submodules_of(rev) catch { e => fail git_failed(mut vm, e) }) {
+        let attrs: std.Map<str, RefAttr> = Map.new()
+        let at = source.submodule_url(sub.url) catch { e => fail git_failed(mut vm, e) }
+        attrs.insert("type", .Text { s: "git" })
+        attrs.insert("url", .Text { s: at })
+        if sub.branch != "" { attrs.insert("ref", .Text { s: if sub.branch == "." { name.clone() } else { sub.branch.clone() } }) }
+        attrs.insert("rev", .Text { s: sub.rev.clone() })
+        attrs.insert("exportIgnore", .Flag { b: false })
+        attrs.insert("submodules", .Flag { b: true })
+        attrs.insert("lfs", .Flag { b: lfs })
+        attrs.insert("allRefs", .Flag { b: true })
+        check_ref_attrs(vm, mut attrs, mut []) catch { e => fail as_fail(mut vm, e) }
+        let (i, _) = fetch_input(mut vm, attrs)?
+        copy_files(vm.trees[i].dir, "$dir/${sub.path}") catch {
+            std.sys.IoError { kind, path } => fail not_cached(mut vm, std.sys.IoError { kind: kind, path: path })
+            nix_fetchers.git_source.GitProblem { text } => fail vm.err(.Other, text, 0)
+        }
+    }
+}
+
+/// Copies what is in the directory `from` to `to`, which is an empty one.
+priv fn copy_files(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, nix_fetchers.git_source.GitProblem } {
+    let found = std.sys.Fs.list_lossless(from)?
+    for name in found.invalid { let _ = nix_fetchers.git_source.name_text(name)? }
+    for e in found.entries {
+        let old = "$from/${e.name}"
+        let new = "$to/${e.name}"
+        match e.kind {
+            .Dir => {
+                std.sys.Fs.create_dir_mode(new, 0o755)?
+                copy_files(old, new)?
+            }
+            .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(old)?, new)?
+            _ => { let _ = std.sys.Fs.copy_file(old, new)? }
+        }
+    }
+}
+
+// ---- the cache ----
+
+/// A place for the files of something that is being fetched.
+priv fn new_tree(mut vm: Vm) -> str needs { World } fails { Fail } {
+    if vm.cache.dir == "" { fail no_cache(mut vm) }
+    vm.cache.new_tree() catch { e => fail not_cached(mut vm, e) }
+}
+
+@cold
+priv fn no_cache(mut vm: Vm) -> Fail {
+    vm.err(.Other, "there is no directory for the cache: neither $$XDG_CACHE_HOME nor $$HOME is set", 0)
+}
+
+@cold
+priv fn not_cached(mut vm: Vm, e: std.sys.IoError) -> Fail {
+    vm.err(.Other, "cannot write to the cache: '${e.path}': ${e.kind.message()}", 0)
+}
+
+/// Takes what was written to `dir` into the cache, and writes down that it belongs to `key`. The
+/// result is where it is now, and the hash of its NAR.
+priv fn keep_tree(
+    mut vm: Vm, dir: str, key: str, move facts: std.Map<str, str>,
+) -> (str, Vec<u8>) needs { World } fails { Fail } {
+    let i = add_tree(mut vm, whole_tree(dir, dir))
+    let hash = tree_hash(mut vm, i, 0)?
+    let kept = vm.cache.keep(dir, nix_util.base_nix32.encode(hash)) catch { e => fail not_cached(mut vm, e) }
+    vm.trees[i].dir = kept.clone()
+    facts.insert("narHash", sri_text(hash))
+    vm.cache.remember(key, facts)
+    (kept, hash)
+}
+
+/// The files that belong to something that is known, if they are still here, and their hash.
+priv fn known_tree(mut vm: Vm, facts: std.Map<str, str>) -> Option<(str, Vec<u8>)> needs { World } {
+    let .Some(text) = facts.lookup("narHash") else { return .None }
+    let hash = hash_of(text)
+    if hash.is_empty() { return .None }
+    if vm.cache.tree(nix_util.base_nix32.encode(hash)) is .Some(dir) { return .Some((dir, hash)) }
+    let path = std.text.from_utf8_lossy(fixed_path(vm, true, b"sha256", hash, b"source"))
+    if std.sys.Fs.exists(path) ?? false { .Some((path, hash)) } else { .None }
+}
+
+// ---- values ----
+
+/// Makes a tree appear at its store path, which is the result. The input can say its name.
+priv fn mount_tree(mut vm: Vm, tree: u64, input: std.Map<str, RefAttr>) -> str needs { World } fails { Fail } {
+    let hash = tree_hash(mut vm, tree, 0)?
+    let path = input_store_path(mut vm, input, hash)?
+    mount(mut vm, tree, path)
+    path
+}
+
+/// Makes a fetched input appear in the store: `EvalState::mountInput`. `original` is what was asked
+/// for. The result is the store path. `locked` gets the hash.
+priv fn mount_input(
+    mut vm: Vm, tree: u64, mut locked: std.Map<str, RefAttr>, original: std.Map<str, RefAttr>,
+) -> str needs { World } fails { Fail } {
+    let path = mount_tree(mut vm, tree, locked)?
+    let hash = vm.trees[tree].hash.clone()
+    locked.insert("narHash", .Text { s: sri_text(hash) })
+    if input_hash(mut vm, original)? is .Some(want) {
+        if !std.bytes.eq(want, hash) {
+            let url = input_url(mut vm, original)?
+            // Nix says it the wrong way round.
+            let text = "NAR hash mismatch in input '$url', expected '${sri_text(hash)}' but got '${sri_text(want)}'"
+            fail hash_mismatch(mut vm, text)
+        }
+    }
+    path
+}
+
+/// The set for a fetched input: `emitTreeAttrs`. `is_fetch_git` is for the attributes that
+/// `fetchGit` always has, `dirty` hides the commit.
+priv fn tree_attrs(
+    mut vm: Vm, path: str, input: std.Map<str, RefAttr>, is_fetch_git: bool, dirty: bool,
+) -> u64 fails { Fail } {
+    let out: Vec<(u64, u64)> = []
+    let at = vm.store_str(bytes_of(path))
+    put(mut vm, mut out, "outPath", at)
+    if input_hash(mut vm, input)? is .Some(hash) { put_text(mut vm, mut out, "narHash", sri_text(hash)) }
+    if input_type(input) == "git" {
+        let on = input_flag(mut vm, input, "submodules")?
+        put(mut vm, mut out, "submodules", from_bool(on))
+    }
+    if !dirty {
+        let rev = input_rev(mut vm, input)?
+        if rev is .None && is_fetch_git { rev = .Some(ZERO_REV) }
+        if rev is .Some(r) {
+            put_text(mut vm, mut out, "rev", r)
+            put_text(mut vm, mut out, "shortRev", r[0..7].clone())
+        }
+        match input.lookup("revCount") {
+            .Some(.Number { n }) => { let w = vm.int(n.to_i64()); put(mut vm, mut out, "revCount", w) }
+            .Some(.Count { i }) => {
+                let d = vm.words.len()
+                vm.words.push(APP_REV_COUNT)
+                vm.words.push(i)
+                put(mut vm, mut out, "revCount", pack(T_APP, 0, d))
+            }
+            _ => if is_fetch_git { let w = vm.int(0); put(mut vm, mut out, "revCount", w) }
+        }
+    }
+    if input_text(mut vm, input, "dirtyRev")? is .Some(rev) {
+        put_text(mut vm, mut out, "dirtyRev", rev)
+        put_text(mut vm, mut out, "dirtyShortRev", input_text(mut vm, input, "dirtyShortRev")? ?? "")
+    }
+    if input.lookup("lastModified") is .Some(.Number { n }) {
+        let w = vm.int(n.to_i64())
+        put(mut vm, mut out, "lastModified", w)
+        put_text(mut vm, mut out, "lastModifiedDate", date_text(n))
+    }
+    vm.make_attrs(mut out)
+}
+
+/// A number of seconds since 1970 as a date such as `20261230182920`.
+priv fn date_text(seconds: u64) -> str {
+    let date = std.time.civil_from_days(std.num.min(seconds / 86_400, std.time.CIVIL_MAX_DAY.to_u64()).to_i64())
+    let out = "${date.year}"
+    while out.len() < 4 { out = "0$out" }
+    for n in [date.month.to_u64(), date.day.to_u64(), seconds % 86_400 / 3600, seconds % 3600 / 60, seconds % 60] {
+        if n < 10 { out.push("0") }
+        out.push("$n")
+    }
+    out
+}
+
+priv fn put(mut vm: Vm, mut out: Vec<(u64, u64)>, name: str, w: u64) {
+    let sym = vm.intern(name)
+    out.push((sym.to_u64() << 32, w))
+}
+
+priv fn put_text(mut vm: Vm, mut out: Vec<(u64, u64)>, name: str, text: str) {
+    let w = vm.str_of(text, 0)
+    put(mut vm, mut out, name, w)
+}

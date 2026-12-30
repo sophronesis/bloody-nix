@@ -44,7 +44,7 @@ priv struct Draft {
 }
 
 /// `builtins.derivationStrict`: `{ drvPath, <output> = <path>; .. }`.
-priv fn derivation_strict(mut vm: Vm, arg: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn derivation_strict(mut vm: Vm, arg: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let set = want_attrs(mut vm, arg, pos)?
     let cell = vm.find(set, vm.s.name)
     if cell == 0 { fail no_attr(mut vm, set, vm.s.name, pos) }
@@ -55,7 +55,7 @@ priv fn derivation_strict(mut vm: Vm, arg: u64, pos: u32) -> u64 needs { std.sys
     derive(mut vm, set, name, pos) catch { e => fail vm.while_(e, "while evaluating derivation '$text'", 0) }
 }
 
-priv fn derive(mut vm: Vm, set: u64, name: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn derive(mut vm: Vm, set: u64, name: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     if !is_store_name(vm.text(name)) {
         let why = name_problem(vm.text(name))
         fail vm.err(.Other, "invalid derivation name: $why. Please pass a different 'name'.", pos)
@@ -93,7 +93,7 @@ priv fn derive(mut vm: Vm, set: u64, name: u64, pos: u32) -> u64 needs { std.sys
     finish(mut vm, d, pos)?
 }
 
-priv fn bool_attr(mut vm: Vm, set: u64, sym: u32, pos: u32) -> bool needs { std.sys.Fs } fails { Fail } {
+priv fn bool_attr(mut vm: Vm, set: u64, sym: u32, pos: u32) -> bool needs { World } fails { Fail } {
     let cell = vm.find(set, sym)
     if cell == 0 { return false }
     want_bool(mut vm, vm.share(cell), pos)?
@@ -107,7 +107,7 @@ priv const OUTPUT_CHECKS: [str; 6] = [
 /// Adds one attribute to the draft.
 priv fn read_attr(
     mut vm: Vm, mut d: Draft, mut json: Vec<u8>, sym: u32, cell: u64, structured: bool, ignore_nulls: bool, pos: u32,
-) needs { std.sys.Fs } fails { Fail } {
+) needs { World } fails { Fail } {
     if ignore_nulls && force(mut vm, cell)? == NULL { return }
     if sym == vm.s.content_addressed || sym == vm.s.impure {
         if want_bool(mut vm, vm.share(cell), pos)? {
@@ -239,7 +239,7 @@ priv fn put_env(vm: Vm, mut d: Draft, sym: u32, value: u64) {
 }
 
 /// Turns the contexts of all strings into inputs.
-priv fn split_context(mut vm: Vm, mut d: Draft, pos: u32) needs { std.sys.Fs } fails { Fail } {
+priv fn split_context(mut vm: Vm, mut d: Draft, pos: u32) needs { World } fails { Fail } {
     if d.ctx == 0 { return }
     let deep: Vec<u32> = []
     for i in 1..vm.words[d.ctx] + 1 {
@@ -301,7 +301,7 @@ priv fn output_of(mut vm: Vm, e: u32) -> (u32, u32) {
 }
 
 /// Computes the hashes and the resulting set.
-priv fn finish(mut vm: Vm, move d: Draft, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn finish(mut vm: Vm, move d: Draft, pos: u32) -> u64 needs { World } fails { Fail } {
     let fixed = d.hash != 0
     let real: Vec<u8> = []
     let hashed: Vec<u8> = []
@@ -491,7 +491,7 @@ priv fn push_inputs(vm: Vm, mut out: Vec<u8>, drvs: Vec<(u32, u32)>) {
 }
 
 /// The same with every derivation replaced by its hash, sorted by hash.
-priv fn push_hashed_inputs(mut vm: Vm, mut out: Vec<u8>, drvs: Vec<(u32, u32)>, pos: u32) needs { std.sys.Fs } fails { Fail } {
+priv fn push_hashed_inputs(mut vm: Vm, mut out: Vec<u8>, drvs: Vec<(u32, u32)>, pos: u32) needs { World } fails { Fail } {
     let xs: Vec<(u64, u32)> = []
     let out_name = vm.intern("out")
     for x in drvs {
@@ -527,7 +527,7 @@ priv fn push_hashed_inputs(mut vm: Vm, mut out: Vec<u8>, drvs: Vec<(u32, u32)>, 
 
 /// The entry of a derivation in `Vm.drvs`. One that this evaluation did not make is read
 /// from the store.
-priv fn find_drv(mut vm: Vm, path: u32, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn find_drv(mut vm: Vm, path: u32, pos: u32) -> u64 needs { World } fails { Fail } {
     if vm.drv_index.lookup(path) is .Some(k) { return k }
     let file = vm.name_str(path)
     may_read(mut vm, file, pos)?

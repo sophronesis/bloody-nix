@@ -2,6 +2,9 @@ namespace nix_expr.vm
 
 // State of one evaluation.
 
+/// What an evaluation can use of the world: files, and what other machines have.
+pub bundle World = { std.sys.Fs, nix_fetchers.remote.Remote }
+
 /// Why an evaluation stopped. The details are in `Vm.error`.
 /// `builtins.tryEval` catches `Throw` and `Assert` only.
 @derive(Copy, Eq, Show)
@@ -41,6 +44,8 @@ pub struct Error {
     /// The type that was found.
     pub got: str
     pub num: i64
+    /// What a Nix program ends with because of it, if that is not 1.
+    pub status: u32
     /// "Did you mean ..?", or nothing.
     priv hint: str
     /// The `assert` that failed and its environment, while `text` is still to be made.
@@ -80,6 +85,20 @@ pub struct Vm {
     priv imported: std.Map<u32, u64>
     /// Files and directories that are in the store already: the store path as a string.
     priv copied: std.Map<u32, u64>
+    /// Trees that seem to be in the store, and which one it is by the name of the store path.
+    priv trees: Vec<Tree>
+    priv mounted: std.Map<str, u64>
+    /// The hashes of their NARs by store path.
+    priv known_hashes: std.Map<str, Vec<u8>>
+    /// The newest file or directory that was hashed, in seconds since 1970.
+    priv newest: i64
+    /// Inputs that were fetched, and which one it is by what was asked for.
+    priv fetched: Vec<Fetched>
+    priv fetched_by: std.Map<str, u64>
+    priv rev_counts: Vec<RevCount>
+    /// `call-flake.nix`, once it was needed: the function, and which one of `files` it is.
+    priv call_flake: u64
+    priv call_flake_file: u64
     /// What `fetchurl` and `fetchTarball` would have downloaded: the store path and the URL.
     priv downloads: Vec<(str, str)>
     /// Directories by path, with a slash at the end: where they are without symbolic links.
@@ -94,6 +113,12 @@ pub struct Vm {
 
     /// Whether files can be read. Without it everything outside the expression is refused.
     pub files_allowed: bool
+    /// Whether the value may only depend on the expression, `Setup.pure`, or on the search path, too:
+    /// `Vm.restrict`.
+    priv pure: bool
+    priv restricted: bool
+    /// What can be read then.
+    priv allowed: std.Set<str>
     /// `NAME=value` entries for `builtins.getEnv`.
     pub env: Vec<std.bytes.Bytes>
     /// `builtins.currentTime`
@@ -105,17 +130,21 @@ pub struct Vm {
 
     /// The directory of the store. `Vm.set_store_dir` changes it.
     priv store_dir: str
+    /// What was fetched by earlier evaluations. Without a directory for it, only files that are on
+    /// this machine already can be used.
+    pub cache: nix_fetchers.tree_cache.TreeCache
     /// Files with flake registries that have not been read yet, the most important one first.
     pub registries: Vec<str>
-    /// The one of them that is a URL.
-    priv missing_registry: str
+    pub fetch: FetchSettings
     /// What the registries say.
     priv registry: Vec<RegistryEntry>
+    /// Inputs that the command line replaces, by their paths.
+    priv replaced: std.BTreeMap<str, FlakeRef>
     /// The arguments that `Vm.auto_call` can pass: a set.
     priv auto_args: u64
     pub lints: Lints
-    /// The experimental features that are on. The evaluator knows `pipe-operators`, `blake3-hashes`
-    /// and `verified-fetches`.
+    /// The experimental features that are on. The evaluator knows `flakes`, `fetch-tree`,
+    /// `pipe-operators`, `blake3-hashes`, `verified-fetches` and `parse-toml-timestamps`.
     pub features: Vec<str>
     /// Whether `builtins.traceVerbose` prints something, Nix's setting `trace-verbose`.
     pub trace_verbose: bool
@@ -232,7 +261,19 @@ priv struct Binding {
     prev: u32
 }
 
-pub fn new() -> Vm {
+/// What has to be known from the start, because it decides which builtins there are.
+@derive(Default)
+pub struct Setup {
+    /// Nix's `pure-eval`: the value depends on nothing but the expression and what it fetches with
+    /// a hash or by a commit.
+    pub pure: bool
+    /// The experimental features that are on.
+    pub features: Vec<str>
+}
+
+pub fn new() -> Vm { new_with(Setup.default()) }
+
+pub fn new_with(move setup: Setup) -> Vm {
     let vm = Vm {
         words: Vec.with_capacity<u64>(1 << 16),
         bytes: Vec.with_capacity<u8>(1 << 16),
@@ -251,6 +292,15 @@ pub fn new() -> Vm {
         space: 0,
         imported: std.Map.new(),
         copied: std.Map.new(),
+        trees: [],
+        mounted: std.Map.new(),
+        known_hashes: std.Map.new(),
+        newest: 0,
+        fetched: [],
+        fetched_by: std.Map.new(),
+        rev_counts: [],
+        call_flake: 0,
+        call_flake_file: 0,
         real_dirs: std.Map.new(),
         drv_index: std.Map.new(),
         drvs: [],
@@ -258,17 +308,23 @@ pub fn new() -> Vm {
         regexes: [],
         re_run: ReRun.default(),
         files_allowed: false,
+        pure: setup.pure,
+        restricted: false,
+        allowed: std.Set.new(),
         env: [],
         now: 0,
         home: "/homeless-shelter",
         text_name: "«string»",
         store_dir: "/nix/store",
+        cache: nix_fetchers.tree_cache.TreeCache { dir: "" },
         registries: [],
-        missing_registry: "", downloads: [],
+        fetch: FetchSettings.default(),
+        downloads: [],
         registry: [],
+        replaced: std.BTreeMap.new(),
         auto_args: EMPTY_ATTRS,
         lints: Lints { urls: .Ignore, short_paths: .Ignore, absolute_paths: .Ignore },
-        features: [],
+        features: setup.features,
         trace_verbose: false,
         abort_on_warn: false,
         limits: SMALL_STACK,

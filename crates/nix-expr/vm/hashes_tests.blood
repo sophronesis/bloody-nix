@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/hashes.blood`. The expected results come from Nix 2.35.6.
 
 test "vm hashes: hashString" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"builtins.hashString "md5" "abc""#, r#""900150983cd24fb0d6963f7d28e17f72""#),
             (r#"builtins.hashString "sha1" "abc""#, r#""a9993e364706816aba3e25717850c26c9cd0d89d""#),
@@ -28,7 +28,7 @@ test "vm hashes: hashString" {
 }
 
 test "vm hashes: convertHash" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "base16"; }"#,

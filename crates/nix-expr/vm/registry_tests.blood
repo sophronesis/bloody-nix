@@ -1,139 +1,258 @@
 namespace nix_expr.vm
 
-// Tests for `vm/registry.blood`.
-
-/// Where `<n>` is with these entries of a registry and this entry of the search path. `dir` is
-/// written as `DIR`, both ways.
-priv fn found_with(dir: str, entries: [str], at: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let list = nix_util.strings.concat_sep(",", entries)
-    let text = if entries.is_empty() { "{ }" } else { "{\"version\":2,\"flakes\":[$list]}" }
-    std.sys.Fs.write("$dir/registry.json", std.bytes.of_str(text.replace("DIR", dir)))?
-    let vm = new()
-    vm.files_allowed = true
-    vm.features.push("flakes")
-    vm.registries.push("$dir/registry.json")
-    vm.set_search_path(["n=flake:${at.replace("DIR", dir)}"])
-    let value = ""
-    let done: Result<(), Fail> = try {
-        value = vm.look_up("n")?
-        .Ok(())
-    } catch { e => .Err(e) }
-    if done.is_err() { value = "error: ${vm.message()}" }
-    "${std.text.from_utf8_lossy(vm.log)}$value".replace(dir, "DIR")
-}
+// Tests for `vm/registry.blood`. The expected results come from Nix 2.35.6.
 
 test "vm registry: what the name of a flake leads to" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let tmp = std.r#test.TempDir.with_prefix("bnix-vm-registry-")?
-        defer tmp.close_quiet()
-        let dir = std.sys.Fs.resolve(tmp.path())?
-        let n = r#""from":{"type":"indirect","id":"n"}"#
-        let here = r#"{"type":"path","path":"DIR"}"#
-        let rev = "0123456789012345678901234567890123456789"
-        let cases: [(Vec<str>, str, str)] = [
-            (["{$n,\"to\":$here}"], "n", "DIR"),
-            (["{$n,\"to\":$here}", "{$n,\"to\":{\"type\":\"path\",\"path\":\"/other\"}}"], "n", "DIR"),
-            (["{$n,\"to\":{\"type\":\"path\",\"path\":\"DIR\",\"dir\":\"lib\"}}"], "n", "DIR"),
-            (["{$n,\"to\":$here,\"exact\":true}"], "n", "DIR"),
-            (["{$n,\"to\":$here,\"exact\":true}"], "n/r", "error: cannot find flake 'flake:n/r' in the flake registries"),
-            (["{$n,\"to\":$here}"], "n/r", "error: don't know how to set branch/tag name of input 'path:DIR' to 'r'"),
-            (["{$n,\"to\":$here}"], "n/$rev", "error: don't know how to set revision of input 'path:DIR' to '$rev'"),
-            (["{\"from\":{\"type\":\"indirect\",\"id\":\"n\",\"ref\":\"r\"},\"to\":$here}"], "n/r", "DIR"),
-            (["{$n,\"to\":{\"type\":\"indirect\",\"id\":\"m\"}}", "{\"from\":{\"type\":\"indirect\",\"id\":\"m\"},\"to\":$here}"], "n", "DIR"),
-            (["{$n,\"to\":{\"type\":\"indirect\",\"id\":\"m\"}}"], "n/r", "error: cannot find flake 'flake:m/r' in the flake registries"),
-            (["{$n,\"to\":{\"type\":\"indirect\",\"id\":\"n\"}}"], "n", "error: cycle detected in flake registry for 'flake:n'"),
-            (["{$n,\"to\":{\"type\":\"path\",\"path\":\"rel\"}}"], "n", "error: cannot fetch input 'path:rel' because it uses a relative path"),
-            (["{$n,\"to\":{\"type\":\"path\",\"path\":\"/nope/x\"}}"], "n", "error: opening file \"/nope/x\": No such file or directory"),
+        assert wrong_with([
+            ("f/x", "1"),
             (
-                ["{$n,\"to\":{\"type\":\"github\",\"owner\":\"a\",\"repo\":\"b\"}}"], "n",
-                "error: 'flake:n' needs to download 'github:a/b', which is not supported yet",
+                "r0.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f"}}]}"#,
             ),
             (
-                ["{$n}"], "n",
-                """
-                warning: cannot read flake registry 'DIR/registry.json': error: 'type' attribute to specify input scheme is required but not provided
-                error: cannot find flake 'flake:n' in the flake registries
-                """,
+                "r1.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f"}},{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"/other"}}]}"#,
             ),
             (
-                ["{$n,\"to\":{\"type\":\"path\"}}"], "n",
-                """
-                warning: cannot read flake registry 'DIR/registry.json': error: input attribute 'path' is missing
-                error: cannot find flake 'flake:n' in the flake registries
-                """,
+                "r2.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f","dir":"lib"}}]}"#,
             ),
             (
-                [], "n",
-                """
-                warning: cannot read flake registry 'DIR/registry.json': error: flake registry 'DIR/registry.json' has unsupported version 0
-                error: cannot find flake 'flake:n' in the flake registries
-                """,
-            ),
-            // The entries before the first bad one count.
-            (
-                ["{$n,\"to\":$here}", "3", "{$n,\"to\":{}}"], "n",
-                """
-                warning: cannot parse flake registry 'DIR/registry.json': [json.exception.type_error.305] cannot use operator[] with a string argument with number
-                DIR
-                """,
+                "r3.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f"},"exact":true}]}"#,
             ),
             (
-                ["{$n,\"to\":{\"type\":\"path\",\"path\":[]}}", "{$n,\"to\":$here}"], "n",
-                """
-                warning: cannot read flake registry 'DIR/registry.json': error: unsupported input attribute type in lock file
-                error: cannot find flake 'flake:n' in the flake registries
-                """,
+                "r4.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f"},"exact":true}]}"#,
             ),
             (
-                ["{$n,\"to\":$here,\"exact\":1}"], "n",
-                """
-                warning: cannot parse flake registry 'DIR/registry.json': [json.exception.type_error.302] type must be boolean, but is number
-                error: cannot find flake 'flake:n' in the flake registries
-                """,
+                "r5.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f"}}]}"#,
             ),
             (
-                ["x"], "n",
-                """
-                warning: cannot parse flake registry 'DIR/registry.json': [json.exception.parse_error.101] parse error at line 1, column 24: syntax error while parsing value - invalid literal; last read: '"flakes":[x'
-                error: cannot find flake 'flake:n' in the flake registries
-                """,
+                "r6.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f"}}]}"#,
             ),
-            (["{$n,\"to\":{\"type\":\"path\",\"path\":\"DIR\",\"lastModified\":1.5}}"], "n", "DIR"),
-            // These need no registry.
-            ([], "DIR", "DIR"),
-            ([], "path:DIR", "DIR"),
-            ([], "", "error: flake reference '' is not an absolute path"),
-            ([], "DIR#x", "error: unexpected fragment 'x' in flake reference 'DIR#x'"),
-        ]
-        for (entries, at, want) in cases {
-            let got = found_with(dir, entries, at)?
-            // A bad registry matters only if something looks into it, but it is always read.
-            if at.starts_with("n") { assert got == want } else { assert got.ends_with(want) }
-        }
+            (
+                "r7.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n","ref":"r"},"to":{"type":"path","path":"DIR/f"}}]}"#,
+            ),
+            (
+                "r8.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"indirect","id":"m"}},{"from":{"type":"indirect","id":"m"},"to":{"type":"path","path":"DIR/f"}}]}"#,
+            ),
+            (
+                "r9.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"indirect","id":"m"}}]}"#,
+            ),
+            (
+                "r10.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"indirect","id":"n"}}]}"#,
+            ),
+            (
+                "r11.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"rel"}}]}"#,
+            ),
+            (
+                "r12.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"/nope/x"}}]}"#,
+            ),
+            ("r13.json", r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"}}]}"#),
+            ("r14.json", r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path"}}]}"#),
+            (
+                "r15.json",
+                r#"{"version":3,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f"}}]}"#,
+            ),
+            ("r16.json", r#"{ }"#),
+            (
+                "r17.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f"}},3,{"from":{"type":"indirect","id":"n"},"to":{}}]}"#,
+            ),
+            (
+                "r18.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":[]}},{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f"}}]}"#,
+            ),
+            (
+                "r19.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f"},"exact":1}]}"#,
+            ),
+            ("r20.json", r#"{"version":2,"flakes":[x]}"#),
+            (
+                "r21.json",
+                r#"{"version":2,"flakes":[{"from":{"type":"indirect","id":"n"},"to":{"type":"path","path":"DIR/f","lastModified":1.5}}]}"#,
+            ),
+        ], [
+            (
+                "[flake-registry DIR/r0.json; -I n=flake:n] <n>",
+                "/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source",
+            ),
+            (
+                "[flake-registry DIR/r1.json; -I n=flake:n] <n>",
+                "/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source",
+            ),
+            (
+                "[flake-registry DIR/r2.json; -I n=flake:n] <n>",
+                "/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source",
+            ),
+            (
+                "[flake-registry DIR/r3.json; -I n=flake:n] <n>",
+                "/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source",
+            ),
+            (
+                "[flake-registry DIR/r4.json; -I n=flake:n/r] <n>",
+                "error: cannot find flake 'flake:n/r' in the flake registries",
+            ),
+            (
+                "[flake-registry DIR/r5.json; -I n=flake:n/r] <n>",
+                "error: don't know how to set branch/tag name of input 'path:DIR/f' to 'r'",
+            ),
+            (
+                "[flake-registry DIR/r6.json; -I n=flake:n/0123456789012345678901234567890123456789] <n>",
+                "error: don't know how to set revision of input 'path:DIR/f' to '0123456789012345678901234567890123456789'",
+            ),
+            (
+                "[flake-registry DIR/r7.json; -I n=flake:n/r] <n>",
+                "/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source",
+            ),
+            (
+                "[flake-registry DIR/r8.json; -I n=flake:n] <n>",
+                "/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source",
+            ),
+            (
+                "[flake-registry DIR/r9.json; -I n=flake:n/r] <n>",
+                "error: cannot find flake 'flake:m/r' in the flake registries",
+            ),
+            (
+                "[flake-registry DIR/r10.json; -I n=flake:n] <n>",
+                "error: cycle detected in flake registry for 'flake:n'",
+            ),
+            (
+                "[flake-registry DIR/r11.json; -I n=flake:n] <n>",
+                "error: cannot fetch input 'path:rel' because it uses a relative path",
+            ),
+            (
+                "[flake-registry DIR/r12.json; -I n=flake:n] <n>",
+                r#"error: opening file "/nope/x": No such file or directory"#,
+            ),
+            (
+                "[flake-registry DIR/r13.json; -I n=flake:n] <n>",
+                r#"warning: cannot read flake registry 'DIR/r13.json': error: 'type' attribute to specify input scheme is required but not provided
+error: cannot find flake 'flake:n' in the flake registries"#,
+            ),
+            (
+                "[flake-registry DIR/r14.json; -I n=flake:n] <n>",
+                r#"warning: cannot read flake registry 'DIR/r14.json': error: input attribute 'path' is missing
+error: cannot find flake 'flake:n' in the flake registries"#,
+            ),
+            (
+                "[flake-registry DIR/r15.json; -I n=flake:n] <n>",
+                r#"warning: cannot read flake registry 'DIR/r15.json': error: flake registry 'DIR/r15.json' has unsupported version 3
+error: cannot find flake 'flake:n' in the flake registries"#,
+            ),
+            (
+                "[flake-registry DIR/r16.json; -I n=flake:n] <n>",
+                r#"warning: cannot read flake registry 'DIR/r16.json': error: flake registry 'DIR/r16.json' has unsupported version 0
+error: cannot find flake 'flake:n' in the flake registries"#,
+            ),
+            (
+                "[flake-registry DIR/r17.json; -I n=flake:n] <n>",
+                r#"warning: cannot parse flake registry 'DIR/r17.json': [json.exception.type_error.305] cannot use operator[] with a string argument with number
+/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source"#,
+            ),
+            (
+                "[flake-registry DIR/r18.json; -I n=flake:n] <n>",
+                r#"warning: cannot read flake registry 'DIR/r18.json': error: unsupported input attribute type in lock file
+error: cannot find flake 'flake:n' in the flake registries"#,
+            ),
+            (
+                "[flake-registry DIR/r19.json; -I n=flake:n] <n>",
+                r#"warning: cannot parse flake registry 'DIR/r19.json': [json.exception.type_error.302] type must be boolean, but is number
+error: cannot find flake 'flake:n' in the flake registries"#,
+            ),
+            (
+                "[flake-registry DIR/r20.json; -I n=flake:n] <n>",
+                r#"warning: cannot parse flake registry 'DIR/r20.json': [json.exception.parse_error.101] parse error at line 1, column 24: syntax error while parsing value - invalid literal; last read: '"flakes":[x'
+error: cannot find flake 'flake:n' in the flake registries"#,
+            ),
+            (
+                "[flake-registry DIR/r21.json; -I n=flake:n] <n>",
+                "/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source",
+            ),
+            ("[flake-registry ; -I n=flake:n] <n>", "error: cannot find flake 'flake:n' in the flake registries"),
+            (
+                "[flake-registry DIR/nope.json; -I n=flake:n] <n>",
+                "error: cannot find flake 'flake:n' in the flake registries",
+            ),
+            ("[-I n=flake:DIR/f] <n>", "/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source"),
+            ("[-I n=flake:path:DIR/f] <n>", "/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source"),
+            ("[-I n=flake:] <n>", "error: flake reference '' is not an absolute path"),
+            ("[-I n=flake:DIR/f#x] <n>", "error: unexpected fragment 'x' in flake reference 'DIR/f#x'"),
+            (
+                "[flake-registry WEB/r0.json; -I n=flake:n] <n>",
+                "/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source",
+            ),
+            (
+                "[flake-registry WEB/nope.json; -I n=flake:n] <n>",
+                "error: unable to download 'WEB/nope.json': HTTP error 404",
+            ),
+            (
+                "[flake-registry ; -I n=flake:n; --override-flake n path:DIR/f] <n>",
+                "/nix/store/wvjdbyq2daliv6xsqf49x30873144rsq-source",
+            ),
+        ])? == ""
     }
 }
 
-test "vm registry: some come first, and the one on a server is not read" {
-    provide { std.sys.SystemFs } {
-        let vm = new()
+priv fn registry_line(name: str, path: str) -> str {
+    "{\"from\":{\"type\":\"indirect\",\"id\":\"$name\"},\"to\":{\"type\":\"path\",\"path\":\"$path\"}}"
+}
+
+test "vm registry: those of the user and the system come before the last one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, nix_fetchers.remote.Remote.None } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-vm-")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        for name in ["a", "b"] {
+            std.sys.Fs.create_dir("$dir/$name")?
+            std.sys.Fs.write("$dir/$name/f", std.bytes.of_str(name))?
+        }
+        let mine = "{\"version\":2,\"flakes\":[${registry_line("n", "$dir/a")}]}"
+        let last = "{\"version\":2,\"flakes\":[${registry_line("n", "$dir/b")},${registry_line("m", "$dir/b")}]}"
+        std.sys.Fs.write("$dir/mine.json", std.bytes.of_str(mine))?
+        std.sys.Fs.write("$dir/last.json", std.bytes.of_str(last))?
+        let vm = new_with(Setup { pure: false, features: ["flakes"] })
         vm.files_allowed = true
-        vm.features.push("flakes")
-        vm.registries.push("https://example.org/registry.json")
+        vm.registries = ["$dir/nope.json", "$dir/mine.json"]
+        vm.fetch.registry = "$dir/last.json"
+        vm.set_search_path(["n=flake:n", "m=flake:m", "a=flake:path:$dir/a", "b=flake:path:$dir/b"])
+        assert vm.look_up("n")? == vm.look_up("a")?
+        assert vm.look_up("m")? == vm.look_up("b")?
+        assert vm.look_up("n")? != vm.look_up("m")?
+    }
+}
+
+test "vm registry: one on a server is only read if it is needed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, nix_fetchers.remote.Remote.None } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-vm-")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.create_dir("$dir/a")?
+        let vm = new_with(Setup { pure: false, features: ["flakes"] })
+        vm.files_allowed = true
+        vm.cache.dir = "$dir/cache"
+        vm.fetch.registry = NIX_REGISTRY
         vm.set_search_path(["a=flake:a", "b=flake:b"])
-        vm.override_flake("a", "/")?
-        assert vm.look_up("a")? == "/"
+        vm.override_flake("a", "path:$dir/a")?
+        assert vm.look_up("a")?.starts_with("/nix/store/")
         let r: Result<str, Fail> = try { .Ok(vm.look_up("b")?) } catch { e => .Err(e) }
         assert r.is_err()
-        assert vm.message() ==
-            "cannot find flake 'flake:b' in the flake registries, without the one at 'https://example.org/registry.json', because there are no downloads yet"
-        let bad: Result<(), Fail> = try { .Ok(vm.override_flake("a b", "/")?) } catch { e => .Err(e) }
-        assert bad.is_err()
-        assert vm.message() == "flake reference 'a b' is not an absolute path"
+        assert vm.message() == "unable to download '$NIX_REGISTRY': this program does not download anything"
     }
 }
 
 test "vm registry: the search path needs the feature `flakes` for it" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let vm = new()
         vm.files_allowed = true
         vm.set_search_path(["n=flake:/"])

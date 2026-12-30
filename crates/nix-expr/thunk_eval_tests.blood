@@ -103,7 +103,7 @@ test "thunk_eval catches blackhole infinite recursion and supports lazy tryEval"
 }
 
 test "thunk_eval memoizes shared thunks and handles closures with defaults" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
     let vm = nix_expr.vm.new()
     let v = vm.eval_text("let expensive = builtins.trace \"once\" (1 + 2 + 3); in expensive + expensive", "/")?
     let val = vm.value(v)?

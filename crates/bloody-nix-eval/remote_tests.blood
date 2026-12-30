@@ -1,0 +1,156 @@
+namespace bloody_nix_eval
+
+/// A request for the tests.
+priv fn asking(url: str) -> nix_fetchers.remote.Request {
+    nix_fetchers.remote.Request { url: url.clone(), file: "/nowhere/f", ..nix_fetchers.remote.Request.default() }
+}
+
+test "downloads: curl gets its options through a pipe" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let request = asking("https://example.org/a?b=\"c\"\\d")
+        let config = curl_config(RemoteSettings.default(), request, "/nowhere/f.head")
+        assert config == """
+            silent
+            globoff
+            location
+            compressed
+            max-redirs = 10
+            keepalive-time = 30
+            speed-limit = 1
+            speed-time = 300
+            write-out = "%{http_code}\\n%{scheme}\\n%{errormsg}\\n"
+            url = "https://example.org/a?b=\\"c\\"\\\\d"
+            output = "/nowhere/f"
+            dump-header = "/nowhere/f.head"
+            user-agent = "bloody-nix"
+            connect-timeout = 15
+
+            """
+
+        // No text can become another option.
+        request.url = "https://a.b/\noutput = \"/etc/passwd\""
+        request.headers = ["Authorization: Bearer x\"\nurl = file:///"]
+        request.etag = "W/\"1\t2\r\""
+        let tmp = std.r#test.TempDir.with_prefix("bnix-curl-")?
+        defer tmp.close_quiet()
+        let netrc = "${tmp.path()}/netrc"
+        let settings = RemoteSettings {
+            connect_timeout: 0, speed: 50, http2: false, certificates: "/ca.crt", netrc: netrc.clone(), ..RemoteSettings.default()
+        }
+        let config = curl_config(settings, request, "/h")
+        let lines = config.split("\n")
+        assert lines[9] == r#"url = "https://a.b/\noutput = \"/etc/passwd\"""#
+        assert lines[13] == r#"header = "If-None-Match: W/\"1\t2\r\"""#
+        assert lines[14] == r#"header = "Authorization: Bearer x\"\nurl = file:///""#
+        assert lines[15..18].to_vec() == ["limit-rate = 50K", "http1.1", "cacert = \"/ca.crt\""]
+        assert lines.len() == 19
+        // Only a file that is there is used.
+        std.sys.Fs.write(netrc, b"machine a.b password c")?
+        assert curl_config(settings, request, "/h").ends_with("netrc-optional\nnetrc-file = \"$netrc\"\n")
+    }
+}
+
+test "downloads: what the answers say" {
+    let now: i64 = 1_798_653_600
+    let a = Attempt.default()
+    read_head(mut a, """
+        HTTP/1.1 302 Found\r
+        ETag: "old"\r
+        Link: <https://a.b/old>; rel="immutable"\r
+        Retry-After: 5\r
+        Location: https://a.b/new\r
+        \r
+        HTTP/2 200\r
+        etag: W/"new"\r
+        link: <https://a.b/v1.tar.gz?a=b>; rel="immutable"\r
+        x-other: a: b\r
+        \r
+        """, now)
+    assert a.etag == "W/\"new\""
+    assert a.immutable_url == "https://a.b/v1.tar.gz?a=b"
+    assert a.wait == 0
+    // A link of an earlier answer stays, as in Nix.
+    let b = Attempt.default()
+    read_head(mut b, "HTTP/1.1 302\nX-Amz-Meta-Link: <x>; rel=\"immutable\"\nETag: 1\n\nHTTP/1.1 429\nRetry-After: 7", now)
+    assert b.immutable_url == "x"
+    assert b.etag == ""
+    assert b.wait == 7000
+
+    let links: [(str, Option<str>)] = [
+        ("<a>; rel=\"immutable\"", .Some("a")), ("<a>; REL=\"Immutable\"", .Some("a")), ("<a>; rel=\"next\"", .None), ("a; rel=\"immutable\"", .None),
+        ("<a>, <b>; rel=\"immutable\"", .None), ("", .None), ("<", .None),
+    ]
+    for (value, want) in links { assert immutable_link(value) == want }
+    // 1798653600 is 18:00.
+    let waits: [(str, u64)] = [
+        ("0", 0), ("120", 120_000), ("9999999", 86_400_000), ("Wed, 30 Dec 2026 18:00:30 GMT", 30_000), ("Wed, 30 Dec 2026 17:00:00 GMT", 0),
+        ("Fri, 01 Jan 2027 18:00:00 GMT", 86_400_000), ("soon", 0), ("Wed, 99 Dec 2026 18:00:30 GMT", 0), ("", 0), ("-5", 0),
+    ]
+    for (value, want) in waits { assert "$value: ${wait_time(value, now)}" == "$value: $want" }
+}
+
+test "downloads: when to try again, and how long to wait" {
+    let settings = RemoteSettings { jitter: false, ..RemoteSettings.default() }
+    let failed = Attempt { status: 500, ..Attempt.default() }
+    let waits: Vec<u64> = []
+    for n in 1..13 { waits.push(pause(settings, failed, n, 0)) }
+    assert waits == [100, 200, 400, 800, 1600, 3200, 6400, 12_800, 25_600, 51_200, 60_000, 60_000]
+    assert pause(settings, failed, 1000, 0) == 60_000
+    assert pause(settings, Attempt { status: 429, ..Attempt.default() }, 2, 0) == 10_000
+    // What the server says is the least.
+    assert pause(settings, Attempt { status: 503, wait: 7000, ..Attempt.default() }, 1, 0) == 7000
+    let settings = RemoteSettings.default()
+    assert pause(settings, failed, 3, 400) == 400
+    assert pause(settings, failed, 3, 401) == 0
+    assert pause(settings, Attempt { status: 503, wait: 7000, ..Attempt.default() }, 1, 12) == 7012
+
+    for status in [0u64, 200, 201, 204, 206, 304] { assert is_good(status) }
+    for status in [100u64, 202, 301, 400, 404, 500] { assert !is_good(status) }
+    let answers: [(u64, u64, bool)] = [
+        (404, 0, false), (403, 0, false), (408, 0, true), (429, 0, true), (500, 0, true), (501, 0, false), (503, 0, true), (0, 6, true), (0, 28, true),
+        (0, 3, false), (0, 37, false), (200, 18, true), (200, 23, false), (301, 47, false),
+    ]
+    for (status, code, want) in answers { assert can_change(Attempt { status: status, code: code, ..Attempt.default() }) == want }
+}
+
+test "downloads: what went wrong" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-errors-")?
+        defer tmp.close_quiet()
+        let request = asking("https://user:secret@a.b/c?d")
+        request.file = "${tmp.path()}/f"
+        // Nobody sees passwords.
+        let start = "unable to download 'https://a.b/c?d': "
+        assert attempt_error(request, Attempt { status: 404, ..Attempt.default() }) == "${start}HTTP error 404"
+        assert attempt_error(request, Attempt { code: 6, message: "Could not resolve host: a.b", ..Attempt.default() }) ==
+            "${start}Could not resolve hostname (6) Could not resolve host: a.b"
+        assert attempt_error(request, Attempt { status: 500, code: 18, ..Attempt.default() }) ==
+            "${start}HTTP error 500 (curl error: Transferred a partial file)"
+        // What the server says about it, unless it is long.
+        std.sys.Fs.write(request.file, b"no such file\n")?
+        assert attempt_error(request, Attempt { status: 404, ..Attempt.default() }) == "${start}HTTP error 404\n\nresponse body:\n\nno such file"
+        assert attempt_error(request, Attempt { status: 200, code: 18, ..Attempt.default() }) ==
+            "${start}HTTP error 200 (curl error: Transferred a partial file)"
+        std.sys.Fs.write(request.file, Vec.filled<u8>(1024, 'x'))?
+        assert attempt_error(request, Attempt { status: 404, ..Attempt.default() }) == "${start}HTTP error 404"
+    }
+    let urls: [(str, str)] = [
+        ("https://a.b/c", "https://a.b/c"), ("https://u@a.b:8/c#d", "https://a.b:8/c#d"), ("https://u:p@a.b", "https://a.b"),
+        ("https://u:p@x@a.b/c@d?e@f", "https://a.b/c@d?e@f"), ("https://a.b?c=d@e", "https://a.b?c=d@e"), ("https://a.b/%zz?é#", "https://a.b/%zz?é#"),
+        ("file:///a/b", "file:///a/b"), ("not a url", "not a url"), ("u:p@a", "u:p@a"), ("x://", "x://"), ("x:/", "x:/"), ("", ""),
+    ]
+    for (url, want) in urls { assert without_password(url) == want }
+}
+
+test "downloads: programs that cannot be started, or do nothing" {
+    provide { std.sys.SystemFs, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        let request = asking("https://user:secret@a.b/c")
+        request.notice = "downloading 'https://a.b/c'"
+        let reply = download(RemoteSettings.default(), request)
+        assert reply.error == "unable to download 'https://a.b/c': executing 'curl': Permission denied"
+        assert !reply.unchanged && reply.etag == "" && reply.immutable_url == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "downloading 'https://a.b/c'\n"
+        let done = run_git(["fetch"])
+        assert done.error == "" && done.output == ""
+    }
+}

@@ -37,6 +37,7 @@ priv enum P {
     FetchMercurial
     FetchTarball
     FetchTree
+    FetchFinalTree
     FetchUrl
     Filter
     FilterSource
@@ -123,7 +124,7 @@ priv struct Prim {
     op: P
 }
 
-priv const PRIMS: [Prim; 107] = [
+priv const PRIMS: [Prim; 108] = [
     Prim { name: "abort", arity: 1, global: true, op: .Abort },
     Prim { name: "add", arity: 2, global: false, op: .Add },
     Prim { name: "addDrvOutputDependencies", arity: 1, global: false, op: .AddDrvOutputDependencies },
@@ -231,7 +232,20 @@ priv const PRIMS: [Prim; 107] = [
     Prim { name: "unsafeGetAttrPos", arity: 2, global: false, op: .UnsafeGetAttrPos },
     Prim { name: "warn", arity: 2, global: false, op: .Warn },
     Prim { name: "zipAttrsWith", arity: 2, global: false, op: .ZipAttrsWith },
+    // Only for `call-flake.nix`, so it is the last one: `FETCH_FINAL_TREE`.
+    Prim { name: "fetchFinalTree", arity: 1, global: false, op: .FetchFinalTree },
 ]
+
+priv const FETCH_FINAL_TREE: u64 = 107
+
+/// Whether a program can use a builtin with the features that are on.
+priv fn is_known(vm: Vm, op: P) -> bool {
+    match op {
+        .FetchFinalTree => false
+        .FetchTree => vm.has_feature("fetch-tree") || vm.has_feature("flakes")
+        _ => true
+    }
+}
 
 @inline(always)
 priv fn prim_arity(id: u64) -> u32 { PRIMS[id].arity }
@@ -254,7 +268,9 @@ priv fn set_global(mut vm: Vm, global: str, name: str) {
 /// Fills `builtins` and the global scope.
 priv fn add_globals(mut vm: Vm) {
     let all: Vec<(u64, u64)> = []
-    for i in 0..PRIMS.len() { all.push((vm.intern(PRIMS[i].name).to_u64() << 32, pack(T_PRIM, i, 0))) }
+    for i in 0..PRIMS.len() {
+        if is_known(vm, PRIMS[i].op) { all.push((vm.intern(PRIMS[i].name).to_u64() << 32, pack(T_PRIM, i, 0))) }
+    }
     all.push((vm.intern(b"true").to_u64() << 32, TRUE))
     all.push((vm.intern(b"false").to_u64() << 32, FALSE))
     all.push((vm.intern(b"null").to_u64() << 32, NULL))
@@ -265,9 +281,11 @@ priv fn add_globals(mut vm: Vm) {
     let time = vm.int(0)
     all.push((vm.intern(b"nixVersion").to_u64() << 32, version))
     all.push((vm.intern(b"storeDir").to_u64() << 32, store))
-    all.push((vm.intern(b"currentSystem").to_u64() << 32, system))
     all.push((vm.intern(b"langVersion").to_u64() << 32, language))
-    all.push((vm.intern(b"currentTime").to_u64() << 32, time))
+    if !vm.pure {
+        all.push((vm.intern(b"currentSystem").to_u64() << 32, system))
+        all.push((vm.intern(b"currentTime").to_u64() << 32, time))
+    }
     all.push((vm.intern(b"nixPath").to_u64() << 32, EMPTY_LIST))
     let derivation = vm.intern(b"derivation")
     let itself = vm.intern(b"builtins")
@@ -276,9 +294,12 @@ priv fn add_globals(mut vm: Vm) {
     let set = vm.make_attrs(mut all)
     vm.builtins = set
     vm.words[vm.find(set, itself)] = set
-    for p in PRIMS { set_global(mut vm, if p.global { p.name.clone() } else { "__${p.name}" }, p.name) }
+    for p in PRIMS {
+        if is_known(vm, p.op) { set_global(mut vm, if p.global { p.name.clone() } else { "__${p.name}" }, p.name) }
+    }
     for name in ["true", "false", "null", "builtins"] { set_global(mut vm, name, name) }
     for name in ["nixVersion", "storeDir", "currentSystem", "langVersion", "currentTime", "nixPath"] {
+        if vm.pure && name.starts_with("current") { continue }
         set_global(mut vm, "__$name", name)
     }
     let path = vm.path_of(b"/derivation-internal.nix")
@@ -307,8 +328,10 @@ priv fn push_search_entry(mut vm: Vm, b: [u8]) {
     vm.stack.push(set)
 }
 
-/// Sets the search path, `builtins.nixPath`. An entry is a path or `prefix=path`.
+/// Sets the search path, `builtins.nixPath`. An entry is a path or `prefix=path`. A pure
+/// evaluation has none.
 pub fn Vm.set_search_path(mut vm: Vm, entries: [str]) {
+    if vm.pure { return }
     let base = vm.stack.len()
     for e in entries { push_search_entry(mut vm, e) }
     let l = vm.list_from(base)
@@ -324,45 +347,45 @@ pub fn Vm.set_nix_path(mut vm: Vm, text: str) {
 
 // ---- arguments ----
 
-priv fn want_attrs(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
-    let v = force_word(mut vm, w)?
+priv fn want_attrs(mut vm: Vm, w: u64, pos: u32) -> u64 needs { World } fails { Fail } {
+    let v = force_word(mut vm, w) catch { e => fail needed_at(mut vm, e, pos) }
     if tag(v) != T_ATTRS { fail expected(mut vm, "a set", v, pos) }
     v
 }
 
-priv fn want_list(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
-    let v = force_word(mut vm, w)?
+priv fn want_list(mut vm: Vm, w: u64, pos: u32) -> u64 needs { World } fails { Fail } {
+    let v = force_word(mut vm, w) catch { e => fail needed_at(mut vm, e, pos) }
     if tag(v) != T_LIST { fail expected(mut vm, "a list", v, pos) }
     v
 }
 
-priv fn want_string(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
-    let v = force_word(mut vm, w)?
+priv fn want_string(mut vm: Vm, w: u64, pos: u32) -> u64 needs { World } fails { Fail } {
+    let v = force_word(mut vm, w) catch { e => fail needed_at(mut vm, e, pos) }
     if tag(v) != T_STR { fail expected(mut vm, "a string", v, pos) }
     v
 }
 
 /// A string that does not refer to a store path.
-priv fn want_plain_string(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn want_plain_string(mut vm: Vm, w: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let v = want_string(mut vm, w, pos)?
     no_context(mut vm, v, pos)?
     v
 }
 
-priv fn want_bool(mut vm: Vm, w: u64, pos: u32) -> bool needs { std.sys.Fs } fails { Fail } {
-    let v = force_word(mut vm, w)?
+priv fn want_bool(mut vm: Vm, w: u64, pos: u32) -> bool needs { World } fails { Fail } {
+    let v = force_word(mut vm, w) catch { e => fail needed_at(mut vm, e, pos) }
     if v != TRUE && v != FALSE { fail expected(mut vm, "a Boolean", v, pos) }
     v == TRUE
 }
 
-priv fn want_int(mut vm: Vm, w: u64, pos: u32) -> i64 needs { std.sys.Fs } fails { Fail } {
-    let v = force_word(mut vm, w)?
+priv fn want_int(mut vm: Vm, w: u64, pos: u32) -> i64 needs { World } fails { Fail } {
+    let v = force_word(mut vm, w) catch { e => fail needed_at(mut vm, e, pos) }
     if !is_int(v) { fail expected(mut vm, "an integer", v, pos) }
     vm.as_int(v)
 }
 
-priv fn want_function(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
-    let v = force_word(mut vm, w)?
+priv fn want_function(mut vm: Vm, w: u64, pos: u32) -> u64 needs { World } fails { Fail } {
+    let v = force_word(mut vm, w) catch { e => fail needed_at(mut vm, e, pos) }
     let t = tag(v)
     let callable = t == T_LAM || t == T_PRIM || t == T_PAPP || (t == T_ATTRS && vm.find(v, vm.s.functor) != 0)
     if !callable { fail expected(mut vm, "a function", v, pos) }
@@ -370,7 +393,7 @@ priv fn want_function(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } 
 }
 
 /// The result of a function that has to be a Boolean.
-priv fn holds(mut vm: Vm, f: u64, x: u64, pos: u32) -> bool needs { std.sys.Fs } fails { Fail } {
+priv fn holds(mut vm: Vm, f: u64, x: u64, pos: u32) -> bool needs { World } fails { Fail } {
     let v = apply(mut vm, f, x)?
     if v == TRUE { return true }
     if v == FALSE { return false }
@@ -380,7 +403,7 @@ priv fn holds(mut vm: Vm, f: u64, x: u64, pos: u32) -> bool needs { std.sys.Fs }
 // ---- running them ----
 
 @inline(never)
-priv fn call_prim(mut vm: Vm, id: u64, a: u64, b: u64, c: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn call_prim(mut vm: Vm, id: u64, a: u64, b: u64, c: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     match PRIMS[id].op {
         // Types.
         .TypeOf => {
@@ -440,12 +463,14 @@ priv fn call_prim(mut vm: Vm, id: u64, a: u64, b: u64, c: u64, pos: u32) -> u64 
             let v = force_word(mut vm, a)?
             let text = if tag(v) == T_STR { vm.text_str(v) } else { std.text.from_utf8_lossy(show_all(mut vm, v)) }
             log_line(mut vm, "trace: $text")
+            show_log(mut vm)
             force_word(mut vm, b)?
         }
         .Warn => {
             let v = want_string(mut vm, a, pos)?
             let text = vm.text_str(v)
             log_line(mut vm, framed("evaluation warning: ", text))
+            show_log(mut vm)
             if vm.abort_on_warn {
                 fail vm.err(.Other, "aborting to reveal stack trace of warning, as abort-on-warn is set", 0)
             }
@@ -839,6 +864,7 @@ priv fn call_prim(mut vm: Vm, id: u64, a: u64, b: u64, c: u64, pos: u32) -> u64 
             let name = vm.text(s)
             let found: Vec<u8> = []
             for e in vm.env {
+                if vm.pure || vm.restricted { break }
                 if e.len() > name.len() && e.byte(name.len()) == '=' && std.bytes.starts_with(e, name) {
                     found.push_bytes(e.view_of()[name.len() + 1..e.len()])
                     break
@@ -862,20 +888,21 @@ priv fn call_prim(mut vm: Vm, id: u64, a: u64, b: u64, c: u64, pos: u32) -> u64 
         .FetchTarball => fetch_file(mut vm, a, true, pos)?
         .ParseFlakeRef => parse_flake_ref_prim(mut vm, a, pos)?
         .FlakeRefToString => flake_ref_to_string(mut vm, a, pos)?
-        .FetchGit => fetch_tree(mut vm, a, true, pos)?
-        .FetchTree => fetch_tree(mut vm, a, false, pos)?
+        .FetchGit => fetch_tree(mut vm, a, .Git, pos)?
+        .FetchTree => fetch_tree(mut vm, a, .Tree, pos)?
         .FetchMercurial => fetch_mercurial(mut vm, a, pos)?
-        .GetFlake => fail vm.err(.Other, "'builtins.getFlake' is not supported yet", pos)
+        .FetchFinalTree => fetch_tree(mut vm, a, .Final, pos)?
+        .GetFlake => get_flake(mut vm, a, pos)?
     }
 }
 
 /// Evaluates a value and everything in it.
-pub fn Vm.force_deep(mut vm: Vm, v: u64) needs { std.sys.Fs } fails { Fail } {
+pub fn Vm.force_deep(mut vm: Vm, v: u64) needs { World } fails { Fail } {
     let seen: std.Set<u64> = std.Set.new()
     force_all(mut vm, v, mut seen)?
 }
 
-priv fn force_all(mut vm: Vm, w: u64, mut seen: std.Set<u64>) needs { std.sys.Fs } fails { Fail } {
+priv fn force_all(mut vm: Vm, w: u64, mut seen: std.Set<u64>) needs { World } fails { Fail } {
     deeper_call(mut vm, 0)?
     let v = force_word(mut vm, w)?
     let t = tag(v)
@@ -913,7 +940,7 @@ pub fn Vm.reset(mut vm: Vm, m: Mark) {
     vm.stack.truncate(m.stack)
 }
 
-priv fn try_eval(mut vm: Vm, a: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn try_eval(mut vm: Vm, a: u64) -> u64 needs { World } fails { Fail } {
     let m = vm.mark()
     let ok = TRUE
     let v = force_word(mut vm, a) catch { e => {
@@ -929,7 +956,7 @@ priv fn try_eval(mut vm: Vm, a: u64) -> u64 needs { std.sys.Fs } fails { Fail } 
 
 /// The error `e` with the message `a`, which must not replace it if it fails itself.
 @cold
-priv fn add_error_context(mut vm: Vm, e: Fail, a: u64) -> Fail needs { std.sys.Fs } {
+priv fn add_error_context(mut vm: Vm, e: Fail, a: u64) -> Fail needs { World } {
     let error = std.mem.take(mut vm.error)
     let m = vm.mark()
     let more = error_context(mut vm, a)
@@ -939,14 +966,14 @@ priv fn add_error_context(mut vm: Vm, e: Fail, a: u64) -> Fail needs { std.sys.F
     vm.while_(e, more, 0)
 }
 
-priv fn error_context(mut vm: Vm, a: u64) -> str needs { std.sys.Fs } fails { Fail } {
+priv fn error_context(mut vm: Vm, a: u64) -> str needs { World } fails { Fail } {
     let v = force_word(mut vm, a)?
     let s = coerce(mut vm, v, false, false, 0)?
     vm.text_str(s)
 }
 
 /// `ceil` and `floor`
-priv fn round(mut vm: Vm, a: u64, up: bool, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn round(mut vm: Vm, a: u64, up: bool, pos: u32) -> u64 needs { World } fails { Fail } {
     let v = force_word(mut vm, a)?
     if is_int(v) {
         // As in Nix, an integer that a float cannot hold is an error.

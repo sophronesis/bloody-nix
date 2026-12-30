@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Builtins on sets and lists that take more than a few lines.
 
 /// `removeAttrs set names`
-priv fn remove_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn remove_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let set = want_attrs(mut vm, a, pos)?
     let l = want_list(mut vm, b, pos)?
     let n = attrs_len(set)
@@ -34,7 +34,7 @@ priv fn remove_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sy
 
 /// `listToAttrs [ { name = ..; value = ..; } .. ]`: of several entries with one name the
 /// first counts.
-priv fn list_to_attrs(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn list_to_attrs(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let l = want_list(mut vm, a, pos)?
     let entries: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(mid(l))
     for i in 0..mid(l) {
@@ -66,7 +66,7 @@ priv fn list_to_attrs(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } 
 }
 
 /// `intersectAttrs a b`: the attributes of `b` whose names are in `a`.
-priv fn intersect_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn intersect_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let x = want_attrs(mut vm, a, pos)?
     let y = want_attrs(mut vm, b, pos)?
     let found: Vec<u64> = []
@@ -91,7 +91,7 @@ priv fn intersect_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std
 }
 
 /// `catAttrs name sets`
-priv fn cat_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn cat_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let name = want_plain_string(mut vm, a, pos)?
     let sym = intern_text(mut vm, name)
     let l = want_list(mut vm, b, pos)?
@@ -105,7 +105,7 @@ priv fn cat_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.F
 }
 
 /// `functionArgs f`: for every formal argument whether it has a default.
-priv fn function_args(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn function_args(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let f = force_word(mut vm, a)?
     if tag(f) == T_PRIM || tag(f) == T_PAPP { return EMPTY_ATTRS }
     if tag(f) != T_LAM {
@@ -146,7 +146,7 @@ priv fn group(mut vm: Vm, mut all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 /// `zipAttrsWith f sets`: `f name values` for every name, called when it is needed.
-priv fn zip_attrs_with(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn zip_attrs_with(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let f = want_function(mut vm, a, pos)?
     let l = want_list(mut vm, b, pos)?
     let all: Vec<(u64, u64)> = []
@@ -170,7 +170,7 @@ priv fn zip_attrs_with(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.
 }
 
 /// `groupBy f list`
-priv fn group_by(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn group_by(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let f = want_function(mut vm, a, pos)?
     let l = want_list(mut vm, b, pos)?
     let all: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(mid(l))
@@ -185,7 +185,7 @@ priv fn group_by(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs
 }
 
 /// `partition f list`
-priv fn partition(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn partition(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let f = want_function(mut vm, a, pos)?
     let l = want_list(mut vm, b, pos)?
     let base = vm.stack.len()
@@ -203,7 +203,7 @@ priv fn partition(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.F
 }
 
 /// Whether `x` goes before `y`. `f` is null for the order of `lessThan`.
-priv fn goes_before(mut vm: Vm, f: u64, x: u64, y: u64, pos: u32) -> bool needs { std.sys.Fs } fails { Fail } {
+priv fn goes_before(mut vm: Vm, f: u64, x: u64, y: u64, pos: u32) -> bool needs { World } fails { Fail } {
     if f == NULL {
         let a = force_word(mut vm, x)?
         let b = force_word(mut vm, y)?
@@ -217,7 +217,7 @@ priv fn goes_before(mut vm: Vm, f: u64, x: u64, y: u64, pos: u32) -> bool needs 
 
 /// `sort f list`. The comparison can be a function that is no order, that fails or that prints
 /// something, so this has to make the same comparisons as Nix, in the same order.
-priv fn sort(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn sort(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let l = want_list(mut vm, b, pos)?
     let n = mid(l)
     if n == 0 { return l }
@@ -256,7 +256,7 @@ priv struct SeenKeys {
 }
 
 /// Adds a key, unless an equal one is there already.
-priv fn add_key(mut vm: Vm, mut seen: SeenKeys, key: u64, pos: u32) -> bool needs { std.sys.Fs } fails { Fail } {
+priv fn add_key(mut vm: Vm, mut seen: SeenKeys, key: u64, pos: u32) -> bool needs { World } fails { Fail } {
     if seen.first == HOLE { seen.first = key }
     // Keys that cannot be compared to each other are an error.
     let _ = less(mut vm, key, seen.first, pos)?
@@ -283,7 +283,7 @@ priv fn put_at<T: std.Copy>(mut v: Vec<T>, i: u64, move x: T) {
 }
 
 /// `genericClosure { startSet, operator }`
-priv fn generic_closure(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn generic_closure(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let set = want_attrs(mut vm, a, pos)?
     let from = vm.find(set, vm.s.start_set)
     if from == 0 { fail no_attr(mut vm, set, vm.s.start_set, pos) }

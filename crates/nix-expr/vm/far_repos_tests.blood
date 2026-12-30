@@ -1,0 +1,53 @@
+namespace nix_expr.vm
+
+// Tests for `vm/far_repos.blood`. The expected results come from Nix 2.35.6.
+
+test "vm far_repos: a repository on another machine" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            (
+                "r.git",
+                r#"@1000000000 main
+f=one
+*run=#!x
+l -> f
+d/g=two\n
+@1000000100 main
+f=three
+@1000000200 side
+side=x"#,
+            ),
+        ], [
+            (
+                r#"builtins.fetchGit "WEB/r.git""#,
+                r#"{ lastModified = 1000000100; lastModifiedDate = "20010909014820"; narHash = "sha256-idjWJCb1XM4REPQLp5O2qU9vuAotcvgnyLUfRWe54Sw="; outPath = "/nix/store/7r3c7403qd91s0z59s1iwl0y8vha7npq-source"; rev = "61b38979a4d01d02c943453dc2c411ffd1d74713"; revCount = 2; shortRev = "61b3897"; submodules = false; }"#,
+            ),
+            (
+                r#"builtins.fetchTree "git+WEB/r.git?ref=side""#,
+                r#"{ lastModified = 1000000200; lastModifiedDate = "20010909015000"; narHash = "sha256-kBZRAGYNd03kHuiALi1cba+k2JKej0+LVP2GPXXTB90="; outPath = "/nix/store/c2khm0imjc5zdlx9wr5wd6q8h4wn65cm-source"; rev = "cfbd094e3f5bc93e2122a4a53c8f542b69807518"; revCount = 3; shortRev = "cfbd094"; submodules = false; }"#,
+            ),
+            (
+                r#"builtins.fetchTree { type = "git"; url = "WEB/r.git"; rev = "61b38979a4d01d02c943453dc2c411ffd1d74713"; ref = "main"; }"#,
+                "error: Failed to fetch git repository 'WEB/r.git'",
+            ),
+            (r#"builtins.readFile ((builtins.fetchGit { url = "WEB/r.git"; ref = "side"; }) + "/side")"#, r#""x""#),
+            (
+                r#"builtins.fetchGit { url = "WEB/r.git"; rev = "0123456789012345678901234567890123456789"; ref = "main"; }"#,
+                "error: Failed to fetch git repository 'WEB/r.git'",
+            ),
+            (
+                r#"builtins.fetchGit "WEB/r.git""#,
+                r#"{ lastModified = 1000000100; lastModifiedDate = "20010909014820"; narHash = "sha256-idjWJCb1XM4REPQLp5O2qU9vuAotcvgnyLUfRWe54Sw="; outPath = "/nix/store/7r3c7403qd91s0z59s1iwl0y8vha7npq-source"; rev = "61b38979a4d01d02c943453dc2c411ffd1d74713"; revCount = 2; shortRev = "61b3897"; submodules = false; }"#,
+            ),
+            (r#"> (builtins.fetchGit "WEB/r.git").rev"#, r#""61b38979a4d01d02c943453dc2c411ffd1d74713""#),
+            (
+                r#"> [tarball-ttl 0] (builtins.fetchGit "WEB/r.git").rev"#,
+                r#""61b38979a4d01d02c943453dc2c411ffd1d74713""#,
+            ),
+            (
+                r#"> (builtins.fetchGit { url = "WEB/r.git"; rev = "61b38979a4d01d02c943453dc2c411ffd1d74713"; }).revCount"#,
+                "2",
+            ),
+        ])? == ""
+    }
+}

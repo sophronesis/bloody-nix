@@ -95,7 +95,8 @@ pub fn Vm.pos_text(mut vm: Vm, pos: u32) -> str {
     } else {
         // The first file is Nix's definition of `derivation`.
         if f == 1 { name.push_bytes("«nix-internal»") }
-        push_path(mut name, vm.text(path))
+        if f == vm.call_flake_file { name.push_bytes("«flakes-internal»") }
+        name.push_bytes(shown_path(vm, vm.text_str(path)))
     }
     "${std.text.from_utf8_lossy(name)}:$line:$col"
 }

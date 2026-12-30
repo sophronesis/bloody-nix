@@ -1,0 +1,497 @@
+namespace nix_expr.vm
+
+// Tests for `vm/inputs.blood`. The expected results come from Nix 2.35.6.
+
+test "vm inputs: a directory or a file as an input" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            ("a/f", "text"),
+            ("*a/run", "#!x"),
+            ("a/l -> f", ""),
+            ("f", "text"),
+        ], [
+            (
+                r#"removeAttrs (builtins.fetchTree { type = "path"; path = "DIR/a"; }) [ "lastModified" "lastModifiedDate" ]"#,
+                r#"{ narHash = "sha256-iaHPYFPsG4/KD0xznFT/eP3u6uMSOk+nruIBr8MffVQ="; outPath = "/nix/store/nsd1m3n5ln1zqc5knxy9lmv5i236jnbw-source"; }"#,
+            ),
+            (
+                r#"builtins.fetchTree { type = "path"; path = "DIR/a"; lastModified = 5; rev = "0123456789012345678901234567890123456789"; revCount = 3; }"#,
+                r#"{ lastModified = 5; lastModifiedDate = "19700101000005"; narHash = "sha256-iaHPYFPsG4/KD0xznFT/eP3u6uMSOk+nruIBr8MffVQ="; outPath = "/nix/store/nsd1m3n5ln1zqc5knxy9lmv5i236jnbw-source"; rev = "0123456789012345678901234567890123456789"; revCount = 3; shortRev = "0123456"; }"#,
+            ),
+            (
+                r#"(builtins.fetchTree "path:DIR/a").narHash"#,
+                r#""sha256-iaHPYFPsG4/KD0xznFT/eP3u6uMSOk+nruIBr8MffVQ=""#,
+            ),
+            (
+                r#"(builtins.fetchTree "path:DIR/f").outPath"#,
+                r#""/nix/store/pxf7x6a1h4xmdik28m1f17gp7c5fxm2p-source""#,
+            ),
+            (r#"builtins.readFile (builtins.fetchTree "path:DIR/f")"#, r#""text""#),
+            (
+                r#"builtins.fetchTree { type = "path"; path = "DIR/a"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; }"#,
+                "error: NAR hash mismatch in input 'path:DIR/a?narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D', expected 'sha256-iaHPYFPsG4/KD0xznFT/eP3u6uMSOk+nruIBr8MffVQ=' but got 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='",
+            ),
+            (
+                r#"(builtins.fetchTree { type = "path"; path = "DIR/a"; narHash = "sha256-iaHPYFPsG4/KD0xznFT/eP3u6uMSOk+nruIBr8MffVQ="; }).outPath"#,
+                r#""/nix/store/nsd1m3n5ln1zqc5knxy9lmv5i236jnbw-source""#,
+            ),
+            (
+                r#"builtins.fetchTree { type = "path"; path = "DIR/nope"; }"#,
+                r#"error: opening file "DIR/nope": No such file or directory"#,
+            ),
+            (
+                r#"builtins.fetchTree { type = "path"; path = "rel"; }"#,
+                "error: cannot fetch input 'path:rel' because it uses a relative path",
+            ),
+            (r#"builtins.fetchTree { type = "path"; }"#, "error: input attribute 'path' is missing"),
+            (
+                r#"builtins.fetchTree { type = "path"; path = "DIR/a"; foo = 1; }"#,
+                "error: input attribute 'foo' not supported by scheme 'path'",
+            ),
+            (
+                r#"builtins.fetchTree { path = "DIR/a"; }"#,
+                "error: argument 'type' is missing in call to 'fetchTree'",
+            ),
+            (
+                r#"builtins.fetchTree { type = "nope"; }"#,
+                r#"error: cannot show unsupported input '{"type":"nope"}'"#,
+            ),
+            (
+                r#"builtins.fetchTree { type = "github"; owner = "a"; repo = "b"; foo = 1; }"#,
+                "error: input attribute 'foo' not supported by scheme 'github'",
+            ),
+            ("builtins.fetchTree 1", "error: cannot coerce an integer to a string: 1"),
+            (r#"builtins.fetchTree "nope""#, "error: 'nope' doesn't have a scheme"),
+            (
+                r#"[pure-eval true] builtins.fetchTree "path:DIR/a""#,
+                "error: in pure evaluation mode, 'fetchTree' doesn't fetch unlocked input 'path:DIR/a'",
+            ),
+            (
+                r#"[pure-eval true] (builtins.fetchTree "path:DIR/a?narHash=sha256-iaHPYFPsG4/KD0xznFT/eP3u6uMSOk+nruIBr8MffVQ=").outPath"#,
+                r#""/nix/store/nsd1m3n5ln1zqc5knxy9lmv5i236jnbw-source""#,
+            ),
+        ])? == ""
+    }
+}
+
+test "vm inputs: a commit as an input" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            (
+                "r.git",
+                r#"@1000000000 main
+f=one
+*run=#!x
+l -> f
+d/g=two\n
+@1000000100 main
+f=three
+@1000000200 side
+side=x"#,
+            ),
+            ("empty/f", "x"),
+        ], [
+            (
+                r#"builtins.fetchGit "DIR/r.git""#,
+                r#"{ lastModified = 1000000100; lastModifiedDate = "20010909014820"; narHash = "sha256-idjWJCb1XM4REPQLp5O2qU9vuAotcvgnyLUfRWe54Sw="; outPath = "/nix/store/7r3c7403qd91s0z59s1iwl0y8vha7npq-source"; rev = "61b38979a4d01d02c943453dc2c411ffd1d74713"; revCount = 2; shortRev = "61b3897"; submodules = false; }"#,
+            ),
+            (
+                r#"builtins.fetchTree "git+file://DIR/r.git""#,
+                r#"{ lastModified = 1000000100; lastModifiedDate = "20010909014820"; narHash = "sha256-idjWJCb1XM4REPQLp5O2qU9vuAotcvgnyLUfRWe54Sw="; outPath = "/nix/store/7r3c7403qd91s0z59s1iwl0y8vha7npq-source"; rev = "61b38979a4d01d02c943453dc2c411ffd1d74713"; revCount = 2; shortRev = "61b3897"; submodules = false; }"#,
+            ),
+            (
+                r#"builtins.fetchGit { url = "DIR/r.git"; ref = "side"; }"#,
+                r#"{ lastModified = 1000000200; lastModifiedDate = "20010909015000"; narHash = "sha256-kBZRAGYNd03kHuiALi1cba+k2JKej0+LVP2GPXXTB90="; outPath = "/nix/store/c2khm0imjc5zdlx9wr5wd6q8h4wn65cm-source"; rev = "cfbd094e3f5bc93e2122a4a53c8f542b69807518"; revCount = 3; shortRev = "cfbd094"; submodules = false; }"#,
+            ),
+            (
+                r#"builtins.fetchGit { url = "DIR/r.git"; rev = "61b38979a4d01d02c943453dc2c411ffd1d74713"; shallow = true; }"#,
+                r#"{ lastModified = 1000000100; lastModifiedDate = "20010909014820"; narHash = "sha256-idjWJCb1XM4REPQLp5O2qU9vuAotcvgnyLUfRWe54Sw="; outPath = "/nix/store/7r3c7403qd91s0z59s1iwl0y8vha7npq-source"; rev = "61b38979a4d01d02c943453dc2c411ffd1d74713"; revCount = 0; shortRev = "61b3897"; submodules = false; }"#,
+            ),
+            (
+                r#"(builtins.fetchTree { type = "git"; url = "file://DIR/r.git"; rev = "cfbd094e3f5bc93e2122a4a53c8f542b69807518"; }).revCount"#,
+                "error: attribute 'revCount' missing",
+            ),
+            (
+                r#"builtins.fetchGit { url = "DIR/r.git"; ref = "nope"; }"#,
+                "error: Failed to fetch git repository 'file://DIR/r.git'",
+            ),
+            (
+                r#"builtins.fetchGit { url = "DIR/r.git"; rev = "0123456789012345678901234567890123456789"; }"#,
+                "error: Failed to fetch git repository 'file://DIR/r.git'",
+            ),
+            (
+                r#"builtins.fetchGit { url = "DIR/r.git"; rev = "main"; }"#,
+                "error: hash 'main' has wrong length for hash algorithm 'sha1'",
+            ),
+            (
+                r#"builtins.fetchGit { url = "DIR/r.git"; ref = "a b"; }"#,
+                "error: invalid Git branch/tag name 'a b'",
+            ),
+            (
+                r#"builtins.fetchGit { url = "DIR/r.git"; foo = 1; }"#,
+                "error: input attribute 'foo' not supported by scheme 'git'",
+            ),
+            (
+                r#"builtins.fetchGit "DIR/empty""#,
+                r#"warning: could not read HEAD ref from repo at 'file://DIR/empty', using 'master'
+error: Failed to fetch git repository 'file://DIR/empty'"#,
+            ),
+            (
+                r#"builtins.fetchGit { url = "DIR/r.git"; name = "bad name"; }"#,
+                "error: path 'gaxn22smb7vfx19jvri5nhsgp8bbal1p-bad name' is not a valid store path: name 'bad name' contains illegal character ' '",
+            ),
+            (
+                r#"(builtins.fetchGit { url = "DIR/r.git"; name = "good"; }).outPath"#,
+                r#""/nix/store/l9l231fvx3ib52lmqkx65k1cdf138aam-good""#,
+            ),
+            (
+                r#"builtins.readDir (builtins.fetchGit "DIR/r.git")"#,
+                r#"{ d = "directory"; f = "regular"; l = "symlink"; run = "regular"; }"#,
+            ),
+            (r#"builtins.readFile ((builtins.fetchGit "DIR/r.git") + "/l")"#, r#""three""#),
+            (
+                r#"(derivation { name = "x"; system = "y"; builder = "/b"; src = builtins.fetchGit "DIR/r.git"; }).drvPath"#,
+                r#""/nix/store/hvxannw71xdahwqwqlnrqvy7y5c2j6ll-x.drv""#,
+            ),
+            (
+                r#"[pure-eval true] builtins.fetchGit "DIR/r.git""#,
+                "error: in pure evaluation mode, 'fetchGit' doesn't fetch unlocked input 'git+file://DIR/r.git?exportIgnore=1'",
+            ),
+            (
+                r#"[pure-eval true] (builtins.fetchGit { url = "DIR/r.git"; rev = "61b38979a4d01d02c943453dc2c411ffd1d74713"; }).lastModifiedDate"#,
+                r#""20010909014820""#,
+            ),
+        ])? == ""
+    }
+}
+
+// ---- what other tests here use, too ----
+
+/// What comes out instead for the pairs of a text and its result that are wrong. The files are in a new directory, which is
+/// called `DIR` in all texts, and they are at `WEB`, which stands for a server. In front of the name of a file can be `*`
+/// if it is executable, and `name -> target` is a link. A name that ends with `.git` is a repository, see `put_repo`,
+/// and one that ends with `.tar` an archive, see `put_archive`.
+///
+/// A text is an expression, or `$` and what `nix eval` gets for a flake: `$ DIR/a#b`. Settings can be in front of it:
+/// `[pure-eval true; tarball-ttl 0] 1 + 1`. With `>` at the start, it has the cache of the text before it.
+priv fn wrong_with(files: [(str, str)], cases: [(str, str)]) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("bnix-vm-")?
+    defer tmp.close_quiet()
+    let root = std.sys.Fs.resolve(tmp.path())?
+    let dir = "$root/files"
+    std.sys.Fs.create_dir(dir)?
+    // What contains hashes of other files comes last.
+    for (name, text) in files { if !text.contains("HASH(") { put_file(dir, name, text.replace("DIR", dir))? } }
+    let hashes: std.Map<str, str> = std.Map.new()
+    for (name, text) in files {
+        if text.contains("HASH(") { put_file(dir, name, with_hashes(text, dir, mut hashes).replace("DIR", dir))? }
+    }
+    make_old(dir)?
+    let cache = ""
+    let out = ""
+    for i in 0..cases.len() {
+        let text = cases[i].0.clone()
+        if text.starts_with("> ") { text = text[2..text.len()].clone() } else { cache = "$root/cache$i" }
+        text = with_hashes(text, dir, mut hashes)
+        let got = provide { Web(dir) } { shown_with(text.replace("DIR", dir).replace("WEB", WEB), cache) }
+        got = got.replace(dir, "DIR").replace(WEB, "WEB")
+        for (name, hash) in hashes.entries() { got = got.replace(hash, "HASH($name)") }
+        if got != cases[i].1 { out.push("\n$text\n  gives $got\n  and not ${cases[i].1}") }
+    }
+    out
+}
+
+/// Puts the hash of the NAR of `DIR/a` in the place of `HASH(a)`. That is how hashes are written that depend on where the
+/// directory is.
+priv fn with_hashes(text: str, dir: str, mut known: std.Map<str, str>) -> str needs { std.sys.Fs } {
+    let parts = text.split("HASH(")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let end = std.bytes.find_byte(parts[i], 0, parts[i].len(), ')')
+        let name = parts[i][0..end].clone()
+        if !known.contains(name) {
+            let hash = nix_util.fs_nar.hash_fs_path("$dir/$name", .SHA256) catch { e => return e.message() }
+            known.insert(name.clone(), sri_text(hash.bytes))
+        }
+        out.push(known.lookup(name) ?? "")
+        out.push(parts[i][end + 1..parts[i].len()])
+    }
+    out
+}
+
+/// One text of `wrong_with`: what is in the log, then the value or the message of the error.
+priv fn shown_with(text: str, cache: str) -> str needs { World } {
+    let options: Vec<(str, str)> = []
+    let code = text.clone()
+    if text.starts_with("[") && !text.starts_with("[ ") {
+        let end = std.bytes.find_byte(text, 0, text.len(), ']')
+        for o in text[1..end].clone().split("; ") {
+            let cut = std.bytes.find_byte(o, 0, o.len(), ' ')
+            options.push((o[0..cut].clone(), o[cut + 1..o.len()].clone()))
+        }
+        code = text[end + 2..text.len()].clone()
+    }
+    let is_flake = code.starts_with("$ ")
+    let pure = is_flake
+    let features: Vec<str> = ["flakes", "fetch-tree"]
+    for (name, value) in options {
+        if name == "pure-eval" { pure = value == "true" }
+        if name == "features" { features = value.split(" ") }
+    }
+    let vm = new_with(Setup { pure: pure, features: features })
+    vm.files_allowed = true
+    vm.cache.dir = cache.clone()
+    let value = ""
+    let done: Result<(), Fail> = try {
+        for (name, value) in options { set_option(mut vm, name, value)? }
+        if is_flake {
+            let v = vm.eval_flake(code[2..code.len()], "x86_64-linux")?
+            value = std.text.from_utf8_lossy(vm.print_deep(v)?)
+        } else {
+            let v = vm.eval_text(code, "/")?
+            vm.force_deep(v)?
+            value = std.text.from_utf8_lossy(vm.print(v))
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if done.is_err() { value = "error: ${vm.message()}" }
+    "${std.text.from_utf8_lossy(vm.log)}$value"
+}
+
+/// The settings that these tests need. Two values are separated by a space.
+priv fn set_option(mut vm: Vm, name: str, value: str) needs { World } fails { Fail } {
+    let parts = value.split(" ")
+    match name {
+        "pure-eval" | "features" => {}
+        "restrict-eval" => vm.restrict([])?
+        "tarball-ttl" => vm.fetch.ttl = std.text.parse_u64(value) ?? 0
+        "flake-registry" => vm.fetch.registry = value.clone()
+        "use-registries" => vm.fetch.use_registries = value == "true"
+        "allow-dirty" => vm.fetch.allow_dirty = value == "true"
+        "warn-dirty" => vm.fetch.warn_dirty = value == "true"
+        "accept-flake-config" => vm.fetch.accept_config = value == "true"
+        "allowed-uris" => vm.fetch.allowed_uris = parts
+        "-I" => vm.set_search_path([value.clone()])
+        "--override-flake" => vm.override_flake(parts[0], parts[1])?
+        "--override-input" => vm.override_input(parts[0], parts[1])?
+        _ => fail vm.err(.Other, "these tests do not know the option '$name'", 0)
+    }
+}
+
+priv const WEB: str = "http://web.test"
+
+/// What tests have instead of other machines: the files in `dir` are at `WEB`.
+layer Web(dir: str): nix_fetchers.remote.Remote needs { std.sys.Fs } {
+    fn available() -> bool { true }
+    fn download(request: nix_fetchers.remote.Request) -> nix_fetchers.remote.Reply { web_file(dir, request) }
+    fn git(args: Vec<str>) -> nix_fetchers.remote.GitReply {
+        let output = web_git(dir, args) catch { e => {
+            return nix_fetchers.remote.GitReply { error: "cannot read '${e.path}'", output: "" }
+        } }
+        nix_fetchers.remote.GitReply { error: "", output: output }
+    }
+    fn say(text: [u8]) -> bool { false }
+}
+
+priv fn web_file(dir: str, request: nix_fetchers.remote.Request) -> nix_fetchers.remote.Reply needs { std.sys.Fs } {
+    let path = if request.url.starts_with("file://") { request.url[7..request.url.len()].clone() } else { request.url.replace(WEB, dir) }
+    let done: Result<nix_fetchers.remote.Reply, std.sys.IoError> = try {
+        let data = std.sys.Fs.read(path)?
+        let etag = "\"${nix_util.hash.hash_bytes(.SHA256, data).to_str(.Base16, false)}\""
+        if request.etag == etag { return nix_fetchers.remote.Reply { unchanged: true, etag: etag, ..nix_fetchers.remote.Reply.default() } }
+        std.sys.Fs.write(request.file, data)?
+        .Ok(nix_fetchers.remote.Reply { etag: etag, ..nix_fetchers.remote.Reply.default() })
+    } catch { e => .Err(e) }
+    match done {
+        .Ok(reply) => reply
+        .Err(_) => {
+            let error = "unable to download '${request.url}': HTTP error 404"
+            nix_fetchers.remote.Reply { error: error, ..nix_fetchers.remote.Reply.default() }
+        }
+    }
+}
+
+/// The parts of `git` that an evaluation needs for a repository on another machine.
+priv fn web_git(dir: str, args: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = ""
+    for a in args { if a.starts_with(WEB) || a.starts_with("file://") { from = a.replace(WEB, dir).replace("file://", "") } }
+    let last = args[args.len() - 1].clone()
+    let here = args[1].clone()
+    if args[0] == "ls-remote" {
+        let head = std.text.from_utf8_lossy(std.sys.Fs.read("$from/HEAD")?)
+        return "${nix_util.util.chomp(head)}\tHEAD\n"
+    }
+    if args[0] == "init" {
+        std.sys.Fs.make_dir_all("$last/objects")?
+        std.sys.Fs.make_dir_all("$last/refs/heads")?
+        std.sys.Fs.write("$last/HEAD", std.bytes.of_str("ref: refs/heads/unknown\n"))?
+        return ""
+    }
+    if args.contains("symbolic-ref") { std.sys.Fs.write("$here/HEAD", std.bytes.of_str("ref: $last\n"))? }
+    if args.contains("fetch") {
+        let cut = std.bytes.find_byte(last, 0, last.len(), ':')
+        if cut == last.len() {
+            // A server of files only gives away what has a name.
+            let _ = std.sys.Fs.stat(if args.contains("file://$from") { "$from/objects/${last[0..2]}/${last[2..last.len()]}" } else { "$from/$last" })?
+        }
+        copy_dir("$from/objects", "$here/objects")?
+        if cut < last.len() { let _ = std.sys.Fs.copy_file("$from/${last[0..cut]}", "$here/${last[cut + 1..last.len()]}")? }
+    }
+    ""
+}
+
+/// Every file is from the same second, long ago.
+priv fn make_old(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(path)?.kind is .Dir { for e in std.sys.Fs.list(path)? { make_old("$path/${e.name}")? } }
+    let time = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1_000_000_000 * 1_000_000_000 } }
+    std.sys.Fs.set_times_nofollow(path, time, time)?
+}
+
+priv fn copy_dir(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for e in std.sys.Fs.list(from)? {
+        if e.kind is .Dir { copy_dir("$from/${e.name}", "$to/${e.name}")? } else { let _ = std.sys.Fs.copy_file("$from/${e.name}", "$to/${e.name}")? }
+    }
+}
+
+// ---- files of tests ----
+
+priv fn put_file(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let is_run = name.starts_with("*")
+    let path = "$dir/${if is_run { name[1..name.len()].clone() } else { name.split(" -> ")[0].clone() }}"
+    std.sys.Fs.make_dir_all(std.text.from_utf8_lossy(parent_dir(path)))?
+    if name.contains(" -> ") {
+        std.sys.Fs.symlink(name.split(" -> ")[1].replace("DIR", dir), path)?
+    } else if name.ends_with(".git") {
+        put_repo(path, text)?
+    } else if name.ends_with(".tar") {
+        put_archive(path, text)?
+    } else {
+        nix_fetchers.git_source.write_file(path, std.bytes.of_str(text), is_run)?
+    }
+}
+
+/// A file in a repository or an archive.
+priv struct Item {
+    name: str
+    /// As in Git: `100644`, `100755` or `120000`.
+    mode: str
+    text: str
+}
+
+/// `name=text`, `*name=text` for an executable file or `name -> target` for a link. A line break in the text is `\n`.
+priv fn item(line: str) -> Item {
+    if line.contains(" -> ") {
+        let parts = line.split(" -> ")
+        return Item { name: parts[0].clone(), mode: "120000", text: parts[1].clone() }
+    }
+    let cut = std.bytes.find_byte(line, 0, line.len(), '=')
+    let text = line[cut + 1..line.len()].clone().replace("\\n", "\n")
+    if line.starts_with("*") { return Item { name: line[1..cut].clone(), mode: "100755", text: text } }
+    Item { name: line[0..cut].clone(), mode: "100644", text: text }
+}
+
+/// Writes a repository without a work tree. The line `@1000 main` starts a commit of that time on that branch, and the
+/// lines after it are the files that it adds or changes. The first branch is the main one.
+priv fn put_repo(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items: std.BTreeMap<str, Item> = std.BTreeMap.new()
+    let last = ""
+    let lines = text.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let parts = lines[i].split(" ")
+        if last == "" {
+            for d in ["objects", "refs/heads"] { std.sys.Fs.make_dir_all("$path/$d")? }
+            std.sys.Fs.write("$path/HEAD", std.bytes.of_str("ref: refs/heads/${parts[1]}\n"))?
+        }
+        i += 1
+        while i < lines.len() && !lines[i].starts_with("@") {
+            let new = item(lines[i])
+            items.insert(new.name.clone(), new)
+            i += 1
+        }
+        let who = "t <t@example.org> ${parts[0][1..parts[0].len()]} +0000"
+        let tree = hex(put_tree(path, items.entries_cloned().map({ e => e.1.clone() }))?)
+        let parent = if last == "" { "" } else { "parent $last\n" }
+        last = hex(put_object(path, "commit", "tree $tree\n${parent}author $who\ncommitter $who\n\nm\n")?)
+        std.sys.Fs.write("$path/refs/heads/${parts[1]}", std.bytes.of_str("$last\n"))?
+    }
+}
+
+priv fn hex(oid: [u8]) -> str { nix_util.base16.encode(oid) }
+
+/// Adds an object to a repository. The result is its name.
+priv fn put_object(repo: str, kind: str, data: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.bytes.of_str("$kind ${data.len()}\0")
+    raw.push_bytes(data)
+    let oid = nix_util.hash.hash_bytes(.SHA1, raw).bytes
+    let name = hex(oid)
+    std.sys.Fs.make_dir_all("$repo/objects/${name[0..2]}")?
+    std.sys.Fs.write("$repo/objects/${name[0..2]}/${name[2..name.len()]}", std.compress.deflate.deflate_zlib(raw))?
+    oid
+}
+
+priv fn put_tree(repo: str, items: Vec<Item>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: std.BTreeMap<str, Vec<Item>> = std.BTreeMap.new()
+    // Git sorts a directory as if its name ended with a slash.
+    let entries: std.BTreeMap<str, (str, Vec<u8>)> = std.BTreeMap.new()
+    for x in items {
+        let cut = std.bytes.find_byte(x.name, 0, x.name.len(), '/')
+        if cut == x.name.len() {
+            entries.insert(x.name.clone(), (x.mode.clone(), put_object(repo, "blob", x.text)?))
+            continue
+        }
+        let dir = x.name[0..cut].clone()
+        let inner = dirs.get_cloned(dir) ?? []
+        inner.push(Item { name: x.name[cut + 1..x.name.len()].clone(), ..x.clone() })
+        dirs.insert(dir, inner)
+    }
+    for (dir, inner) in dirs.entries_cloned() { entries.insert("$dir/", ("40000", put_tree(repo, inner)?)) }
+    let data: Vec<u8> = []
+    for (name, (mode, oid)) in entries.entries_cloned() {
+        data.push_bytes("$mode ${if name.ends_with("/") { name[0..name.len() - 1].clone() } else { name.clone() }}\0")
+        data.push_bytes(oid)
+    }
+    put_object(repo, "tree", data)?
+}
+
+/// Writes a tar archive. `@1000` is the time of the files in the lines after it.
+priv fn put_archive(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    let time: u64 = 0
+    for line in text.split("\n") {
+        if line.starts_with("@") {
+            time = std.text.parse_u64(line[1..line.len()]) ?? 0
+            continue
+        }
+        let x = item(line)
+        let is_link = x.mode == "120000"
+        let head: Vec<u8> = Vec.filled<u8>(512, 0u8)
+        put_field(mut head, 0, x.name)
+        put_field(mut head, 100, if x.mode == "100755" { "0000755" } else { "0000644" })
+        put_field(mut head, 124, octal(if is_link { 0 } else { x.text.len() }))
+        put_field(mut head, 136, octal(time))
+        put_field(mut head, 148, "        ")
+        put_field(mut head, 156, if is_link { "2" } else { "0" })
+        if is_link { put_field(mut head, 157, x.text) }
+        put_field(mut head, 257, "ustar\u{0}00")
+        let sum: u64 = 0
+        for b in head { sum += b.to_u64() }
+        put_field(mut head, 148, "${octal(sum)[5..11]}\0 ")
+        out.push_bytes(head)
+        if is_link { continue }
+        out.push_bytes(x.text)
+        while out.len() % 512 != 0 { out.push(0u8) }
+    }
+    out.push_bytes(Vec.filled<u8>(1024, 0u8))
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn put_field(mut data: Vec<u8>, at: u64, text: str) { for i in 0..text.len() { data[at + i] = text.byte(i) } }
+
+/// Eleven octal digits.
+priv fn octal(n: u64) -> str {
+    let out = ""
+    for i in 0..11 { out.push("${(n >> (30 - 3 * i)) & 7}") }
+    out
+}

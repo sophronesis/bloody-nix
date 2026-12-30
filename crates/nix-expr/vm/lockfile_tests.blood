@@ -1,0 +1,257 @@
+namespace nix_expr.vm
+
+// Tests for `vm/lockfile.blood`. The expected results come from Nix 2.35.6.
+
+test "vm lockfile: what a lock file says about an input counts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            ("a/flake.nix", r#"{ outputs = { self }: { v = "a"; }; }"#),
+            ("b/flake.nix", r#"{ outputs = { self }: { v = "b"; }; }"#),
+            (
+                "same/flake.nix",
+                r#"{ inputs.a.url = "path:DIR/a"; outputs = { self, a }: { v = a.v; from = a.outPath; time = a.lastModified; }; }"#,
+            ),
+            (
+                "other/flake.nix",
+                r#"{ inputs.a.url = "path:DIR/a"; outputs = { self, a }: { v = a.v; from = a.outPath; time = a.lastModified; }; }"#,
+            ),
+            (
+                "changed/flake.nix",
+                r#"{ inputs.a.url = "path:DIR/a"; outputs = { self, a }: { v = a.v; from = a.outPath; time = a.lastModified; }; }"#,
+            ),
+            (
+                "wrong/flake.nix",
+                r#"{ inputs.a.url = "path:DIR/a"; outputs = { self, a }: { v = a.v; from = a.outPath; time = a.lastModified; }; }"#,
+            ),
+            (
+                "wrong/flake.lock",
+                r#"{"nodes": {"a": {"locked": {"type": "path", "path": "DIR/a", "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "lastModified": 1}, "original": {"type": "path", "path": "DIR/a"}}, "root": {"inputs": {"a": "a"}}}, "root": "root", "version": 7}"#,
+            ),
+            (
+                "unused/flake.nix",
+                r#"{ inputs.a.url = "path:DIR/a"; outputs = { self, a }: { v = a.v; from = a.outPath; time = a.lastModified; }; }"#,
+            ),
+            (
+                "file/flake.nix",
+                r#"{ inputs.a = { url = "path:DIR/a"; flake = false; }; outputs = { self, a }: { v = builtins.readDir a; }; }"#,
+            ),
+            (
+                "same/flake.lock",
+                r#"{"nodes": {"a": {"locked": {"type": "path", "path": "DIR/a", "narHash": "sha256-nyPZx0CkD/loIUQWQq7Ndqv+SzUf/HwsNOWOdOd3MTU=", "lastModified": 1}, "original": {"type": "path", "path": "DIR/a"}}, "root": {"inputs": {"a": "a"}}}, "root": "root", "version": 7}"#,
+            ),
+            (
+                "other/flake.lock",
+                r#"{"nodes": {"a": {"locked": {"type": "path", "path": "DIR/b", "narHash": "sha256-JjRuU62nQgc0aSuSONagwSS5mSgtqFy9ciCgtfAlBK4=", "lastModified": 1}, "original": {"type": "path", "path": "DIR/a"}}, "root": {"inputs": {"a": "a"}}}, "root": "root", "version": 7}"#,
+            ),
+            (
+                "changed/flake.lock",
+                r#"{"nodes": {"a": {"locked": {"type": "path", "path": "DIR/b", "narHash": "sha256-JjRuU62nQgc0aSuSONagwSS5mSgtqFy9ciCgtfAlBK4=", "lastModified": 1}, "original": {"type": "path", "path": "DIR/b"}}, "root": {"inputs": {"a": "a"}}}, "root": "root", "version": 7}"#,
+            ),
+            (
+                "unused/flake.lock",
+                r#"{"nodes": {"a": {"locked": {"type": "path", "path": "DIR/a", "narHash": "sha256-nyPZx0CkD/loIUQWQq7Ndqv+SzUf/HwsNOWOdOd3MTU=", "lastModified": 1}, "original": {"type": "path", "path": "DIR/a"}}, "b": {"locked": {"type": "path", "path": "DIR/b", "narHash": "sha256-JjRuU62nQgc0aSuSONagwSS5mSgtqFy9ciCgtfAlBK4=", "lastModified": 1}, "original": {"type": "path", "path": "DIR/b"}}, "root": {"inputs": {"a": "a", "b": "b"}}}, "root": "root", "version": 7}"#,
+            ),
+            (
+                "file/flake.lock",
+                r#"{"nodes": {"a": {"locked": {"type": "path", "path": "DIR/a", "narHash": "sha256-nyPZx0CkD/loIUQWQq7Ndqv+SzUf/HwsNOWOdOd3MTU=", "lastModified": 1}, "original": {"type": "path", "path": "DIR/a"}, "flake": false}, "root": {"inputs": {"a": "a"}}}, "root": "root", "version": 7}"#,
+            ),
+        ], [
+            (r#"(builtins.getFlake "path:DIR/same").v"#, r#""a""#),
+            (r#"(builtins.getFlake "path:DIR/other").v"#, r#""b""#),
+            (
+                r#"(builtins.getFlake "path:DIR/changed").v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/changed':
+• Updated input 'a':
+    'path:DIR/b?lastModified=1&narHash=sha256-JjRuU62nQgc0aSuSONagwSS5mSgtqFy9ciCgtfAlBK4%3D' (1970-01-01)
+  → 'path:DIR/a?lastModified=1000000000&narHash=sha256-nyPZx0CkD/loIUQWQq7Ndqv%2BSzUf/HwsNOWOdOd3MTU%3D' (2001-09-09)
+"a""#,
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/wrong").v"#,
+                "error: NAR hash mismatch in input 'path:DIR/a?lastModified=1&narHash=sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D', expected 'sha256-nyPZx0CkD/loIUQWQq7Ndqv+SzUf/HwsNOWOdOd3MTU=' but got 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='",
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/unused").v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/unused':
+• Removed input 'b'
+"a""#,
+            ),
+            (r#"(builtins.getFlake "path:DIR/file").v"#, r#"{ "flake.nix" = "regular"; }"#),
+            (
+                r#"(builtins.getFlake "path:DIR/other").from"#,
+                r#""/nix/store/b75i5sa3yg4i6cq1khqsymr32g2mzqj5-source""#,
+            ),
+            (r#"(builtins.getFlake "path:DIR/other").time"#, "1"),
+            (r#"[pure-eval true] (builtins.getFlake "path:DIR/same?narHash=HASH(same)").v"#, r#""a""#),
+            (r#"$ DIR/other#v"#, r#""b""#),
+            (
+                r#"$ DIR/changed#v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/changed':
+• Updated input 'a':
+    'path:DIR/b?lastModified=1&narHash=sha256-JjRuU62nQgc0aSuSONagwSS5mSgtqFy9ciCgtfAlBK4%3D' (1970-01-01)
+  → 'path:DIR/a?lastModified=1000000000&narHash=sha256-nyPZx0CkD/loIUQWQq7Ndqv%2BSzUf/HwsNOWOdOd3MTU%3D' (2001-09-09)
+"a""#,
+            ),
+        ])? == ""
+    }
+}
+
+test "vm lockfile: inputs that follow others, and those of inputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            ("a/flake.nix", r#"{ outputs = { self }: { v = "a"; }; }"#),
+            ("b/flake.nix", r#"{ outputs = { self }: { v = "b"; }; }"#),
+            ("c/flake.nix", r#"{ outputs = { self, a }: { v = "c ${a.v}"; }; }"#),
+            (
+                "r.json",
+                r#"{ "version": 2, "flakes": [ { "from": { "type": "indirect", "id": "a" }, "to": { "type": "path", "path": "DIR/a" } }, { "from": { "type": "indirect", "id": "b" }, "to": { "type": "path", "path": "DIR/b" } }, { "from": { "type": "indirect", "id": "c" }, "to": { "type": "path", "path": "DIR/c" } } ] }"#,
+            ),
+            (
+                "f/flake.nix",
+                r#"{ inputs.c.inputs.a.follows = "a"; inputs.x.follows = "c/a"; outputs = { self, a, c, x }: { v = [ a.v c.v x.v ]; }; }"#,
+            ),
+            ("g/flake.nix", r#"{ outputs = { self, c }: { v = c.v; }; }"#),
+            ("h/flake.nix", r#"{ inputs.c.inputs.a.url = "b"; outputs = { self, c }: { v = c.v; }; }"#),
+            ("i/flake.nix", r#"{ inputs.c.inputs.nope.url = "b"; outputs = { self, c }: { v = c.v; }; }"#),
+            ("j/flake.nix", r#"{ inputs.x.follows = "c/nope"; outputs = { self, c, x }: { v = c.v; }; }"#),
+            (
+                "f/flake.lock",
+                r#"{"nodes": {"a": {"locked": {"type": "path", "path": "DIR/b", "narHash": "sha256-JjRuU62nQgc0aSuSONagwSS5mSgtqFy9ciCgtfAlBK4=", "lastModified": 1}, "original": {"type": "indirect", "id": "a"}}, "c": {"locked": {"type": "path", "path": "DIR/c", "narHash": "sha256-5IxP5TdkdXWqjMvX28dwRF/Sz+rRbpysRxGZGQES7ps=", "lastModified": 1}, "original": {"type": "indirect", "id": "c"}, "inputs": {"a": ["a"]}}, "root": {"inputs": {"a": "a", "c": "c", "x": ["c", "a"]}}}, "root": "root", "version": 7}"#,
+            ),
+            (
+                "g/flake.lock",
+                r#"{"nodes": {"a": {"locked": {"type": "path", "path": "DIR/b", "narHash": "sha256-JjRuU62nQgc0aSuSONagwSS5mSgtqFy9ciCgtfAlBK4=", "lastModified": 1}, "original": {"type": "indirect", "id": "a"}}, "c": {"locked": {"type": "path", "path": "DIR/c", "narHash": "sha256-5IxP5TdkdXWqjMvX28dwRF/Sz+rRbpysRxGZGQES7ps=", "lastModified": 1}, "original": {"type": "indirect", "id": "c"}, "inputs": {"a": "a"}}, "root": {"inputs": {"c": "c"}}}, "root": "root", "version": 7}"#,
+            ),
+            (
+                "h/flake.lock",
+                r#"{"nodes": {"a": {"locked": {"type": "path", "path": "DIR/a", "narHash": "sha256-nyPZx0CkD/loIUQWQq7Ndqv+SzUf/HwsNOWOdOd3MTU=", "lastModified": 1}, "original": {"type": "indirect", "id": "a"}}, "c": {"locked": {"type": "path", "path": "DIR/c", "narHash": "sha256-5IxP5TdkdXWqjMvX28dwRF/Sz+rRbpysRxGZGQES7ps=", "lastModified": 1}, "original": {"type": "indirect", "id": "c"}, "inputs": {"a": "a"}}, "root": {"inputs": {"c": "c"}}}, "root": "root", "version": 7}"#,
+            ),
+        ], [
+            (r#"[flake-registry DIR/r.json] (builtins.getFlake "path:DIR/f").v"#, r#"[ "b" "c b" "b" ]"#),
+            (r#"[flake-registry DIR/r.json] (builtins.getFlake "path:DIR/g").v"#, r#""c b""#),
+            (
+                r#"[flake-registry DIR/r.json] (builtins.getFlake "path:DIR/h").v"#,
+                r#"warning: not writing modified lock file of flake 'path:DIR/h':
+• Updated input 'c/a':
+    'path:DIR/a?lastModified=1&narHash=sha256-nyPZx0CkD/loIUQWQq7Ndqv%2BSzUf/HwsNOWOdOd3MTU%3D' (1970-01-01)
+  → 'path:DIR/b?lastModified=1000000000&narHash=sha256-JjRuU62nQgc0aSuSONagwSS5mSgtqFy9ciCgtfAlBK4%3D' (2001-09-09)
+"c b""#,
+            ),
+            (
+                r#"[flake-registry DIR/r.json] (builtins.getFlake "path:DIR/i").v"#,
+                r#"warning: input 'c' has an override for a non-existent input 'nope'
+warning: not writing modified lock file of flake 'path:DIR/i':
+• Added input 'c':
+    'path:DIR/c?lastModified=1000000000&narHash=sha256-5IxP5TdkdXWqjMvX28dwRF/Sz%2BrRbpysRxGZGQES7ps%3D' (2001-09-09)
+• Added input 'c/a':
+    'path:DIR/a?lastModified=1000000000&narHash=sha256-nyPZx0CkD/loIUQWQq7Ndqv%2BSzUf/HwsNOWOdOd3MTU%3D' (2001-09-09)
+"c a""#,
+            ),
+            (
+                r#"[flake-registry DIR/r.json] (builtins.getFlake "path:DIR/j").v"#,
+                "error: input 'x' follows a non-existent input 'c/nope'",
+            ),
+        ])? == ""
+    }
+}
+
+test "vm lockfile: broken lock files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            ("empty/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("text/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("list/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("old/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("new/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("none/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("noroot/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("rootgone/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("gone/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("cycle/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("nolocked/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("unlocked/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("badtype/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("float/flake.nix", r#"{ inputs.a.url = "path:/x"; outputs = { self, a }: { v = a.v; }; }"#),
+            ("empty/flake.lock", ""),
+            ("text/flake.lock", "x"),
+            ("list/flake.lock", "[ ]"),
+            ("old/flake.lock", r#"{ "version": 4 }"#),
+            ("new/flake.lock", r#"{ "version": 8 }"#),
+            ("none/flake.lock", r#"{ }"#),
+            ("noroot/flake.lock", r#"{ "version": 7, "nodes": { } }"#),
+            ("rootgone/flake.lock", r#"{ "version": 7, "root": "x", "nodes": { } }"#),
+            (
+                "gone/flake.lock",
+                r#"{ "version": 7, "root": "root", "nodes": { "root": { "inputs": { "a": "b" } } } }"#,
+            ),
+            (
+                "cycle/flake.lock",
+                r#"{ "version": 7, "root": "root", "nodes": { "root": { "inputs": { "a": [ "a" ] } } } }"#,
+            ),
+            (
+                "nolocked/flake.lock",
+                r#"{ "version": 7, "root": "root", "nodes": { "root": { "inputs": { "a": "a" } }, "a": { "original": { "type": "path", "path": "/x" } } } }"#,
+            ),
+            (
+                "unlocked/flake.lock",
+                r#"{ "version": 7, "root": "root", "nodes": { "root": { "inputs": { "a": "a" } }, "a": { "locked": { "type": "path", "path": "/x" }, "original": { "type": "path", "path": "/x" } } } }"#,
+            ),
+            (
+                "badtype/flake.lock",
+                r#"{ "version": 7, "root": "root", "nodes": { "root": { "inputs": { "a": 1 } } } }"#,
+            ),
+            (
+                "float/flake.lock",
+                r#"{ "version": 7, "root": "root", "nodes": { "root": { "inputs": { "a": "a" } }, "a": { "locked": { "type": "path", "path": "/x", "lastModified": 1.5 }, "original": { "type": "path", "path": "/x" } } } }"#,
+            ),
+        ], [
+            (
+                r#"(builtins.getFlake "path:DIR/empty").v"#,
+                "error: Could not parse '/nix/store/zyjgvld72in0f4vsz5rzbxglsz41x6ap-source/flake.lock': [json.exception.parse_error.101] parse error at line 1, column 1: attempting to parse an empty input; check that your input string or stream contains the expected JSON",
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/text").v"#,
+                "error: Could not parse '/nix/store/d2r5q2mxbqfww5m45mq78rz7lnfvsbhz-source/flake.lock': [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: 'x'",
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/list").v"#,
+                "error: [json.exception.type_error.306] cannot use value() with array",
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/old").v"#,
+                "error: lock file '/nix/store/agxs2vja0w2adwwlg5wqrjflyzphgd6i-source/flake.lock' has unsupported version 4",
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/new").v"#,
+                "error: lock file '/nix/store/ff3brkzasar8rfxj1v95k516a3f8g33i-source/flake.lock' has unsupported version 8",
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/none").v"#,
+                "error: lock file '/nix/store/hmbsncs82zjpbwz72vcqhjk203q6c99l-source/flake.lock' has unsupported version 0",
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/noroot").v"#,
+                "error: [json.exception.type_error.302] type must be string, but is null",
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/rootgone").v"#,
+                r#"error: opening file "/x": No such file or directory"#,
+            ),
+            (r#"(builtins.getFlake "path:DIR/gone").v"#, "error: lock file references missing node 'b'"),
+            (r#"(builtins.getFlake "path:DIR/cycle").v"#, r#"error: opening file "/x": No such file or directory"#),
+            (r#"(builtins.getFlake "path:DIR/nolocked").v"#, "error: attribute 'locked' missing in lock file"),
+            (
+                r#"(builtins.getFlake "path:DIR/unlocked").v"#,
+                r#"error: Lock file contains unlocked input '{"path":"/x","type":"path"}'. Use '--allow-dirty-locks' to accept this lock file."#,
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/badtype").v"#,
+                "error: [json.exception.type_error.302] type must be string, but is number",
+            ),
+            (
+                r#"(builtins.getFlake "path:DIR/float").v"#,
+                r#"error: Lock file contains unlocked input '{"lastModified":1,"path":"/x","type":"path"}'. Use '--allow-dirty-locks' to accept this lock file."#,
+            ),
+        ])? == ""
+    }
+}

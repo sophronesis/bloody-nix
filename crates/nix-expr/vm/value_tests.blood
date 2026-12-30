@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/value.blood`.
 
 test "vm value: a whole value for the rest of the program" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         let vm = new()
         let v = vm.eval_text("{ b = [ 1 \"x\" null true /p ]; a = { c = 2.5; }; }", "/")?
         assert vm.value(v)? == .Attrs { entries: [

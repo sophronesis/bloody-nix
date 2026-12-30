@@ -1,0 +1,722 @@
+namespace nix_expr.vm
+
+// Flakes: `builtins.getFlake`. This is what Nix has in `flake.cc`.
+//
+// The outputs of a flake need its lock file, which says exactly what its inputs are. If the lock
+// file does not fit to the `flake.nix`, or there is none, the inputs that are missing in it are
+// looked up. Everything else happens in `call-flake.nix`, which fetches an input when it is used.
+
+/// An input as a `flake.nix` describes it.
+priv struct FlakeInput {
+    /// Without one it is the name of the input, which a registry knows.
+    target: Option<FlakeRef>
+    is_flake: bool
+    /// The path of the input that is used instead.
+    follows: Option<str>
+    /// What this flake says about the inputs of that one.
+    overrides: std.BTreeMap<str, FlakeInput>
+}
+
+priv fn new_input() -> FlakeInput {
+    FlakeInput { target: .None, is_flake: true, follows: .None, overrides: std.BTreeMap.new() }
+}
+
+/// What a `flake.nix` says, besides the outputs.
+priv struct Flake {
+    /// What somebody asked for, what a registry made of it, and what was fetched.
+    original: FlakeRef
+    resolved: FlakeRef
+    locked: FlakeRef
+    /// The directory with the `flake.nix`.
+    dir: str
+    inputs: std.BTreeMap<str, FlakeInput>
+    /// How the flake itself has to be fetched: `inputs.self`.
+    own: std.Map<str, RefAttr>
+    /// Its settings, `nixConfig`, in the order of their names.
+    config: Vec<(str, str)>
+}
+
+/// `builtins.getFlake`
+priv fn get_flake(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { Fail } {
+    let v = force_word(mut vm, a)?
+    if tag(v) == T_PATH {
+        need_feature(mut vm, "flakes", pos)?
+        let p = real_path(mut vm, v, pos)?
+        return call_flake_at(mut vm, vm.text_str(p))?
+    }
+    let s = want_plain_string(mut vm, v, pos)?
+    let text = vm.text_str(s)
+    let r = read_flake_ref(mut vm, text, RefRules { tree: true, relative: false })?
+    if vm.pure && !is_locked(mut vm, r.input)? {
+        fail vm.err(.Other, "cannot call 'getFlake' on unlocked flake reference '$text', at «none»:0 (use --impure to override)", 0)
+    }
+    // A flake that is in the store already is not fetched again.
+    if input_type(r.input) == "path" {
+        let path = canon_path(mut vm, "/", input_text(mut vm, r.input, "path")? ?? "")
+        let n = store_path_len(vm, path)
+        if n != 0 && is_mounted(vm, path[0..n].clone()) { return call_flake_at(mut vm, in_dir(mut vm, path, r.dir))? }
+    }
+    need_feature(mut vm, "flakes", pos)?
+    let rules = pure_rules(vm)
+    let flake = fetch_flake(mut vm, r, if rules.registries { .All } else { .None }, "")?
+    call_flake(mut vm, r, flake, rules)?
+}
+
+/// The flake in a directory that needs no fetching. Nothing is known about it but the path.
+priv fn call_flake_at(mut vm: Vm, dir: str) -> u64 needs { World } fails { Fail } {
+    let r = read_flake_ref(mut vm, "flake:get-flake", RefRules { tree: true, relative: false })?
+    let flake = read_flake(mut vm, r, r, r, dir, "")?
+    call_flake(mut vm, r, flake, pure_rules(vm))?
+}
+
+/// What an expression can do depends on whether the evaluation is pure.
+priv fn pure_rules(vm: Vm) -> LockRules {
+    LockRules { registries: !vm.pure && vm.fetch.use_registries, unlocked: !vm.pure, replaced: std.BTreeMap.new() }
+}
+
+/// Reads a reference and prints the warnings about it.
+priv fn read_flake_ref(mut vm: Vm, text: str, rules: RefRules) -> FlakeRef fails { Fail } {
+    let warnings: Vec<str> = []
+    let done: Result<FlakeRef, BadRef> = try {
+        let attrs = parse_ref(vm, text, rules, mut warnings)?
+        let dir = ref_text(attrs, "dir")? ?? ""
+        attrs.remove("dir")
+        .Ok(FlakeRef { input: attrs, dir: dir })
+    } catch { e => .Err(e) }
+    for w in warnings { log_line(mut vm, "warning: $w") }
+    match done {
+        .Ok(r) => r
+        .Err(e) => fail as_fail(mut vm, e)
+    }
+}
+
+/// The directory `sub` of `dir`. It cannot lead out of there.
+priv fn in_dir(mut vm: Vm, dir: str, sub: str) -> str {
+    let inner = canon_path(mut vm, "/", sub)
+    if inner == "/" { dir.clone() } else { "$dir$inner" }
+}
+
+// ---- reading a flake.nix ----
+
+/// Fetches a flake and reads its `flake.nix`: `getFlake`. `prefix` is the path of the flake if it is
+/// an input.
+priv fn fetch_flake(mut vm: Vm, r: FlakeRef, registries: Registries, prefix: str) -> Flake needs { World } fails { Fail } {
+    let i = fetched_input(mut vm, r.input, registries)?
+    let tree = vm.fetched[i].tree
+    let dir = if vm.fetched[i].dir == "" { r.dir.clone() } else { vm.fetched[i].dir.clone() }
+    let resolved = FlakeRef { input: vm.fetched[i].resolved.clone(), dir: dir.clone() }
+    let locked = FlakeRef { input: vm.fetched[i].locked.clone(), dir: dir }
+    // It can say that it wants to be fetched in another way.
+    let flake = read_flake(mut vm, r, resolved, locked, early_path(vm, tree), prefix)?
+    let own = locked.input.clone()
+    let same = true
+    for name in ref_names(flake.own) {
+        if name != "submodules" && name != "lfs" { fail vm.err(.Other, "flake 'self' attribute '$name' is not supported", 0) }
+        let .Some(x) = flake.own.lookup(name) else { continue }
+        if own.lookup(name) == .Some(x.clone()) { continue }
+        own.insert(name.clone(), x.clone())
+        same = false
+    }
+    if !same {
+        own.remove("narHash")
+        let k = fetched_input(mut vm, own, .None)?
+        tree = vm.fetched[k].tree
+        locked.input = vm.fetched[k].locked.clone()
+    }
+    let path = mount_input(mut vm, tree, mut locked.input, r.input)?
+    read_flake(mut vm, r, resolved, locked, path, prefix)?
+}
+
+/// Reads the `flake.nix` of a flake whose input has its files at `root`: `readFlake`.
+priv fn read_flake(
+    mut vm: Vm, original: FlakeRef, resolved: FlakeRef, locked: FlakeRef, root: str, prefix: str,
+) -> Flake needs { World } fails { Fail } {
+    let dir = in_dir(mut vm, root, resolved.dir)
+    let set = flake_set(mut vm, "$dir/flake.nix")?
+    let flake = Flake {
+        original: original.clone(), resolved: resolved.clone(), locked: locked.clone(), dir: dir.clone(),
+        inputs: std.BTreeMap.new(), own: Map.new(), config: [],
+    }
+    let description = attr_named(mut vm, set, "description")
+    if description.0 != 0 { let _ = want_kind(mut vm, "a string", description.0, description.1)? }
+    let inputs = attr_named(mut vm, set, "inputs")
+    if inputs.0 != 0 { flake.inputs = read_inputs(mut vm, inputs.0, inputs.1, prefix, dir, true, mut flake.own)? }
+    let outputs = attr_named(mut vm, set, "outputs")
+    if outputs.0 == 0 {
+        let url = flake_text(mut vm, resolved)?
+        fail vm.err(.Other, "flake '$url' lacks attribute 'outputs'", 0)
+    }
+    let f = want_kind(mut vm, "a function", outputs.0, outputs.1)?
+    // An argument that is not in `inputs` is an input, too.
+    if tag(f) == T_LAM && vm.nodes[mid(f)].op == .LambdaSet {
+        let at = vm.nodes[mid(f)].a
+        for i in 0..vm.ex[at] {
+            let name = vm.name_str(vm.ex[at + 3 + i * 3])
+            if name == "self" || flake.inputs.contains(name) { continue }
+            let input = new_input()
+            input.target = .Some(read_flake_ref(mut vm, name, RefRules { tree: true, relative: false })?)
+            flake.inputs.insert(name, input)
+        }
+    }
+    let config = attr_named(mut vm, set, "nixConfig")
+    if config.0 != 0 { flake.config = read_config(mut vm, config.0, config.1)? }
+    for i in 0..attrs_len(set) {
+        let name = vm.name_str(vm.key_sym(set, i))
+        if is_one_of(["description", "inputs", "outputs", "nixConfig"], name) { continue }
+        let at = vm.pos_text(vm.words[vm.keys(set) + i].to_u32())
+        let url = flake_text(mut vm, resolved)?
+        fail vm.err(.Other, "flake '$url' has an unsupported attribute '$name', at $at", 0)
+    }
+    flake
+}
+
+/// The set in a `flake.nix`, which has to be written there as one. An `import` of the same file then
+/// gives this one.
+priv fn flake_set(mut vm: Vm, path: str) -> u64 needs { World } fails { Fail } {
+    // The tree can be a link itself. Nix follows it only in the store.
+    let top = tree_top(vm, path)
+    if top != "" && look_at(mut vm, top, 0)? is .Some(st) && st.kind == .Symlink {
+        fail vm.err(.Other, "file '${shown_path(vm, top)}' is a symlink", 0)
+    }
+    let file = import_target(mut vm, path, 0)?
+    let sym = vm.intern(file)
+    if vm.imported.lookup(sym) is .Some(cell) { return force(mut vm, cell)? }
+    let data = read_contents(mut vm, file, 0)?
+    let at = vm.path_of(file)
+    let home = vm.home.clone()
+    let root = compile(mut vm, data, at, parent_dir(file), home, 0)?
+    let n = vm.nodes[root]
+    let is_set = n.op == .Attrs || n.op == .AttrsX || (n.op == .Const && tag(node_word(n)) == T_ATTRS)
+    let shown = shown_path(vm, file)
+    if !is_set {
+        let e = vm.err(.Other, "file '$shown' must be an attribute set", 0)
+        fail vm.while_(e, "while evaluating the file '$shown':", 0)
+    }
+    let cell = vm.words.len()
+    vm.words.push(pack(T_SUSP, root.to_u64(), 0))
+    vm.imported.insert(sym, cell)
+    force(mut vm, cell) catch { e => fail vm.while_(e, "while evaluating the file '$shown':", 0) }
+}
+
+/// The cell of an attribute and its position, or zeros.
+priv fn attr_named(mut vm: Vm, set: u64, name: str) -> (u64, u32) {
+    let cell = vm.find(set, vm.intern(name))
+    if cell == 0 { (0, 0) } else { (cell, vm.attr_pos(set, cell)) }
+}
+
+/// The value of a cell if that takes no work: a constant, a function, or a set or a list that is
+/// written there. Nix evaluates nothing else in a `flake.nix`: `forceTrivialValue`.
+priv fn trivial(mut vm: Vm, cell: u64) -> u64 needs { World } fails { Fail } {
+    let w = unforced(vm, cell)
+    if tag(w) != T_SUSP { return w }
+    let n = vm.nodes[mid(w)]
+    let is_trivial = match n.op {
+        .Lambda | .LambdaSet | .List | .Attrs => true
+        // An empty set. A string that turned out to be constant is still work for Nix.
+        .Const => tag(node_word(n)) == T_ATTRS
+        .AttrsX => vm.ex[n.a + 4] == 0
+        _ => false
+    }
+    if is_trivial { force(mut vm, cell)? } else { w }
+}
+
+/// What is in a cell now.
+priv fn unforced(vm: Vm, cell: u64) -> u64 {
+    let w = vm.words[cell]
+    while tag(w) == T_REF { w = vm.words[idx(w)] }
+    w
+}
+
+/// The kind of a value, without the details that `show_type` has.
+priv fn kind_of(vm: Vm, w: u64) -> str {
+    match tag(w) {
+        T_STR => "a string"
+        T_LAM | T_PRIM | T_PAPP => "a function"
+        _ => show_type(vm, w)
+    }
+}
+
+/// The value of a cell, which has to be of a kind: `expectType`.
+priv fn want_kind(mut vm: Vm, want: str, cell: u64, pos: u32) -> u64 needs { World } fails { Fail } {
+    let w = trivial(mut vm, cell)?
+    let got = kind_of(vm, w)
+    if got == want { return w }
+    let at = vm.pos_text(pos)
+    fail vm.err(.Other, "expected $want but got $got at $at", 0)
+}
+
+/// The set `inputs`: `parseFlakeInputs`. With `is_top`, it can say something about `self`, which goes to
+/// `own`.
+priv fn read_inputs(
+    mut vm: Vm, cell: u64, pos: u32, prefix: str, dir: str, is_top: bool, mut own: std.Map<str, RefAttr>,
+) -> std.BTreeMap<str, FlakeInput> needs { World } fails { Fail } {
+    let out: std.BTreeMap<str, FlakeInput> = std.BTreeMap.new()
+    let set = want_kind(mut vm, "a set", cell, pos)?
+    for i in 0..attrs_len(set) {
+        let name = vm.name_str(vm.key_sym(set, i))
+        let at = vm.words[vm.keys(set) + i].to_u32()
+        let value = idx(set) + 1 + i
+        if name != "self" {
+            out.insert(name, read_input(mut vm, value, at, prefix, dir)?)
+            continue
+        }
+        if !is_top {
+            let place = vm.pos_text(at)
+            fail vm.err(.Other, "'self' input attribute not allowed at $place", 0)
+        }
+        let attrs = want_kind(mut vm, "a set", value, at)?
+        for k in 0..attrs_len(attrs) { read_input_attr(mut vm, attrs, k, mut own)? }
+    }
+    out
+}
+
+/// One of them: `parseFlakeInput`.
+priv fn read_input(
+    mut vm: Vm, cell: u64, pos: u32, prefix: str, dir: str,
+) -> FlakeInput needs { World } fails { Fail } {
+    let set = want_kind(mut vm, "a set", cell, pos)?
+    let input = new_input()
+    let attrs: std.Map<str, RefAttr> = Map.new()
+    for i in 0..attrs_len(set) {
+        read_input_part(mut vm, set, i, prefix, dir, mut input, mut attrs) catch { e => {
+            let name = vm.name_str(vm.key_sym(set, i))
+            fail vm.while_(e, "while evaluating flake attribute '$name'", vm.words[vm.keys(set) + i].to_u32())
+        } }
+    }
+    if attrs.contains("type") {
+        let warnings: Vec<str> = []
+        let done: Result<FlakeRef, BadRef> = try { .Ok(flake_ref(vm, attrs, mut warnings)?) } catch { e => .Err(e) }
+        for w in warnings { log_line(mut vm, "warning: $w") }
+        input.target = match done {
+            .Ok(r) => .Some(r)
+            .Err(e) => {
+                let why = as_fail(mut vm, e)
+                fail vm.while_(why, "while evaluating flake input", pos)
+            }
+        }
+    } else {
+        for name in ref_names(attrs) {
+            if name == "url" { continue }
+            let at = vm.pos_text(pos)
+            fail vm.err(.Other, "unexpected flake input attribute '$name', at $at", 0)
+        }
+        if attrs.lookup("url") is .Some(.Text { s }) {
+            input.target = .Some(read_flake_ref(mut vm, s, RefRules { tree: input.is_flake, relative: true })?)
+        }
+    }
+    if input.target.is_some() && input.follows.is_some() {
+        let at = vm.pos_text(pos)
+        fail vm.err(.Other, "flake input has both a flake reference and a follows attribute, at $at", 0)
+    }
+    input
+}
+
+priv fn read_input_part(
+    mut vm: Vm, set: u64, i: u64, prefix: str, dir: str, mut input: FlakeInput, mut attrs: std.Map<str, RefAttr>,
+) needs { World } fails { Fail } {
+    let pos = vm.words[vm.keys(set) + i].to_u32()
+    let cell = idx(set) + 1 + i
+    match vm.name_str(vm.key_sym(set, i)) {
+        "url" => {
+            let w = trivial(mut vm, cell)?
+            let url = if tag(w) == T_STR { vm.text_str(w) } else if tag(w) == T_PATH {
+                "path:${path_in_flake(mut vm, vm.text_str(w), dir, pos)?}"
+            } else {
+                let got = kind_of(vm, w)
+                let at = vm.pos_text(pos)
+                fail vm.err(.Other, "expected a string or a path but got $got at $at", 0)
+            }
+            attrs.insert("url", .Text { s: url })
+        }
+        "flake" => input.is_flake = want_kind(mut vm, "a Boolean", cell, pos)? == TRUE
+        "inputs" => input.overrides = read_inputs(mut vm, cell, pos, prefix, dir, false, mut Map.new())?
+        "follows" => {
+            let w = want_kind(mut vm, "a string", cell, pos)?
+            let path = parse_input_path(vm.text_str(w)) catch { e => fail as_fail(mut vm, e) }
+            input.follows = .Some(if path == "" { prefix.clone() } else { input_path(prefix, path) })
+        }
+        _ => read_input_attr(mut vm, set, i, mut attrs)?
+    }
+}
+
+/// A path in a `flake.nix`, seen from the directory of the flake.
+priv fn path_in_flake(mut vm: Vm, path: str, dir: str, pos: u32) -> str fails { Fail } {
+    let top = if mount_of(vm, dir) is .Some((_, end)) { dir[0..end].clone() } else { "" }
+    if top != "" && path != top && !path.starts_with("$top/") {
+        let at = vm.pos_text(pos)
+        let shown = shown_path(vm, dir)
+        fail vm.err(.Other, "input attribute path '$path' at $at must be in the same source tree as $shown", 0)
+    }
+    let here = dir.split("/")
+    let there = path.split("/")
+    let same: u64 = 0
+    while same < here.len() && same < there.len() && here[same] == there[same] { same += 1 }
+    let out: Vec<str> = []
+    for _ in same..here.len() { out.push("..") }
+    for i in same..there.len() { out.push(there[i].clone()) }
+    if out.is_empty() { "." } else { std.text.join(out, "/") }
+}
+
+/// An attribute that is a part of the reference: `parseFlakeInputAttr`.
+priv fn read_input_attr(
+    mut vm: Vm, set: u64, i: u64, mut attrs: std.Map<str, RefAttr>,
+) needs { World } fails { Fail } {
+    let name = vm.name_str(vm.key_sym(set, i))
+    let cell = idx(set) + 1 + i
+    let w = unforced(vm, cell)
+    if tag(w) == T_STR {
+        attrs.insert(name, .Text { s: vm.text_str(w) })
+    } else if w == TRUE || w == FALSE {
+        attrs.insert(name, .Flag { b: w == TRUE })
+    } else if is_int(w) {
+        let n = vm.as_int(w)
+        if n < 0 { fail vm.err(.Other, "negative value given for flake input attribute $name: $n", 0) }
+        attrs.insert(name, .Number { n: n.to_u64() })
+    } else if name == "publicKeys" {
+        need_feature(mut vm, "verified-fetches", 0)?
+        let v = force(mut vm, cell)?
+        attrs.insert(name, .Text { s: std.text.from_utf8_lossy(vm.json(v, true)?) })
+    } else {
+        let what = show_type(vm, w)
+        fail vm.err(.Type, "flake input attribute '$name' is $what while a string, Boolean, or integer is expected", 0)
+    }
+}
+
+/// Settings in a `flake.nix` with their values as text. Only the command line uses them.
+priv fn read_config(mut vm: Vm, cell: u64, pos: u32) -> Vec<(str, str)> needs { World } fails { Fail } {
+    let out: Vec<(str, str)> = []
+    let set = want_kind(mut vm, "a set", cell, pos)?
+    for i in 0..attrs_len(set) {
+        let name = vm.name_str(vm.key_sym(set, i))
+        let w = trivial(mut vm, idx(set) + 1 + i)?
+        let what = show_type(vm, w)
+        if tag(w) == T_STR || tag(w) == T_PATH {
+            let s = if tag(w) == T_PATH { copy_to_store(mut vm, w, 0)? } else { w }
+            out.push((name, vm.text_str(s)))
+            continue
+        }
+        if is_int(w) || w == TRUE || w == FALSE {
+            out.push((name, if is_int(w) { "${vm.as_int(w)}" } else { "${w == TRUE}" }))
+            continue
+        }
+        if tag(w) != T_LIST { fail vm.err(.Type, "flake configuration setting '$name' is $what", 0) }
+        let words: Vec<str> = []
+        for k in 0..mid(w) {
+            let x = unforced(vm, idx(w) + k)
+            if tag(x) != T_STR {
+                fail vm.err(.Type, "list element in flake configuration setting '$name' is $what while a string is expected", 0)
+            }
+            words.push(vm.text_str(x))
+        }
+        out.push((name, std.text.join(words, " ")))
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+// ---- the lock file ----
+
+/// Where new inputs of a flake can come from: `LockFlags`.
+priv struct LockRules {
+    /// Whether an input can be a name from a registry.
+    registries: bool
+    /// Whether it can be one that changes, such as a branch.
+    unlocked: bool
+    /// What the command line puts in the place of inputs, by their paths: `--override-input`.
+    replaced: std.BTreeMap<str, FlakeRef>
+}
+
+/// Something that a flake says about an input further down, instead of the flake that has it.
+priv struct Override {
+    input: FlakeInput
+    /// The directory of the flake that says it, and the path of that flake. The command line has no path.
+    dir: str
+    from: Option<str>
+}
+
+/// A lock file that is being made: what `lockFlake` works on.
+priv struct Locking {
+    rules: LockRules
+    lock: LockFile
+    /// Whether it is not the one that the flake has.
+    is_new: bool
+    overrides: std.BTreeMap<str, Override>
+    /// Those of them that belong to an input.
+    used: std.Set<str>
+    /// Where the files of nodes are, as far as they had to be fetched: the directory with the `flake.nix`.
+    places: Vec<(u64, str)>
+    /// The flakes on the way to the one whose inputs are being locked.
+    parents: Vec<FlakeRef>
+}
+
+/// Where the inputs of a flake come from.
+priv struct LockPlace {
+    /// Its number in the new lock file, and its path.
+    node: u64
+    path: str
+    /// Its number in the old lock file, or `NO_NODE`.
+    old: u64
+    /// Where a `follows` in the old lock file starts.
+    follows: str
+    /// The directory with the `flake.nix`.
+    dir: str
+    /// Whether the inputs are from the old lock file.
+    trust: bool
+}
+
+priv const NO_NODE: u64 = 0xffff_ffff
+
+/// Gives the outputs of a flake. `asked` is what somebody asked for.
+priv fn call_flake(
+    mut vm: Vm, asked: FlakeRef, flake: Flake, move rules: LockRules,
+) -> u64 needs { World } fails { Fail } {
+    let l = lock_flake(mut vm, asked, flake, rules)?
+    call_locked(mut vm, flake, l)?
+}
+
+/// Finds out what the inputs of a flake are exactly: `lockFlake`.
+priv fn lock_flake(
+    mut vm: Vm, asked: FlakeRef, flake: Flake, move rules: LockRules,
+) -> Locking needs { World } fails { Fail } {
+    make_lock(mut vm, asked, flake, rules) catch { e => {
+        let error = vm.error.clone()
+        let url = flake_text(mut vm, flake.locked)?
+        vm.error = error
+        fail vm.while_(e, "while updating the lock file of flake '$url'", 0)
+    } }
+}
+
+/// Calls a flake with its inputs: `callFlake`.
+priv fn call_locked(mut vm: Vm, flake: Flake, l: Locking) -> u64 needs { World } fails { Fail } {
+    let keys: Vec<str> = []
+    let text = lock_text(l.lock, mut keys)
+    let known: Vec<(u64, u64)> = []
+    for (node, dir) in l.places {
+        let n = store_path_len(vm, dir)
+        if n == 0 { fail vm.err(.Other, "path '$dir' is not in the Nix store", 0) }
+        let info = if node == 0 {
+            tree_attrs(mut vm, dir[0..n].clone(), flake.locked.input, false, l.is_new)?
+        } else {
+            tree_attrs(mut vm, dir[0..n].clone(), l.lock.nodes[node].locked.input, false, false)?
+        }
+        let parts: Vec<(u64, u64)> = []
+        put(mut vm, mut parts, "sourceInfo", info)
+        put_text(mut vm, mut parts, "dir", dir[std.num.min(n + 1, dir.len())..dir.len()].clone())
+        let w = vm.make_attrs(mut parts)
+        put(mut vm, mut known, keys[node], w)
+    }
+    let overrides = vm.make_attrs(mut known)
+    if vm.call_flake == 0 {
+        vm.call_flake_file = vm.files.len()
+        let path = vm.path_of(b"/call-flake.nix")
+        let root = compile(mut vm, "$CALL_FLAKE_NIX$CALL_FLAKE_NIX_END", path, b"/", b"/", 0)?
+        vm.call_flake = eval(mut vm, root, 0)?
+    }
+    let lock = vm.str_of(text, 0)
+    let f = apply2(mut vm, vm.call_flake, lock, overrides)?
+    apply(mut vm, f, pack(T_PRIM, FETCH_FINAL_TREE, 0))?
+}
+
+priv fn make_lock(
+    mut vm: Vm, asked: FlakeRef, flake: Flake, move rules: LockRules,
+) -> Locking needs { World } fails { Fail } {
+    let old = read_lock(mut vm, "${flake.dir}/flake.lock")?
+    let l = Locking {
+        rules: rules, lock: new_lock(), is_new: false, overrides: std.BTreeMap.new(), used: std.Set.new(),
+        places: [(0, flake.dir.clone())], parents: [],
+    }
+    let replaced = l.rules.replaced.entries_cloned()
+    for (path, r) in replaced {
+        let input = new_input()
+        input.target = .Some(r.clone())
+        l.overrides.insert(path.clone(), Override { input: input, dir: flake.dir.clone(), from: .None })
+    }
+    let top = LockPlace { node: 0, path: "", old: 0, follows: "", dir: flake.dir.clone(), trust: false }
+    lock_inputs(mut vm, mut l, flake.inputs, old, top)?
+    for (path, r) in replaced {
+        if l.used.contains(path) { continue }
+        let url = flake_text(mut vm, r)?
+        log_line(mut vm, "warning: the flag '--override-input ${shown_input(path)} $url' does not match any input")
+    }
+    check_follows(mut vm, l.lock)?
+    // A lock file has numbers and no promises.
+    for i in 0..l.lock.nodes.len() {
+        if l.lock.nodes[i].locked.input.lookup("revCount") is .Some(.Count { i: k }) {
+            let n = count_revs(mut vm, k)?
+            l.lock.nodes[i].locked.input.insert("revCount", .Number { n: n })
+        }
+    }
+    l.is_new = lock_text(old, mut []) != lock_text(l.lock, mut [])
+    if l.is_new {
+        let url = flake_text(mut vm, asked)?
+        let what = nix_util.util.chomp(lock_changes(mut vm, old, l.lock)?)
+        log_line(mut vm, "warning: not writing modified lock file of flake '$url':\n$what")
+    }
+    l
+}
+
+/// Locks the inputs of one flake: `computeLocks`.
+priv fn lock_inputs(
+    mut vm: Vm, mut l: Locking, inputs: std.BTreeMap<str, FlakeInput>, old: LockFile, at: LockPlace,
+) needs { World } fails { Fail } {
+    for (name, input) in inputs.entries_cloned() { add_overrides(mut l, input, input_path(at.path, name), at) }
+    for path in l.overrides.keys_cloned() {
+        let (above, name) = split_input_path(path)
+        if above == at.path && !inputs.contains(name) {
+            log_line(mut vm, "warning: input '${shown_input(at.path)}' has an override for a non-existent input '$name'")
+        }
+    }
+    for (name, input) in inputs.entries_cloned() {
+        lock_input(mut vm, mut l, name, input, old, at) catch { e => {
+            fail vm.while_(e, "while updating the flake input '${shown_input(input_path(at.path, name))}'", 0)
+        } }
+    }
+}
+
+/// Collects what a flake says about the inputs of `input`. A flake further up comes first.
+priv fn add_overrides(mut l: Locking, input: FlakeInput, path: str, at: LockPlace) {
+    for (name, own) in input.overrides.entries_cloned() {
+        let below = input_path(path, name)
+        if (own.target.is_some() || own.follows.is_some()) && !l.overrides.contains(below) {
+            l.overrides.insert(below.clone(), Override { input: own.clone(), dir: at.dir.clone(), from: .Some(at.path.clone()) })
+        }
+        add_overrides(mut l, own, below, at)
+    }
+}
+
+priv fn lock_input(
+    mut vm: Vm, mut l: Locking, name: str, own: FlakeInput, old: LockFile, at: LockPlace,
+) needs { World } fails { Fail } {
+    let path = input_path(at.path, name)
+    let input = own.clone()
+    // A relative path starts at the flake that says it.
+    let dir = at.dir.clone()
+    let from: Option<str> = .Some(at.path.clone())
+    if l.overrides.get_cloned(path) is .Some(o) {
+        let _ = l.used.insert(path.clone())
+        input = o.input.clone()
+        input.is_flake = own.is_flake
+        dir = o.dir.clone()
+        from = o.from.clone()
+    }
+    if input.follows is .Some(to) {
+        l.lock.nodes[at.node].inputs.insert(name.clone(), .Follows { path: to })
+        return
+    }
+    let target = input.target.clone() ?? named_input(mut vm, name)?
+    let relative = relative_path(target)
+    let parent: Option<str> = if relative.is_some() { from } else { .None }
+    let place = if relative is .Some(p) { canon_path(mut vm, dir, p) } else { "" }
+    let child = l.lock.nodes.len()
+    let is_replaced = l.rules.replaced.contains(path)
+
+    if old_input(old, at.old, name) is .Some(i) {
+        let known = old.nodes[i].clone()
+        if !is_replaced && same_ref(canonical(known.original), canonical(target)) && known.parent == parent {
+            keep_input(mut vm, mut l, name, path, i, place, old, at)?
+            return
+        }
+    }
+
+    if !l.rules.unlocked && relative.is_none() && !is_locked(mut vm, target.input)? {
+        fail vm.err(.Other, "cannot update unlocked flake input '${shown_input(path)}' in pure mode", 0)
+    }
+    let node = LockNode {
+        inputs: std.BTreeMap.new(), locked: target.clone(), original: target.clone(), is_flake: input.is_flake, parent: parent,
+    }
+    // The lock file says what the flake wanted, not what the command line made of it.
+    if is_replaced && own.target is .Some(t) { node.original = t.clone() }
+    let registries: Registries = if l.rules.registries { .Limited } else { .None }
+    if !input.is_flake {
+        if relative.is_none() {
+            let i = fetched_input(mut vm, target.input, registries)?
+            node.locked.input = vm.fetched[i].locked.clone()
+            place = mount_input(mut vm, vm.fetched[i].tree, mut node.locked.input, target.input)?
+        }
+        l.lock.nodes.push(node)
+        l.lock.nodes[at.node].inputs.insert(name.clone(), .Node { i: child })
+        l.places.push((child, place))
+        return
+    }
+    if is_replaced { registries = .All }
+    let flake = input_flake(mut vm, target, place, registries, path)?
+    node.locked = flake.locked.clone()
+    l.lock.nodes.push(node)
+    l.lock.nodes[at.node].inputs.insert(name.clone(), .Node { i: child })
+    for p in l.parents {
+        if same_ref(p, target) {
+            let url = flake_text(mut vm, p)?
+            fail vm.err(.Other, "found circular import of flake '$url'", 0)
+        }
+    }
+    l.parents.push(target)
+    l.places.push((child, flake.dir.clone()))
+    // Its own lock file says what its inputs are.
+    let its = read_lock(mut vm, "${flake.dir}/flake.lock")?
+    let below = LockPlace { node: child, path: path.clone(), old: 0, follows: path.clone(), dir: flake.dir.clone(), trust: false }
+    lock_inputs(mut vm, mut l, flake.inputs, its, below)?
+    let _ = l.parents.pop() ?? no_ref()
+}
+
+/// The flake that an input leads to. `place` is where it is if its path is relative.
+priv fn input_flake(
+    mut vm: Vm, r: FlakeRef, place: str, registries: Registries, path: str,
+) -> Flake needs { World } fails { Fail } {
+    if place != "" { read_flake(mut vm, r, r, r, place, path)? } else { fetch_flake(mut vm, r, registries, path)? }
+}
+
+/// What an input means that has nothing but a name.
+priv fn named_input(mut vm: Vm, name: str) -> FlakeRef fails { Fail } {
+    let attrs: std.Map<str, RefAttr> = Map.new()
+    attrs.insert("type", .Text { s: "indirect" })
+    attrs.insert("id", .Text { s: name.clone() })
+    flake_ref(vm, attrs, mut []) catch { e => fail as_fail(mut vm, e) }
+}
+
+/// The node of an input in a lock file, if it has one of its own.
+priv fn old_input(lock: LockFile, node: u64, name: str) -> Option<u64> {
+    if node == NO_NODE { return .None }
+    if lock.nodes[node].inputs.get_cloned(name) is .Some(.Node { i }) { .Some(i) } else { .None }
+}
+
+/// Takes over number `i` of the old lock file. Its flake is only read again if something about its
+/// inputs could have changed.
+priv fn keep_input(
+    mut vm: Vm, mut l: Locking, name: str, path: str, i: u64, place: str, old: LockFile, at: LockPlace,
+) needs { World } fails { Fail } {
+    let known = old.nodes[i].clone()
+    let child = l.lock.nodes.len()
+    let inputs: std.BTreeMap<str, FlakeInput> = std.BTreeMap.new()
+    let again = false
+    for (sub, edge) in known.inputs.entries_cloned() {
+        let input = new_input()
+        match edge {
+            .Node { i: k } => {
+                input.target = .Some(old.nodes[k].original.clone())
+                input.is_flake = old.nodes[k].is_flake
+            }
+            .Follows { path: to } => {
+                // The flake that said so could have been changed.
+                if !at.trust && !l.overrides.contains(input_path(path, sub)) {
+                    again = true
+                    break
+                }
+                input.follows = .Some(if to == "" { at.follows.clone() } else { input_path(at.follows, to) })
+            }
+        }
+        inputs.insert(sub.clone(), input)
+    }
+    let locked = known.locked.clone()
+    known.inputs = std.BTreeMap.new()
+    l.lock.nodes.push(known)
+    l.lock.nodes[at.node].inputs.insert(name.clone(), .Node { i: child })
+    let below = LockPlace { node: child, path: path.clone(), old: i, follows: at.follows.clone(), dir: at.dir.clone(), trust: true }
+    if again {
+        let flake = input_flake(mut vm, locked, place, if l.rules.registries { .Limited } else { .None }, path)?
+        l.places.push((child, flake.dir.clone()))
+        below.dir = flake.dir.clone()
+        below.trust = false
+        inputs = flake.inputs.clone()
+    }
+    lock_inputs(mut vm, mut l, inputs, old, below)?
+}

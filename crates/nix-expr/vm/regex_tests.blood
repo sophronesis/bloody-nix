@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/regex.blood`. The expected results come from Nix 2.35.6.
 
 test "vm regex: match" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"builtins.match "a" "a""#, "[ ]"),
             (r#"builtins.match "a" "b""#, "null"),
@@ -36,7 +36,7 @@ test "vm regex: match" {
 }
 
 test "vm regex: split" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"builtins.split "," "a,b,,c""#, r#"[ "a" [ ] "b" [ ] "" [ ] "c" ]"#),
             (r#"builtins.split "(,)" "a,b""#, r#"[ "a" [ "," ] "b" ]"#),
@@ -54,7 +54,7 @@ test "vm regex: split" {
 }
 
 test "vm regex: what is refused" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"builtins.match "(" "a""#, "error: invalid regular expression '('"),
             (r#"builtins.match "a)" "a""#, "error: invalid regular expression 'a)'"),

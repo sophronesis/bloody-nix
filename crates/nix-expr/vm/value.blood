@@ -4,7 +4,7 @@ namespace nix_expr.vm
 
 /// `w` with everything in it evaluated. The attributes through which a derivation refers
 /// to itself are left out: `all`, `drvAttrs` and its outputs.
-pub fn Vm.value(mut vm: Vm, w: u64) -> nix_expr.value.Value needs { std.sys.Fs } fails { Fail } {
+pub fn Vm.value(mut vm: Vm, w: u64) -> nix_expr.value.Value needs { World } fails { Fail } {
     let v = force_word(mut vm, w)?
     let t = tag(v)
     if v == NULL { return .Null }
@@ -42,7 +42,7 @@ pub fn Vm.value(mut vm: Vm, w: u64) -> nix_expr.value.Value needs { std.sys.Fs }
     .PrimOp { name: prim_name(p), arity: prim_arity(p).to_u64(), args: [] }
 }
 
-priv fn self_references(mut vm: Vm, v: u64) -> Vec<u32> needs { std.sys.Fs } fails { Fail } {
+priv fn self_references(mut vm: Vm, v: u64) -> Vec<u32> needs { World } fails { Fail } {
     if !is_derivation(mut vm, v)? { return [] }
     let out = [vm.intern(b"all"), vm.intern(b"drvAttrs"), vm.intern(b"out")].to_vec()
     let cell = vm.find(v, vm.intern(b"outputs"))

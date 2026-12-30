@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/lexer.blood`. The expected results come from Nix 2.35.6.
 
 test "vm lexer: numbers" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("1.5e3", "1500"),
             (".5", "0.5"),
@@ -23,7 +23,7 @@ test "vm lexer: numbers" {
 }
 
 test "vm lexer: strings" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#""a\n\t\r\"\\\q""#, r#""a\n\t\r\"\\q""#),
             (r#""\${x} $${x} $ $$ $a""#, r#""\${x} $\${x} $ $$ $a""#),
@@ -68,7 +68,7 @@ b""#,
 }
 
 test "vm lexer: names, paths and URLs" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("let a-b' = 1; _x = 2; in [ a-b' _x ]", "[ 1 2 ]"),
             ("let a = 5; in a -1", "4"),
@@ -91,7 +91,7 @@ test "vm lexer: names, paths and URLs" {
 }
 
 test "vm lexer: comments" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"1 # x
@@ -112,7 +112,7 @@ test "vm lexer: comments" {
 }
 
 test "vm lexer: what is refused" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#""abc"#, r#"error: syntax error, unexpected end of file, expecting '"'"#),
             (

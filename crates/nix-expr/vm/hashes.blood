@@ -40,7 +40,7 @@ priv fn hex_hash(algo: nix_util.hash.HashAlgorithm, data: [u8]) -> Vec<u8> {
 }
 
 /// `convertHash { hash, hashAlgo, toHashFormat }`
-priv fn convert_hash(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn convert_hash(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let set = want_attrs(mut vm, a, pos)?
     let hash_name = vm.intern("hash")
     let from = vm.find(set, hash_name)

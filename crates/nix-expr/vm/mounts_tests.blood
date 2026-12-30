@@ -1,0 +1,155 @@
+namespace nix_expr.vm
+
+// Tests for `vm/mounts.blood`. The expected results come from Nix 2.35.6.
+
+test "vm mounts: the files of an input are at its store path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            ("a/f", "text"),
+            ("a/d/g.nix", r#"{ v = 1; up = ../f; here = ./.; }"#),
+            ("a/bad.nix", r#"{ a = 1 + { }; b = throw "x"; }"#),
+            ("a/syntax.nix", "1 +"),
+            ("a/l -> d/g.nix", ""),
+            ("a/out -> /etc", ""),
+            ("a/gone -> nope", ""),
+        ], [
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in a.outPath"#,
+                r#""/nix/store/kfx3bw6vvxskxm51406rcq61pfs9j54b-source""#,
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.readDir a"#,
+                r#"{ "bad.nix" = "regular"; d = "directory"; f = "regular"; gone = "symlink"; l = "symlink"; out = "symlink"; "syntax.nix" = "regular"; }"#,
+            ),
+            (r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.readFile (a + "/f")"#, r#""text""#),
+            (r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.readFileType (a + "/l")"#, r#""symlink""#),
+            (r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.pathExists (a + "/nope")"#, "false"),
+            (r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.pathExists "${a}/d/../f""#, "true"),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in (import (a + "/d/g.nix")).up"#,
+                "/nix/store/kfx3bw6vvxskxm51406rcq61pfs9j54b-source/f",
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in "${(import "${a}/d/g.nix").here}""#,
+                r#""/nix/store/yzh0970d2mb28f4hxjwvmcg562wi1x8g-d""#,
+            ),
+            (r#"let a = builtins.fetchTree "path:DIR/a"; in (import (a + "/l")).v"#, "1"),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in import (a + "/syntax.nix")"#,
+                "error: syntax error, unexpected end of file",
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in (import (a + "/bad.nix")).a"#,
+                "error: cannot add a set to an integer",
+            ),
+            (r#"let a = builtins.fetchTree "path:DIR/a"; in (import (a + "/bad.nix")).b"#, "error: x"),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in import (a + "/nope.nix")"#,
+                "error: path '/nix/store/kfx3bw6vvxskxm51406rcq61pfs9j54b-source/nope.nix' does not exist",
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.readFile (a + "/nope")"#,
+                "error: path '/nix/store/kfx3bw6vvxskxm51406rcq61pfs9j54b-source/nope' does not exist",
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.readDir (a + "/nope")"#,
+                "error: path '/nix/store/kfx3bw6vvxskxm51406rcq61pfs9j54b-source/nope' does not exist",
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.readFile (a + "/gone")"#,
+                "error: path '/nix/store/kfx3bw6vvxskxm51406rcq61pfs9j54b-source/nope' does not exist",
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.hashFile "sha256" (a + "/f")"#,
+                r#""982d9e3eb996f559e633f4d194def3761d909f5a3b647d1a851fead67c32c9d1""#,
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.unsafeGetAttrPos "v" (import (a + "/d/g.nix"))"#,
+                r#"{ column = 3; file = "/nix/store/kfx3bw6vvxskxm51406rcq61pfs9j54b-source/d/g.nix"; line = 1; }"#,
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.path { path = a + "/d"; name = "d"; }"#,
+                r#""/nix/store/yzh0970d2mb28f4hxjwvmcg562wi1x8g-d""#,
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.path { path = a; name = "n"; filter = p: t: baseNameOf p == "f"; }"#,
+                r#""/nix/store/p238svj7y7h0myxibi7000hng2i7blik-n""#,
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.filterSource (p: t: t != "symlink") a"#,
+                r#""/nix/store/797ar21b7f8ypf0g1267y46ndzjq3j6z-kfx3bw6vvxskxm51406rcq61pfs9j54b-source""#,
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in toString (a + "/f")"#,
+                r#""/nix/store/kfx3bw6vvxskxm51406rcq61pfs9j54b-source/f""#,
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.storePath a"#,
+                r#""/nix/store/kfx3bw6vvxskxm51406rcq61pfs9j54b-source""#,
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in "${a + "/d"}""#,
+                r#""/nix/store/kfx3bw6vvxskxm51406rcq61pfs9j54b-source/d""#,
+            ),
+            (
+                r#"let a = builtins.fetchTree "path:DIR/a"; in builtins.typeOf (/. + a.outPath)"#,
+                "error: a string that refers to a store path cannot be appended to a path",
+            ),
+        ])? == ""
+    }
+}
+
+test "vm mounts: a pure evaluation reads what it has fetched, and nothing else" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert wrong_with([
+            ("a/f", "text"),
+            ("a/d/g", "x"),
+            ("a/up -> ../b/f", ""),
+            ("a/out -> /etc/passwd", ""),
+            ("b/f", "other"),
+        ], [
+            (
+                r#"[pure-eval true] let a = builtins.fetchTree "path:DIR/a?narHash=sha256-aACOAKT4AxHGGneHOQeYcNYLTgiFRVt0F5NOgmgN8IU="; in builtins.readFile (a + "/f")"#,
+                r#""text""#,
+            ),
+            (
+                r#"[pure-eval true] let a = builtins.fetchTree "path:DIR/a?narHash=sha256-aACOAKT4AxHGGneHOQeYcNYLTgiFRVt0F5NOgmgN8IU="; in builtins.readDir (a + "/d")"#,
+                r#"{ g = "regular"; }"#,
+            ),
+            (
+                r#"[pure-eval true] let a = builtins.fetchTree "path:DIR/a?narHash=sha256-aACOAKT4AxHGGneHOQeYcNYLTgiFRVt0F5NOgmgN8IU="; in builtins.readFile (a + "/up")"#,
+                "error: access to absolute path '/nix/store/b/f' is forbidden in pure evaluation mode (use '--impure' to override)",
+            ),
+            (
+                r#"[pure-eval true] let a = builtins.fetchTree "path:DIR/a?narHash=sha256-aACOAKT4AxHGGneHOQeYcNYLTgiFRVt0F5NOgmgN8IU="; in builtins.readFile (a + "/../x")"#,
+                "error: access to absolute path '/nix/store/x' is forbidden in pure evaluation mode (use '--impure' to override)",
+            ),
+            (
+                r#"[pure-eval true] let a = builtins.fetchTree "path:DIR/a?narHash=sha256-aACOAKT4AxHGGneHOQeYcNYLTgiFRVt0F5NOgmgN8IU="; in builtins.pathExists "${a}/../nope""#,
+                "false",
+            ),
+            (
+                "[pure-eval true] builtins.readFile DIR/b/f",
+                "error: access to absolute path 'DIR/b/f' is forbidden in pure evaluation mode (use '--impure' to override)",
+            ),
+            (
+                "[pure-eval true] import DIR/b/f",
+                "error: access to absolute path 'DIR/b/f' is forbidden in pure evaluation mode (use '--impure' to override)",
+            ),
+            (r#"[pure-eval true] builtins.pathExists "DIR/b""#, "false"),
+            (
+                r#"[pure-eval true] builtins.path { path = DIR/b; }"#,
+                "error: access to absolute path 'DIR/b' is forbidden in pure evaluation mode (use '--impure' to override)",
+            ),
+            (
+                r#"[pure-eval true] "${DIR/b}""#,
+                "error: access to absolute path 'DIR/b' is forbidden in pure evaluation mode (use '--impure' to override)",
+            ),
+            (
+                "[restrict-eval true] builtins.readFile DIR/b/f",
+                "error: access to absolute path 'DIR/b/f' is forbidden in restricted mode",
+            ),
+            ("[restrict-eval true] builtins.pathExists DIR/b", "false"),
+        ])? == ""
+    }
+}

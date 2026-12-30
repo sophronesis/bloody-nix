@@ -3,7 +3,7 @@ namespace nix_expr.vm
 // Tests for `vm/lists.blood`. The expected results come from Nix 2.35.6.
 
 test "vm lists: lists" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             ("builtins.sort builtins.lessThan [ 3 1 2 ]", "[ 1 2 3 ]"),
             (
@@ -40,7 +40,7 @@ test "vm lists: lists" {
 }
 
 test "vm lists: sets" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"builtins.listToAttrs [ { name = "a"; value = 1; } { name = "a"; value = 2; } { name = "b"; value = 3; } ]"#,
@@ -61,7 +61,7 @@ test "vm lists: sets" {
 }
 
 test "vm lists: a new set is not a repeated one" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (r#"let s = { a = s; }; in s"#, r#"{ a = «repeated»; }"#),
             (r#"let s = { a = s; }; in builtins.intersectAttrs s s"#, r#"{ a = { a = «repeated»; }; }"#),
@@ -81,7 +81,7 @@ test "vm lists: a new set is not a repeated one" {
 }
 
 test "vm lists: genericClosure" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"map (x: x.key) (builtins.genericClosure { startSet = [ { key = 1; } ]; operator = x: if x.key < 5 then [ { key = x.key + 1; } { key = x.key * 2; } ] else [ ]; })"#,
@@ -118,7 +118,7 @@ test "vm lists: genericClosure" {
 }
 
 test "vm lists: sort goes through the list as in Nix" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
         assert wrong([
             (
                 r#"map (x: x.i) (builtins.sort (a: b: a.k < b.k) (builtins.genList (i: { inherit i; k = builtins.bitAnd (i * 7) 31; }) 40))"#,

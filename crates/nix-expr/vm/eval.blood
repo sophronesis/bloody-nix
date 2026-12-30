@@ -40,13 +40,13 @@ priv fn thunk(vm: Vm, node: u32, env: u64) -> u64 {
 
 /// The value of a cell. A lazy cell is evaluated once and keeps the result.
 @inline
-pub fn force(mut vm: Vm, cell: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+pub fn force(mut vm: Vm, cell: u64) -> u64 needs { World } fails { Fail } {
     let w = vm.words[cell]
     if is_lazy(w) { force_lazy(mut vm, cell, w)? } else { w }
 }
 
 @inline(never)
-priv fn force_lazy(mut vm: Vm, cell: u64, w: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn force_lazy(mut vm: Vm, cell: u64, w: u64) -> u64 needs { World } fails { Fail } {
     if tag(w) == T_REF {
         let v = vm.words[idx(w)]
         if tag(v) >= T_ATTRS && !is_lazy(v) { return v }
@@ -66,7 +66,7 @@ priv fn force_lazy(mut vm: Vm, cell: u64, w: u64) -> u64 needs { std.sys.Fs } fa
 }
 
 /// The value of a word that is in no cell.
-pub fn force_word(mut vm: Vm, w: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+pub fn force_word(mut vm: Vm, w: u64) -> u64 needs { World } fails { Fail } {
     if !is_lazy(w) { return w }
     let t = tag(w)
     vm.nest += 1
@@ -94,15 +94,21 @@ priv const APP_CALL: u64 = 3
 priv const APP_CALL2: u64 = 4
 /// The line and the column of a position: [kind][position]
 priv const APP_POS: u64 = 5
+/// How many commits there are up to one: [kind][number in `Vm.rev_counts`]
+priv const APP_REV_COUNT: u64 = 6
 
 @inline(never)
-priv fn run_app(mut vm: Vm, w: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn run_app(mut vm: Vm, w: u64) -> u64 needs { World } fails { Fail } {
     let i = mid(w)
     let d = idx(w)
     let kind = vm.words[d]
     if kind == APP_POS {
         let (line, col) = vm.line_col(vm.words[d + 1].to_u32())
         return vm.int((if i == 0 { line } else { col }).to_i64())
+    }
+    if kind == APP_REV_COUNT {
+        let n = count_revs(mut vm, vm.words[d + 1]) catch { e => fail vm.while_(e, "while calling the '__forceLazyFetcherAttr' builtin", 0) }
+        return vm.int(n.to_i64())
     }
     let f = force(mut vm, d + 1)?
     let src = vm.words[d + 2]
@@ -121,7 +127,7 @@ priv fn run_app(mut vm: Vm, w: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
 }
 
 /// Evaluates a node.
-pub fn eval(mut vm: Vm, node: u32, env: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+pub fn eval(mut vm: Vm, node: u32, env: u64) -> u64 needs { World } fails { Fail } {
     // Calls this loop entered without returning, for the call depth.
     let calls: u64 = 0
     let r = loop (at: u32 = node, e: u64 = env) {
@@ -222,14 +228,14 @@ pub fn eval(mut vm: Vm, node: u32, env: u64) -> u64 needs { std.sys.Fs } fails {
 }
 
 @inline
-priv fn eval_bool(mut vm: Vm, node: u32, env: u64) -> bool needs { std.sys.Fs } fails { Fail } {
+priv fn eval_bool(mut vm: Vm, node: u32, env: u64) -> bool needs { World } fails { Fail } {
     let v = eval(mut vm, node, env)?
     if v == TRUE { return true }
     if v == FALSE { return false }
     fail expected(mut vm, "a Boolean", v, vm.npos[node])
 }
 
-priv fn eval_attrs(mut vm: Vm, node: u32, env: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn eval_attrs(mut vm: Vm, node: u32, env: u64) -> u64 needs { World } fails { Fail } {
     let v = eval(mut vm, node, env)?
     if tag(v) != T_ATTRS { fail expected(mut vm, "a set", v, vm.npos[node]) }
     v
@@ -248,7 +254,7 @@ priv fn deeper_call(mut vm: Vm, pos: u32) fails { Fail } {
 /// the result is its node and environment, or `NONE` and the value of the call. In the first
 /// case the call still counts for the depth.
 @inline(never)
-priv fn enter_call(mut vm: Vm, n: Node, env: u64, pos: u32) -> (u32, u64) needs { std.sys.Fs } fails { Fail } {
+priv fn enter_call(mut vm: Vm, n: Node, env: u64, pos: u32) -> (u32, u64) needs { World } fails { Fail } {
     let fun = vm.nodes[n.a]
     let f = if fun.op == .Var {
         force(mut vm, slot(vm, env, fun.a, fun.b)) catch { e => fail needed_at(mut vm, e, vm.npos[n.a]) }
@@ -300,7 +306,7 @@ priv fn enter_call(mut vm: Vm, n: Node, env: u64, pos: u32) -> (u32, u64) needs 
 
 /// The body and the environment of a function applied to `arg`.
 @inline
-priv fn enter_lambda(mut vm: Vm, f: u64, arg: u64, pos: u32) -> (u32, u64) needs { std.sys.Fs } fails { Fail } {
+priv fn enter_lambda(mut vm: Vm, f: u64, arg: u64, pos: u32) -> (u32, u64) needs { World } fails { Fail } {
     let n = vm.nodes[mid(f)]
     if n.op == .Lambda {
         let env = vm.words.len()
@@ -314,7 +320,7 @@ priv fn enter_lambda(mut vm: Vm, f: u64, arg: u64, pos: u32) -> (u32, u64) needs
 
 /// The environment of a function with formal arguments, `{ a, b ? 1, .. } @ args: ..`.
 @inline(never)
-priv fn bind_formals(mut vm: Vm, node: u32, up: u64, arg: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn bind_formals(mut vm: Vm, node: u32, up: u64, arg: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let n = vm.nodes[node]
     let set = force_word(mut vm, arg) catch { e => fail needed_at(mut vm, e, vm.npos[node]) }
     if tag(set) != T_ATTRS {
@@ -360,7 +366,7 @@ priv fn bind_formals(mut vm: Vm, node: u32, up: u64, arg: u64, pos: u32) -> u64 
 }
 
 /// Applies a function value to an argument.
-pub fn apply(mut vm: Vm, f: u64, arg: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+pub fn apply(mut vm: Vm, f: u64, arg: u64) -> u64 needs { World } fails { Fail } {
     deeper_call(mut vm, 0)?
     let r = if tag(f) == T_LAM {
         let (body, env) = enter_lambda(mut vm, f, arg, 0)?
@@ -372,7 +378,7 @@ pub fn apply(mut vm: Vm, f: u64, arg: u64) -> u64 needs { std.sys.Fs } fails { F
     r
 }
 
-pub fn apply2(mut vm: Vm, f: u64, a: u64, b: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+pub fn apply2(mut vm: Vm, f: u64, a: u64, b: u64) -> u64 needs { World } fails { Fail } {
     if tag(f) == T_PRIM && prim_arity(mid(f)) == 2 {
         deeper_call(mut vm, 0)?
         let r = call_prim(mut vm, mid(f), a, b, NULL, 0)?
@@ -395,7 +401,7 @@ pub fn apply2(mut vm: Vm, f: u64, a: u64, b: u64) -> u64 needs { std.sys.Fs } fa
 
 /// Applies a builtin, a partly applied builtin or a set with `__functor`.
 @inline(never)
-priv fn apply_other(mut vm: Vm, f: u64, arg: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn apply_other(mut vm: Vm, f: u64, arg: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let t = tag(f)
     if t == T_PRIM {
         if prim_arity(mid(f)) == 1 { return call_prim(mut vm, mid(f), arg, NULL, NULL, pos)? }
@@ -459,7 +465,7 @@ priv fn make_object(mut vm: Vm, d: u32, env: u64) -> u64 {
 
 /// A set that is recursive, inherits from sources or has computed names.
 @inline(never)
-priv fn make_set(mut vm: Vm, d: u32, env: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn make_set(mut vm: Vm, d: u32, env: u64) -> u64 needs { World } fails { Fail } {
     let n = vm.ex[d]
     let flags = vm.ex[d + 2]
     let dynamic = vm.ex[d + 4]
@@ -575,7 +581,7 @@ priv fn push_items(mut vm: Vm, l: u64) {
 }
 
 /// The attribute name of a path element: `symbol << 1` or `node << 1 | 1`.
-priv fn path_name(mut vm: Vm, e: u32, env: u64) -> u32 needs { std.sys.Fs } fails { Fail } {
+priv fn path_name(mut vm: Vm, e: u32, env: u64) -> u32 needs { World } fails { Fail } {
     if (e & 1) == 0 { return e >> 1 }
     let v = eval(mut vm, e >> 1, env)?
     if tag(v) != T_STR { fail expected(mut vm, "a string", v, vm.npos[e >> 1]) }
@@ -585,7 +591,7 @@ priv fn path_name(mut vm: Vm, e: u32, env: u64) -> u32 needs { std.sys.Fs } fail
 
 /// `a.b.c`, or `HOLE` when the default has to be used.
 @inline(never)
-priv fn select_path(mut vm: Vm, n: Node, env: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn select_path(mut vm: Vm, n: Node, env: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let v = eval(mut vm, n.a, env)?
     for i in n.b + 1..n.b + 1 + vm.ex[n.b] {
         let sym = path_name(mut vm, vm.ex[i], env)?
@@ -603,7 +609,7 @@ priv fn select_path(mut vm: Vm, n: Node, env: u64, pos: u32) -> u64 needs { std.
     v
 }
 
-priv fn has_path(mut vm: Vm, n: Node, env: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn has_path(mut vm: Vm, n: Node, env: u64) -> u64 needs { World } fails { Fail } {
     let v = eval(mut vm, n.a, env)?
     let end = n.b + 1 + vm.ex[n.b]
     for i in n.b + 1..end {
@@ -617,7 +623,7 @@ priv fn has_path(mut vm: Vm, n: Node, env: u64) -> u64 needs { std.sys.Fs } fail
 
 /// A name that only the enclosing `with` sets can have.
 @inline(never)
-priv fn with_var(mut vm: Vm, n: Node, env: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn with_var(mut vm: Vm, n: Node, env: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let x = env
     for _ in 0..n.b { x = vm.words[x] & LOW32 }
     while true {
@@ -651,7 +657,7 @@ priv fn pos_attrs(mut vm: Vm, pos: u32) -> u64 {
 // ---- operators ----
 
 /// `a == b` on values. Functions are equal only to themselves inside lists and sets.
-pub fn equal(mut vm: Vm, a: u64, b: u64) -> bool needs { std.sys.Fs } fails { Fail } {
+pub fn equal(mut vm: Vm, a: u64, b: u64) -> bool needs { World } fails { Fail } {
     let t = tag(a)
     if t != tag(b) {
         if is_int(a) && is_int(b) { return vm.as_int(a) == vm.as_int(b) }
@@ -697,14 +703,14 @@ pub fn equal(mut vm: Vm, a: u64, b: u64) -> bool needs { std.sys.Fs } fails { Fa
     true
 }
 
-priv fn equal_cells(mut vm: Vm, x: u64, y: u64) -> bool needs { std.sys.Fs } fails { Fail } {
+priv fn equal_cells(mut vm: Vm, x: u64, y: u64) -> bool needs { World } fails { Fail } {
     let a = force(mut vm, x)?
     let b = force(mut vm, y)?
     if tag(a) >= T_ATTRS { if vm.owner(x) == vm.owner(y) { return true } } else if a == b { return true }
     equal(mut vm, a, b)?
 }
 
-pub fn is_derivation(mut vm: Vm, v: u64) -> bool needs { std.sys.Fs } fails { Fail } {
+pub fn is_derivation(mut vm: Vm, v: u64) -> bool needs { World } fails { Fail } {
     if tag(v) != T_ATTRS { return false }
     let cell = vm.find(v, vm.s.type_)
     if cell == 0 { return false }
@@ -720,7 +726,7 @@ priv fn same_type(a: u64, b: u64) -> bool {
 }
 
 /// `a < b`: `CompareValues`.
-pub fn less(mut vm: Vm, a: u64, b: u64, pos: u32) -> bool needs { std.sys.Fs } fails { Fail } {
+pub fn less(mut vm: Vm, a: u64, b: u64, pos: u32) -> bool needs { World } fails { Fail } {
     if is_int(a) && is_int(b) { return vm.as_int(a) < vm.as_int(b) }
     let ta = tag(a)
     let tb = tag(b)
@@ -756,7 +762,7 @@ pub fn less(mut vm: Vm, a: u64, b: u64, pos: u32) -> bool needs { std.sys.Fs } f
 priv fn number(vm: Vm, w: u64) -> f64 { if tag(w) == T_FLT { vm.as_float(w) } else { vm.as_int(w).to_f64() } }
 
 @inline(never)
-priv fn arith(mut vm: Vm, n: Node, env: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn arith(mut vm: Vm, n: Node, env: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     if n.op == .Neg {
         let b = eval(mut vm, n.a, env)?
         return calc(mut vm, .Sub, T_INT, b, vm.npos[n.a], pos)?
@@ -805,7 +811,7 @@ priv fn overflow(mut vm: Vm, what: str, a: i64, op: str, b: i64, pos: u32) -> Fa
 
 /// `a + b`, string interpolation, and paths with interpolations.
 @inline(never)
-priv fn join(mut vm: Vm, n: Node, env: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn join(mut vm: Vm, n: Node, env: u64, pos: u32) -> u64 needs { World } fails { Fail } {
     let first = eval(mut vm, vm.ex[n.a], env)?
     let t = tag(first)
     if n.c == 0 && (t == T_INT || t == T_FLT || t == T_BIG) {
@@ -904,7 +910,7 @@ pub fn merge_context(mut vm: Vm, a: u64, b: u64) -> u64 {
 
 /// A value as a string: `coerceToString`. `more` also allows numbers, Booleans, null and
 /// lists, and `copy` copies paths to the store.
-priv fn coerce(mut vm: Vm, v: u64, more: bool, copy: bool, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+priv fn coerce(mut vm: Vm, v: u64, more: bool, copy: bool, pos: u32) -> u64 needs { World } fails { Fail } {
     let t = tag(v)
     if t == T_STR { return v }
     if t == T_PATH {
