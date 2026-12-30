@@ -1,0 +1,146 @@
+namespace nix_expr.vm
+
+// Tests for `vm/derivation.blood`. The expected results come from Nix 2.35.6.
+
+test "vm derivation: store paths" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; }).drvPath"#,
+                r#""/nix/store/cmb8q6cmqa3my5qg8bwjjxww4gf9hgxl-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; }).outPath"#,
+                r#""/nix/store/irfh3cry3rcd0iby28idy248a9jnp02n-x""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }).dev.outPath"#,
+                r#""/nix/store/cg8g15saxkgmxcvnrb8y64vj4hpyz7af-x-dev""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; args = [ "a" 1 true null ]; }).drvPath"#,
+                r#""/nix/store/18i7kmqav051c9dwk7fwpp01b76m6j47-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; a = 1; b = [ "x" 2 ]; c = true; d = false; e = null; f = 1.5; }).drvPath"#,
+                r#""/nix/store/jmxkn6l1pjjpla3z4935bciw62gkx0n3-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; dep = derivation { name = "x"; system = "s"; builder = "/b"; }; }).drvPath"#,
+                r#""/nix/store/54rk9d2pk1f7c055jrf1c8q3sn9j6m8z-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; src = builtins.toFile "s" "t"; }).drvPath"#,
+                r#""/nix/store/7pi11lpbcqwnxam8mp58fzvwjl2bai83-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; outputHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }).outPath"#,
+                r#""/nix/store/9zicq1m4wy4bv50xa4l1jk4kpyy41kih-x""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; outputHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; outputHashMode = "recursive"; }).outPath"#,
+                r#""/nix/store/d6q30mlzfljh7ha1b1m6fnifi34qr99p-x""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; outputHashAlgo = "sha1"; outputHash = "da39a3ee5e6b4b0d3255bfef95601890afd80709"; }).drvPath"#,
+                r#""/nix/store/gf8w56miw2ak419b8yghali1fzwsfpzv-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; dep = derivation { name = "x"; system = "s"; builder = "/b"; outputHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }; }).outPath"#,
+                r#""/nix/store/4bp2qrgv6hdc4z967wqf8k1bafrdsy3b-x""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __structuredAttrs = true; a = { b = [ 1 2.5 null ]; }; c = derivation { name = "x"; system = "s"; builder = "/b"; }; }).drvPath"#,
+                r#""/nix/store/9mbcph7f0lsm7z21znyhxwj7v8b4azg1-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __ignoreNulls = true; a = null; }).drvPath"#,
+                r#""/nix/store/cmb8q6cmqa3my5qg8bwjjxww4gf9hgxl-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __impure = false; }).drvPath"#,
+                r#""/nix/store/cmb8q6cmqa3my5qg8bwjjxww4gf9hgxl-x.drv""#,
+            ),
+        ]) == ""
+    }
+}
+
+test "vm derivation: attributes" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"builtins.attrNames (derivation { name = "x"; system = "s"; builder = "/b"; a = 1; })"#,
+                r#"[ "a" "all" "builder" "drvAttrs" "drvPath" "name" "out" "outPath" "outputName" "system" "type" ]"#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; outputs = [ "a" "b" ]; }).outputName"#,
+                r#""a""#,
+            ),
+            (r#"(derivation { name = "x"; system = "s"; builder = "/b"; }).type"#, r#""derivation""#),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; }).drvAttrs"#,
+                r#"{ builder = "/b"; name = "x"; system = "s"; }"#,
+            ),
+            (
+                r#"map (d: d.outputName) (derivation { name = "x"; system = "s"; builder = "/b"; outputs = [ "a" "b" ]; }).all"#,
+                r#"[ "a" "b" ]"#,
+            ),
+        ]) == ""
+    }
+}
+
+test "vm derivation: what is refused" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"(derivation { }).drvPath"#, "error: attribute 'name' missing"),
+            (r#"(derivation { name = "x"; }).drvPath"#, "error: required attribute 'builder' missing"),
+            (
+                r#"(derivation { name = "x"; builder = "b"; }).drvPath"#,
+                "error: required attribute 'system' missing",
+            ),
+            (r#"(derivation { name = 1; }).drvPath"#, "error: expected a string but found an integer: 1"),
+            (
+                r#"(derivation { name = "x.drv"; system = "s"; builder = "b"; }).drvPath"#,
+                "error: derivation names are allowed to end in '.drv' only if they produce a single derivation file",
+            ),
+            (
+                r#"(derivation { name = "a b"; system = "s"; builder = "b"; }).drvPath"#,
+                "error: invalid derivation name: name 'a b' contains illegal character ' '. Please pass a different 'name'.",
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; outputs = [ ]; }).drvPath"#,
+                "error: 'builtins.head' called on an empty list",
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; outputs = [ "a" "a" ]; }).drvPath"#,
+                "error: duplicate derivation output 'a'",
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; outputs = [ "drv" ]; }).drvPath"#,
+                r#""/nix/store/jpx3rp9lxdfbvk4mq73xwnar8mff5k8y-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; a = x: x; }).drvPath"#,
+                "error: cannot coerce a function to a string: «lambda a @ «string»:1:61»",
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; outputHash = "abc"; }).drvPath"#,
+                "error: hash 'abc' does not include a type, nor is the type otherwise known from context",
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; outputHash = "abc"; outputHashAlgo = "sha256"; }).drvPath"#,
+                "error: hash 'abc' has wrong length for hash algorithm 'sha256'",
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; outputHashMode = "x"; outputHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }).drvPath"#,
+                "error: invalid value 'x' for 'outputHashMode' attribute",
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; args = 1; }).drvPath"#,
+                "error: expected a list but found an integer: 1",
+            ),
+            (r#"(derivation { name = "x"; system = "s"; builder = "/b"; a = throw "no"; }).drvPath"#, "error: no"),
+            ("derivation 1", "error: expected a set but found an integer: 1"),
+        ]) == ""
+    }
+}

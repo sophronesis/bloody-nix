@@ -1,0 +1,251 @@
+namespace nix_expr.vm
+
+// Paths in the file system: which one a value stands for, what is there, where links lead, and
+// what Nix says when the system refuses something. The files that come with Nix are not in the
+// file system, but they seem to be in a directory of their own: `CORE_DIR`.
+//
+// Links are resolved here, as in Nix, and not by the system: it gives up after 40 of them, and
+// does not say which part of a path is the problem.
+
+/// Whether there is something at `path`, be it a link that leads nowhere.
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+/// The message for a missing path that would be there if something had been downloaded.
+priv fn not_fetched(vm: Vm, path: str) -> Option<str> needs { std.sys.Fs } {
+    for (at, url) in vm.downloads {
+        if path.starts_with(at) && !is_there(at) {
+            return .Some("path '$path' needs a download of '$url', which is not supported yet")
+        }
+    }
+    .None
+}
+
+/// The error for something that did not work with a file, such as "opening" it.
+@cold
+priv fn io_failed(mut vm: Vm, doing: str, e: std.sys.IoError, pos: u32) -> Fail needs { std.sys.Fs } {
+    let path = e.path.clone()
+    let there = is_there(path)
+    let text = match e.kind {
+        .NotDir if there => "'$path' is not a directory"
+        .NotFound | .NotDir => not_fetched(vm, path) ?? "path '$path' does not exist"
+        .IsDir if path == "/" => "'/' is not a regular file"
+        .IsDir => "file '$path' is not a regular file"
+        _ => "$doing '$path': ${e.kind.message()}"
+    }
+    vm.err(.Other, text, pos)
+}
+
+/// Fails if the evaluation may not read files. Those that come with Nix can always be read.
+priv fn may_read(mut vm: Vm, path: str, pos: u32) fails { Fail } {
+    if vm.files_allowed || in_core(path) { return }
+    fail vm.err(.Other, "access to path '$path' is forbidden: files are not available to this evaluation", pos)
+}
+
+/// What is at `path`, if anything is. Its directories must not be links.
+priv fn look_at(mut vm: Vm, path: str, pos: u32) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Fail } {
+    if in_core(path) { return core_stat(path) }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => {
+            if not_fetched(vm, path) is .Some(why) { fail vm.err(.Other, why, pos) }
+            return .None
+        }
+        e => fail io_failed(mut vm, "getting status of", e, pos)
+    }
+    .Some(st)
+}
+
+/// The same for something that has to be there.
+priv fn status(mut vm: Vm, path: str, pos: u32) -> std.sys.Stat needs { std.sys.Fs } fails { Fail } {
+    let .Some(st) = look_at(mut vm, path, pos)? else {
+        fail vm.err(.Other, "path '${shown_path(path)}' does not exist", pos)
+    }
+    st
+}
+
+/// The entries of a directory.
+priv fn entries_of(mut vm: Vm, path: str, pos: u32) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Fail } {
+    if path == CORE_DIR { return [std.sys.DirEntry { name: CORE_FILE, kind: .File }] }
+    if in_core(path) { fail core_failed(mut vm, path, "a directory", pos) }
+    std.sys.Fs.list(path) catch { e => fail io_failed(mut vm, "opening directory", e, pos) }
+}
+
+/// The path without the links on the way to its last component and, with `last`, without one
+/// there: `resolveSymlinks`. What does not exist stays as it is.
+priv fn resolved(mut vm: Vm, path: str, last: bool, pos: u32) -> str needs { std.sys.Fs } fails { Fail } {
+    let links: u64 = 0
+    without_links(mut vm, path, last, path, mut links, pos)?
+}
+
+/// The same for `path`, which was found on the way through `whole`, after `links` others.
+priv fn without_links(mut vm: Vm, path: str, last: bool, whole: str, mut links: u64, pos: u32) -> str needs { std.sys.Fs } fails { Fail } {
+    let b = bytes_of(path)
+    let end = b.len()
+    while end > 0 && b[end - 1] == '/' { end -= 1 }
+    let cut = end
+    while cut > 0 && b[cut - 1] != '/' { cut -= 1 }
+    let dir = real_dir(mut vm, path[0..cut].clone(), whole, mut links, pos)?
+    let name = path[cut..end].clone()
+    if name == "" || name == "." { return dir }
+    if name == ".." { return std.text.from_utf8_lossy(parent_dir(dir)) }
+    let here = if dir == "/" { "/$name" } else { "$dir/$name" }
+    if !last { return here }
+    let .Some(st) = look_at(mut vm, here, pos)? else { return here }
+    if st.kind != .Symlink { return here }
+    links += 1
+    if links > 1024 { fail vm.err(.Other, "infinite symlink recursion in path '$whole'", pos) }
+    let to = std.sys.Fs.read_link(here) catch { e => fail io_failed(mut vm, "reading symbolic link", e, pos) }
+    without_links(mut vm, if to.starts_with("/") { to } else { "$dir/$to" }, true, whole, mut links, pos)?
+}
+
+/// A directory, given with the slash behind it, without links. An evaluation asks for the same
+/// ones over and over, so each is looked at only once.
+priv fn real_dir(mut vm: Vm, dir: str, whole: str, mut links: u64, pos: u32) -> str needs { std.sys.Fs } fails { Fail } {
+    if dir.len() <= 1 { return "/" }
+    if vm.real_dirs.lookup(dir) is .Some(known) { return known }
+    let here = without_links(mut vm, dir, true, whole, mut links, pos)?
+    vm.real_dirs.insert(dir.clone(), here.clone())
+    here
+}
+
+/// The contents of a file.
+priv fn read_contents(mut vm: Vm, path: str, pos: u32) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fail } {
+    let data = std.bytes.Bytes.new()
+    if in_core(path) {
+        if path != "$CORE_DIR/$CORE_FILE" { fail core_failed(mut vm, path, "a regular file", pos) }
+        data.push_bytes(FETCHURL_NIX)
+        return data
+    }
+    // This nearly always works. If not, Nix's way tells why.
+    std.sys.Fs.read_into(path, mut data) catch { std.sys.IoError { .. } => {
+        data.clear()
+        let real = resolved(mut vm, path, true, pos)?
+        std.sys.Fs.read_into(real, mut data) catch { e => fail io_failed(mut vm, "opening", e, pos) }
+    } }
+    data
+}
+
+/// `path`, seen from `dir`, without `.`, `..` and needless slashes. Links do not matter.
+priv fn canon_path(mut vm: Vm, dir: str, path: str) -> str {
+    let at = vm.bytes.len()
+    vm.bytes.push_bytes(dir)
+    let text = vm.bytes.len()
+    vm.bytes.push_bytes(path)
+    let out = push_canon_path(mut vm, at, if dir == "/" { 0 } else { dir.len() }, text, path.len())
+    let s = std.text.from_utf8_lossy(vm.bytes.view_of()[out..vm.bytes.len()])
+    vm.bytes.truncate(at)
+    s
+}
+
+/// Everything after the last slash that has something behind it.
+priv fn base_name(p: [u8]) -> [u8] {
+    let end = p.len()
+    while end > 1 && p[end - 1] == '/' { end -= 1 }
+    let cut = end
+    while cut > 0 && p[cut - 1] != '/' { cut -= 1 }
+    p[cut..end]
+}
+
+/// Everything before the last component.
+priv fn parent_dir(file: str) -> [u8] from { file } {
+    let cut = file.len() - base_name(file).len()
+    bytes_of(file)[0..if cut > 1 { cut - 1 } else { 1 }]
+}
+
+// ---- values as paths ----
+
+/// The value as a path: `coerceToPath`. The context of the string it came from is added
+/// to `ctx`.
+priv fn to_path(mut vm: Vm, w: u64, mut ctx: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, w)?
+    if tag(v) == T_PATH { return v }
+    if tag(v) == T_ATTRS && vm.find(v, vm.s.to_string) == 0 {
+        let cell = vm.find(v, vm.s.out_path)
+        if cell != 0 { return to_path(mut vm, vm.share(cell), mut ctx, pos)? }
+    }
+    let s = coerce(mut vm, v, false, false, pos)?
+    ctx = merge_context(mut vm, ctx, vm.context(s))
+    let off = vm.text_off(s)
+    let len = vm.text_len(s)
+    if len == 0 || vm.bytes[off] != '/' {
+        let text = vm.text_str(s)
+        fail vm.err(.Other, "string '$text' doesn't represent an absolute path", pos)
+    }
+    let at = push_canon_path(mut vm, 0, 0, off, len)
+    vm.path_at(at, vm.bytes.len() - at)
+}
+
+/// The value as a path that can be read now: `realisePath`.
+priv fn real_path(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let ctx: u64 = 0
+    let p = to_path(mut vm, w, mut ctx, pos)?
+    let path = vm.text_str(p)
+    may_read(mut vm, path, pos)?
+    if not_in_store(vm, ctx, path) is .Some(e) {
+        let why = why_not_in_store(vm, e)
+        fail vm.while_(vm.err(.Other, why, pos), "while realising the context of path '$path'", 0)
+    }
+    p
+}
+
+/// The part of a context that is not in the store, the first one for Nix: `realiseContext`. The
+/// result of a build has to be at `path`, because nothing is built.
+priv fn not_in_store(vm: Vm, ctx: u64, path: str) -> Option<u32> needs { std.sys.Fs } {
+    if ctx == 0 { return .None }
+    let missing: Vec<u32> = []
+    for i in 1..vm.words[ctx] + 1 {
+        let e = vm.words[ctx + i].to_u32()
+        let there = if vm.name(e)[0] == '!' { is_there(path) } else { is_there(context_path(vm, e)) }
+        if !there { missing.push(e) }
+    }
+    sort_names(vm, mut missing)
+    for e in missing { if vm.name(e)[0] != '!' { return .Some(e) } }
+    if missing.is_empty() { .None } else { .Some(missing[0]) }
+}
+
+/// What to say about it. Nothing is written, so Nix says the same about what an evaluation made.
+priv fn why_not_in_store(vm: Vm, e: u32) -> str needs { std.sys.Fs } {
+    let what = context_path(vm, e)
+    if vm.name(e)[0] == '!' { return "cannot build '$what' during evaluation: import from derivation is not supported" }
+    not_fetched(vm, what) ?? "path '$what' is not valid"
+}
+
+// ---- the files that come with Nix ----
+
+/// Whether a path is the directory with the files that come with Nix, or something in it.
+priv fn in_core(path: [u8]) -> bool {
+    let n = CORE_DIR.len()
+    std.bytes.starts_with(path, CORE_DIR) && (path.len() == n || path[n] == '/')
+}
+
+/// What comes after the directory and its slash.
+priv fn core_name(path: [u8]) -> [u8] {
+    let n = CORE_DIR.len() + 1
+    if path.len() > n { path[n..path.len()] } else { [] }
+}
+
+priv fn core_stat(path: str) -> Option<std.sys.Stat> {
+    let kind: std.sys.FileKind = if path == CORE_DIR {
+        .Dir
+    } else if path == "$CORE_DIR/$CORE_FILE" {
+        .File
+    } else {
+        return .None
+    }
+    .Some(std.sys.Stat { kind, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 })
+}
+
+/// The error for something there that is not `what`: "a directory" or "a regular file".
+@cold
+priv fn core_failed(mut vm: Vm, path: str, what: str, pos: u32) -> Fail {
+    let problem = if core_stat(path).is_some() { "is not $what" } else { "does not exist" }
+    vm.err(.Other, "file '${shown_path(path)}' $problem", pos)
+}
+
+/// A path as messages show it.
+priv fn shown_path(path: str) -> str {
+    let out: Vec<u8> = []
+    push_path(mut out, path)
+    std.text.from_utf8_lossy(out)
+}

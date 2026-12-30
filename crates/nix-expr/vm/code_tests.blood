@@ -1,0 +1,8 @@
+namespace nix_expr.vm
+
+// Tests for `vm/code.blood`.
+
+test "vm code: a node takes 16 bytes" {
+    // There are millions of them in a NixOS configuration.
+    assert std.mem.size_of<Node>() == 16
+}

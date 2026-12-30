@@ -1,0 +1,54 @@
+namespace nix_expr.vm
+
+// Tests for `vm/source.blood`. The expected results come from Nix 2.35.6.
+
+test "vm source: positions" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            ("__curPos.line", "error: expected a set but found null: null"),
+            (
+                r#"let
+  a = __curPos;
+in [ a.line a.column ]"#,
+                "error: expected a set but found null: null",
+            ),
+            (r#"builtins.unsafeGetAttrPos "a" { a = 1; }"#, "null"),
+            (r#"builtins.unsafeGetAttrPos "b" { a = 1; }"#, "null"),
+        ]) == ""
+    }
+}
+
+test "vm source: lines end in a line feed, a carriage return or both" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, u64, u64)] = [
+            ("a", 1, 1),
+            ("  a", 1, 3),
+            ("\n\n a", 3, 2),
+            ("1 +\r\n  a", 2, 3),
+            ("1 +\r a", 2, 2),
+            ("/* é */ a", 1, 10),
+        ]
+        for c in cases {
+            let vm = new()
+            let r: Result<u64, Fail> = try { .Ok(vm.eval_text(c.0, "/")?) } catch { e => .Err(e) }
+            assert r.is_err()
+            assert vm.error.text == "undefined variable 'a'"
+            let (line, col) = vm.line_col(vm.error.pos)
+            assert (line, col) == (c.1, c.2)
+        }
+    }
+}
+
+test "vm source: a source that is in no file ends for messages at a NUL byte" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str)] = [
+            ("\0 a", "error: syntax error, unexpected end of file\n       at «string»:1:2:"),
+            ("# \0\n a", "error: undefined variable 'a'\n       at «string»:1:6:\n            1| #\n             |      ^"),
+        ]
+        for c in cases { assert failure(c.0) == c.1 }
+        let nul = "cannot be represented as Nix string because it contains null bytes\n       at «string»:1:2:\n"
+        for end in ["", "\\", "$"] {
+            assert failure("\"a\0$end") == "error: input string 'a␀' $nul            1| \"a\n             |  ^"
+        }
+    }
+}

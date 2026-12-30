@@ -1,0 +1,160 @@
+namespace nix_expr.vm
+
+// Tests for `vm/session.blood`.
+
+/// The message with the source around it.
+priv fn failure(text: str) -> str needs { std.sys.Fs } {
+    let vm = new()
+    let r: Result<u64, Fail> = try { .Ok(vm.eval_text(text, "/")?) } catch { e => .Err(e) }
+    if r.is_err() { vm.error_text() } else { "" }
+}
+
+test "vm session: errors show the source around them" {
+    provide { std.sys.SystemFs } {
+        assert failure("let\n  b = 1;\nin\na\n") ==
+            "error: undefined variable 'a'\n       at «string»:4:1:\n            3| in\n            4| a\n             | ^\n            5|"
+        assert failure("{ ab = 1; }.aa") ==
+            "error: attribute 'aa' missing\n       at «string»:1:1:\n            1| { ab = 1; }.aa\n             | ^\n       Did you mean ab?"
+        assert failure("throw \"no\"") == "error: no\n       at «string»:1:1:\n            1| throw \"no\"\n             | ^"
+        // Where the call is that never ends, and which definition comes too late.
+        assert failure("let f = x: 1 + f x; in f 1") ==
+            "error: stack overflow; max-call-depth exceeded\n       at «string»:1:16:\n            1| let f = x: 1 + f x; in f 1\n             |                ^"
+        assert failure("{ a.c = 1; a = 2; a.c = 3; }") ==
+            "error: attribute 'a' already defined at «string»:1:3\n       at «string»:1:12:\n            1| { a.c = 1; a = 2; a.c = 3; }\n             |            ^"
+    }
+}
+
+test "vm session: empty lines in messages stay, white space at the end goes" {
+    provide { std.sys.SystemFs } {
+        assert failure("throw \"a \\n\\n  b\"") ==
+            "error: a\n\n         b\n       at «string»:1:1:\n            1| throw \"a \\n\\n  b\"\n             | ^"
+        let vm = new()
+        vm.eval_text("builtins.warn \"a\\n\\nb\\t \" (builtins.warn \" \\n\" 1)", "/")?
+        assert std.text.from_utf8_lossy(vm.log) == "evaluation warning: a\n\n                    b\n\n"
+    }
+}
+
+test "vm session: paths into a value" {
+    provide { std.sys.SystemFs } {
+        let vm = new()
+        let root = vm.eval_text("{ a.b = [ 1 { c = 2; } ]; \"d.e\" = 3; f = { g }: g; }", "/")?
+        assert vm.as_int(vm.select(root, "a.b.1.c")?) == 2
+        assert vm.as_int(vm.select(root, "\"d.e\"")?) == 3
+        assert vm.select(root, "")? == root
+        vm.add_arg("g", "1 + 1", "/")?
+        assert vm.as_int(vm.auto_call(vm.select(root, "f")?)?) == 2
+        let r: Result<u64, Fail> = try { .Ok(vm.select(root, "a.x")?) } catch { e => .Err(e) }
+        assert r.is_err()
+        assert vm.message() == "attribute 'x' in selection path 'a.x' not found"
+    }
+}
+
+test "vm session: arguments fill the formals of a function" {
+    provide { std.sys.SystemFs } {
+        let vm = new()
+        vm.add_string_arg("a", "x")
+        let f = vm.eval_text("{ a, b ? 5 }: [ a b ]", "/")?
+        let v = vm.auto_call(f)?
+        vm.force_deep(v)?
+        assert std.text.from_utf8_lossy(vm.print(v)) == "[ \"x\" 5 ]"
+    }
+}
+
+test "vm session: experimental features are off until they are asked for" {
+    provide { std.sys.SystemFs } {
+        let vm = new()
+        let r: Result<u64, Fail> = try { .Ok(vm.eval_text("1 |> (x: x + 1)", "/")?) } catch { e => .Err(e) }
+        assert r.is_err()
+        vm.features.push("pipe-operators")
+        assert vm.as_int(vm.eval_text("1 |> (x: x + 1)", "/")?) == 2
+        assert vm.as_int(vm.eval_text("(x: x * 2) <| 4 - 1", "/")?) == 6
+    }
+}
+
+test "vm session: values as JSON, XML and plain text" {
+    provide { std.sys.SystemFs } {
+        let vm = new()
+        let v = vm.eval_text("{ b = [ 1 null ]; a = \"x\"; }", "/")?
+        assert std.text.from_utf8_lossy(vm.json(v, true)?) == "{\"a\":\"x\",\"b\":[1,null]}"
+        let mode = XmlMode { strict: true, location: false }
+        assert std.text.from_utf8_lossy(vm.xml(vm.select(v, "a")?, mode)?) ==
+            "<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <string value=\"x\" />\n</expr>\n"
+        assert std.text.from_utf8_lossy(vm.raw(vm.select(v, "a")?)?) == "x"
+        assert std.text.from_utf8_lossy(vm.unparse("a: a+1", "/")?) == "(a: (a + 1))"
+    }
+}
+
+test "vm session: a store in another place" {
+    provide { std.sys.SystemFs } {
+        // From Nix with `NIX_STORE_DIR=/other/./store/`.
+        let d = "derivation { name = \"x\"; system = \"y\"; builder = \"/z\"; outputs = [ \"out\" \"dev\" ]; }"
+        let source = "zimbf2mqc7ky8x7z0mj9m8idm3m0pv9s-source"
+        let cases: [(str, str)] = [
+            ("builtins.storeDir", "\"/other/store\""),
+            ("builtins.toFile \"a\" \"b\"", "\"/other/store/mz2dqiknr177mnz882h4rldd8x6i9p3y-a\""),
+            ("($d).drvPath", "\"/other/store/06v8rmfs9yssvl3w6y8nmvjkk5ym8zy1-x.drv\""),
+            ("($d).dev.outPath", "\"/other/store/5ic9ay2rfwqbh8ng9an5w84yswxkybir-x-dev\""),
+            (
+                "(derivation { name = \"w\"; system = \"y\"; builder = \"/z\"; a = ($d).dev; }).drvPath",
+                "\"/other/store/2xwi61zc6rcfv0rkp0a2iir1zg84hlfz-w.drv\"",
+            ),
+            (
+                "builtins.toFile \"a\" ($d).outPath",
+                "error: files created by builtins.toFile may not reference derivations, but a references !out!06v8rmfs9yssvl3w6y8nmvjkk5ym8zy1-x.drv",
+            ),
+            (
+                "builtins.appendContext \"a\" { \"/nix/store/$source\".path = true; }",
+                "error: context key '\"/nix/store/$source\"' is not a store path",
+            ),
+            (
+                "builtins.getContext (builtins.appendContext \"a\" { \"/other/store/$source\".path = true; })",
+                "{ \"/other/store/$source\" = { path = true; }; }",
+            ),
+        ]
+        for (text, want) in cases {
+            let vm = new()
+            vm.set_store_dir("/other/./store/")
+            assert shown_by(mut vm, text) == want
+        }
+        let vm = new()
+        vm.set_system("a-b")
+        assert shown_by(mut vm, "builtins.currentSystem") == "\"a-b\""
+    }
+}
+
+test "vm session: warnings can be errors, and verbose traces can be on" {
+    provide { std.sys.SystemFs } {
+        let vm = new()
+        vm.abort_on_warn = true
+        assert shown_by(mut vm, "(builtins.tryEval (builtins.warn \"a\" 1)).value") ==
+            "evaluation warning: a\nerror: aborting to reveal stack trace of warning, as abort-on-warn is set"
+        let quiet = new()
+        assert shown_by(mut quiet, "builtins.traceVerbose (throw \"q\") 1") == "1"
+        let loud = new()
+        loud.trace_verbose = true
+        assert shown_by(mut loud, "builtins.traceVerbose { a = 1; } 1") == "trace: { a = 1; }\n1"
+        let failing = new()
+        failing.trace_verbose = true
+        assert shown_by(mut failing, "builtins.traceVerbose (throw \"q\") 1") == "error: q"
+    }
+}
+
+test "vm session: dates in TOML are values if a feature says so" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, str)] = [
+            ("1979-05-27", "1979-05-27"),
+            ("1979-05-27t07:32:00.5z", "1979-05-27T07:32:00.500Z"),
+            ("1979-05-27 07:32:00", "1979-05-27T07:32:00"),
+            ("1979-05-27T07:32:00.999999-07:00", "1979-05-27T07:32:00.999999-07:00"),
+            ("1979-05-27T07:32:00+00:00", "1979-05-27T07:32:00Z"),
+            ("07:32:00.000", "07:32:00"),
+        ]
+        for (text, want) in cases {
+            let vm = new()
+            assert shown_by(mut vm, "builtins.fromTOML \"a = $text\"") == "error: while parsing TOML: Dates and times are not supported"
+            let on = new()
+            on.features.push("parse-toml-timestamps")
+            assert shown_by(mut on, "builtins.fromTOML \"a = $text\"") == "{ a = { _type = \"timestamp\"; value = \"$want\"; }; }"
+        }
+    }
+}

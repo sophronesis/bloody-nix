@@ -1,0 +1,92 @@
+namespace nix_expr.vm
+
+// Tests for `vm/hashes.blood`. The expected results come from Nix 2.35.6.
+
+test "vm hashes: hashString" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"builtins.hashString "md5" "abc""#, r#""900150983cd24fb0d6963f7d28e17f72""#),
+            (r#"builtins.hashString "sha1" "abc""#, r#""a9993e364706816aba3e25717850c26c9cd0d89d""#),
+            (
+                r#"builtins.hashString "sha256" "abc""#,
+                r#""ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad""#,
+            ),
+            (
+                r#"builtins.hashString "sha512" "abc""#,
+                r#""ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f""#,
+            ),
+            (
+                r#"builtins.hashString "blake3" "abc""#,
+                "error: experimental Nix feature 'blake3-hashes' is disabled; add '--extra-experimental-features blake3-hashes' to enable it",
+            ),
+            (
+                r#"builtins.hashString "sha3" "abc""#,
+                "error: unknown hash algorithm 'sha3', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'",
+            ),
+        ]) == ""
+    }
+}
+
+test "vm hashes: convertHash" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "base16"; }"#,
+                r#""e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855""#,
+            ),
+            (
+                r#"builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "nix32"; }"#,
+                r#""0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73""#,
+            ),
+            (
+                r#"builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "base32"; }"#,
+                r#"warning: "base32" is a deprecated alias for hash format "nix32".
+"0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73""#,
+            ),
+            (
+                r#"builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "base64"; }"#,
+                r#""47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=""#,
+            ),
+            (
+                r#"builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "sri"; }"#,
+                r#""sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=""#,
+            ),
+            (
+                r#"builtins.convertHash { hash = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; toHashFormat = "sri"; }"#,
+                r#""sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=""#,
+            ),
+            (
+                r#"builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "x"; }"#,
+                "error: unknown hash format 'x', expect 'base16', 'base32', 'base64', or 'sri'",
+            ),
+            (
+                r#"builtins.convertHash { hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; hashAlgo = "sha256"; toHashFormat = "sri"; }"#,
+                r#""sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=""#,
+            ),
+            (
+                r#"builtins.convertHash { hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; toHashFormat = "sri"; }"#,
+                "error: hash 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' does not include a type, nor is the type otherwise known from context",
+            ),
+            (
+                r#"builtins.convertHash { hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; hashAlgo = "sha1"; toHashFormat = "sri"; }"#,
+                "error: hash 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' should have type 'sha1'",
+            ),
+            (
+                r#"builtins.convertHash { hash = "sha256-abc"; toHashFormat = "base16"; }"#,
+                "error: invalid SRI hash 'abc', length 2 != expected length 32",
+            ),
+            (
+                r#"builtins.convertHash { hash = "abc"; hashAlgo = "sha256"; toHashFormat = "sri"; }"#,
+                "error: hash 'abc' has wrong length for hash algorithm 'sha256'",
+            ),
+            (
+                r#"builtins.convertHash { hash = "zzb0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; hashAlgo = "sha256"; toHashFormat = "sri"; }"#,
+                "error: invalid base16 hash 'zzb0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', length 0 != expected length 32",
+            ),
+            (
+                r#"builtins.convertHash { hash = "foo-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; toHashFormat = "sri"; }"#,
+                "error: unknown hash algorithm 'foo', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'",
+            ),
+        ]) == ""
+    }
+}

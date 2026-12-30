@@ -1,0 +1,759 @@
+namespace nix_expr.vm
+
+// Flake references: `github:NixOS/nixpkgs/23.05?dir=lib` and the sets of attributes that mean
+// the same. This is what Nix has in `flakeref.cc` and in the input schemes of libfetchers,
+// except for the fetching.
+
+priv enum RefAttr { Text { s: str }, Number { n: u64 }, Flag { b: bool } }
+
+/// Why something is not a flake reference.
+priv struct BadRef {
+    text: str
+    /// Whether Nix counts it as a bad URL. It then tries to read the reference as a path.
+    is_url: bool
+}
+
+priv fn bad_ref(text: str) -> BadRef { BadRef { text: text.clone(), is_url: false } }
+
+priv fn bad_ref_url(text: str) -> BadRef { BadRef { text: text.clone(), is_url: true } }
+
+/// The names of `attrs` in the order in which Nix goes through them.
+priv fn ref_names(attrs: std.Map<str, RefAttr>) -> Vec<str> {
+    let names = attrs.keys()
+    names.sort()
+    names
+}
+
+priv fn ref_json(attrs: std.Map<str, RefAttr>) -> str {
+    let out: Vec<u8> = []
+    out.push('{')
+    for name in ref_names(attrs) {
+        if out.len() > 1 { out.push(',') }
+        push_json_text(mut out, name)
+        out.push(':')
+        match attrs.lookup(name) {
+            .Some(.Text { s }) => push_json_text(mut out, s)
+            .Some(.Number { n }) => out.push_bytes("$n")
+            .Some(.Flag { b }) => out.push_bytes("$b")
+            .None => {}
+        }
+    }
+    out.push('}')
+    std.text.from_utf8_lossy(out)
+}
+
+/// The attribute `name`, which has to be a string if it is there.
+priv fn ref_text(attrs: std.Map<str, RefAttr>, name: str) -> Option<str> fails { BadRef } {
+    match attrs.lookup(name) {
+        .None => .None
+        .Some(.Text { s }) => .Some(s)
+        _ => fail bad_ref("input attribute '$name' is not a string ${ref_json(attrs)}")
+    }
+}
+
+priv fn need_ref_text(attrs: std.Map<str, RefAttr>, name: str) -> str fails { BadRef } {
+    let .Some(s) = ref_text(attrs, name)? else { fail bad_ref("input attribute '$name' is missing") }
+    s
+}
+
+priv fn check_ref_number(attrs: std.Map<str, RefAttr>, name: str) fails { BadRef } {
+    match attrs.lookup(name) {
+        .None | .Some(.Number { .. }) => {}
+        _ => fail bad_ref("input attribute '$name' is not an integer")
+    }
+}
+
+priv fn ref_flag(attrs: std.Map<str, RefAttr>, name: str) -> bool fails { BadRef } {
+    match attrs.lookup(name) {
+        .None => false
+        .Some(.Flag { b }) => b
+        _ => fail bad_ref("input attribute '$name' is not a Boolean")
+    }
+}
+
+/// The commit in hexadecimal digits.
+priv fn ref_commit(s: str) -> str fails { BadRef } {
+    let h = nix_util.hash.parse_any(s, .Some(.SHA1)) catch { _ => fail bad_ref(nix_util.hash.problem(s, .Some(.SHA1))) }
+    h.to_str(.Base16, false)
+}
+
+// ---- names ----
+
+priv fn is_flake_id(s: str) -> bool {
+    let b = bytes_of(s)
+    if b.is_empty() || !is_letter(b[0]) { return false }
+    for c in b { if !is_letter(c) && !is_digit(c) && c != '_' && c != '-' { return false } }
+    true
+}
+
+/// `refRegex` of Nix, which is stricter than Git in most ways.
+priv fn is_plain_ref(s: str) -> bool {
+    let b = bytes_of(s)
+    if b.is_empty() || (!is_letter(b[0]) && !is_digit(b[0]) && b[0] != '@') { return false }
+    for c in b {
+        let ok = is_letter(c) || is_digit(c) || c == '_' || c == '.' || c == '/' || c == '@' || c == '+' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_commit(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for c in bytes_of(s) { if !is_digit(c) && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') { return false } }
+    true
+}
+
+/// Whether Git takes `s` as the name of a branch, a tag or a reference (`isLegalRefName`).
+priv fn is_legal_ref(s: str) -> bool {
+    let b = bytes_of(s)
+    if b.is_empty() || s == "@" || s.ends_with(".") || (s.starts_with("-") && !s.contains("/")) { return false }
+    for c in b { if c <= ' ' || c == 0x7f || std.bytes.find_byte(b"~^:\\?[*", 0, 7, c) != 7 { return false } }
+    if s.contains("..") || s.contains("@{") { return false }
+    for part in s.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") { return false }
+    }
+    true
+}
+
+// ---- from text ----
+
+/// `builtins.parseFlakeRef`. What Nix warns about goes to `warnings`.
+priv fn parse_flake_ref(text: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+    let fragment = ""
+    let attrs = if short_flake_ref(text, mut fragment)? is .Some(a) {
+        a
+    } else {
+        flake_ref_from_url(text, mut fragment, mut warnings) catch { e => {
+            if !e.is_url { fail e }
+            flake_ref_from_path(text, mut fragment, mut warnings)?
+        } }
+    }
+    if !fragment.is_empty() { fail bad_ref("unexpected fragment '$fragment' in flake reference '$text'") }
+    attrs
+}
+
+/// `nixpkgs` and `nixpkgs/23.05`, without a scheme.
+priv fn short_flake_ref(text: str, mut fragment: str) -> Option<std.Map<str, RefAttr>> fails { BadRef } {
+    let cut = std.bytes.find_byte(text, 0, text.len(), '#')
+    let head = text[0..cut].clone()
+    let tail = text[std.num.min(cut + 1, text.len())..text.len()].clone()
+    let slash = std.bytes.find_byte(head, 0, head.len(), '/')
+    if !is_flake_id(head[0..slash].clone()) { return .None }
+    if slash < head.len() && !is_plain_ref(head[slash + 1..head.len()].clone()) { return .None }
+    if !nix_util.url.is_encoded(tail, ":@/? \"^") { return .None }
+    let url = nix_util.url.ParsedURL { scheme: "flake", authority: .None, path: head.split("/"), query: Map.new(), fragment: "" }
+    let attrs = ref_from_url(url, mut [])?
+    fragment = nix_util.url.percent_decode(tail) catch { nix_util.url.BadURL { .. } => return .None }
+    .Some(attrs)
+}
+
+priv fn flake_ref_from_url(text: str, mut fragment: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+    let url = nix_util.url.parse_url(text, true) catch { e => fail bad_ref_url(e.message(text)) }
+    warn_url(mut warnings, text)
+    flake_ref_of(url, mut fragment, mut warnings)?
+}
+
+priv fn flake_ref_from_path(text: str, mut fragment: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+    let end = std.bytes.find_byte(text, 0, text.len(), '#')
+    let from = std.bytes.find_byte(text, 0, end, '?')
+    let path = text[0..from].clone()
+    let query = text[std.num.min(from + 1, end)..end].clone()
+    let tail = text[std.num.min(end + 1, text.len())..text.len()].clone()
+    if tail.contains("\n") || tail.contains("\r") { fail bad_ref("invalid flakeref '$text'") }
+    let params = nix_util.url.decode_query(query, true) catch { _ => fail bad_ref_url("invalid URI query '$query': leftover") }
+    warn_params(mut warnings, query)
+    fragment = nix_util.url.percent_decode(tail) catch { _ => {
+        // The first escape that is not one.
+        let at: u64 = 0
+        while nix_util.url.is_encoded(tail[at..at + 1].clone(), tail) || is_escape(tail, at) { at += 1 }
+        let what = if at + 2 < tail.len() { "bad hexdig in pct-encoding" } else { "incomplete pct-encoding" }
+        fail bad_ref_url("invalid URI parameter '$tail': $what")
+    } }
+    if !path.starts_with("/") { fail bad_ref_url("flake reference '$text' is not an absolute path") }
+    let url = nix_util.url.ParsedURL {
+        scheme: "path", authority: .Some(nix_util.url.empty_authority()), path: nix_util.url.path_to_url_path(path),
+        query: params, fragment: "",
+    }
+    flake_ref_of(url, mut "", mut warnings)?
+}
+
+priv fn is_escape(s: str, at: u64) -> bool { at + 2 < s.len() && nix_util.url.is_encoded(s[at..at + 3].clone(), "") }
+
+priv fn warn_params(mut warnings: Vec<str>, query: str) {
+    for name in nix_util.url.dubious_params(query) {
+        warnings.push("dubious URI query '$name' is missing equal sign '=', ignoring")
+    }
+}
+
+/// The same for the query of a URL.
+priv fn warn_url(mut warnings: Vec<str>, url: str) {
+    let end = std.bytes.find_byte(url, 0, url.len(), '#')
+    let from = std.num.min(std.bytes.find_byte(url, 0, end, '?') + 1, end)
+    warn_params(mut warnings, url[from..end].clone())
+}
+
+/// Everything but the directory of the flake is up to the scheme.
+priv fn flake_ref_of(move url: nix_util.url.ParsedURL, mut fragment: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+    let dir = url.query.lookup("dir") ?? ""
+    drop_param(mut url, "dir")
+    fragment = url.fragment.clone()
+    url.fragment = ""
+    let attrs = ref_from_url(url, mut warnings)?
+    if !dir.is_empty() { attrs.insert("dir", .Text { s: dir }) }
+    attrs
+}
+
+priv fn drop_param(mut url: nix_util.url.ParsedURL, name: str) {
+    let kept: std.Map<str, str> = Map.new()
+    for k in move url.query.keys() { if k != name { kept.insert(k.clone(), url.query.lookup(k) ?? "") } }
+    url.query = kept
+}
+
+priv fn url_text(url: nix_util.url.ParsedURL) -> str {
+    url.to_str() catch { nix_util.url.BadURL { .. } => std.text.join(url.path, "/") }
+}
+
+/// `Input::fromURL`
+priv fn ref_from_url(url: nix_util.url.ParsedURL, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+    let parts = nix_util.url.parse_url_scheme(url.scheme)
+    let kind = parts.application ?? ""
+    let is_web = parts.transport == "file" || parts.transport == "http" || parts.transport == "https"
+    let s = url.scheme.clone()
+    if is_web && kind == "file" { return web_ref(url, "file", parts.transport)? }
+    if s == "git" || kind == "git" { return git_ref(url, mut warnings)? }
+    if s == "github" || s == "gitlab" || s == "sourcehut" { return forge_ref(url)? }
+    if s == "hg+http" || s == "hg+https" || s == "hg+ssh" || s == "hg+file" { return hg_ref(url, parts.transport, mut warnings)? }
+    if s == "flake" { return indirect_ref(url)? }
+    if s == "path" { return path_ref(url)? }
+    if is_web && (kind == "tarball" || kind.is_empty()) { return web_ref(url, "tarball", parts.transport)? }
+    let hint = if kind == "file" && parts.transport == "git" { "; did you mean 'git+file' instead of 'file+git'?" } else { "" }
+    fail bad_ref("input '${url_text(url)}' is unsupported$hint")
+}
+
+/// A file or an archive behind a URL.
+priv fn web_ref(url: nix_util.url.ParsedURL, kind: str, transport: str) -> std.Map<str, RefAttr> fails { BadRef } {
+    let u = url.clone()
+    u.scheme = transport.clone()
+    let out: std.Map<str, RefAttr> = Map.new()
+    out.insert("type", .Text { s: kind.clone() })
+    for name in ["narHash", "rev"] { if u.query.lookup(name) is .Some(s) { out.insert(name.clone(), .Text { s: s }) } }
+    for name in ["revCount", "lastModified"] {
+        if u.query.lookup(name) is .Some(s) { if ref_number(s) is .Some(n) { out.insert(name.clone(), .Number { n: n }) } }
+    }
+    for name in WEB_ATTRS { drop_param(mut u, name) }
+    out.insert("url", .Text { s: url_text(u) })
+    check_ref(out)?
+    out
+}
+
+priv fn ref_number(s: str) -> Option<u64> {
+    let digits = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if digits.is_empty() || !is_digit(bytes_of(digits)[0]) { return .None }
+    let n = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow => return .None }
+    .Some(n)
+}
+
+priv fn git_ref(url: nix_util.url.ParsedURL, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+    let u = url.clone()
+    let out: std.Map<str, RefAttr> = Map.new()
+    out.insert("type", .Text { s: "git" })
+    for name in url.query.keys() {
+        let s = url.query.lookup(name) ?? ""
+        match name {
+            "rev" | "ref" | "keytype" | "publicKey" | "publicKeys" => out.insert(name.clone(), .Text { s: s })
+            "shallow" | "submodules" | "lfs" | "exportIgnore" | "allRefs" | "verifyCommit" => {
+                out.insert(name.clone(), .Flag { b: s == "1" })
+            }
+            _ => continue
+        }
+        drop_param(mut u, name)
+    }
+    out.insert("url", .Text { s: url_text(u) })
+    check_git_ref(mut out, mut warnings)?
+    check_ref(out)?
+    out
+}
+
+/// GitHub, GitLab and SourceHut.
+priv fn forge_ref(url: nix_util.url.ParsedURL) -> std.Map<str, RefAttr> fails { BadRef } {
+    let path = url.path_segments(true)
+    let text = url_text(url)
+    let out: std.Map<str, RefAttr> = Map.new()
+    if path.len() < 2 { fail bad_ref_url("URL '$text' is invalid") }
+    if path.len() > 2 {
+        let rest: Vec<str> = []
+        for i in 2..path.len() { rest.push(path[i].clone()) }
+        let what = if path.len() == 3 && is_commit(path[2]) { "rev" } else { "ref" }
+        out.insert(what.clone(), .Text { s: nix_util.strings.concat_sep("/", rest) })
+    }
+    let names = url.query.keys()
+    names.sort()
+    for name in names {
+        match name {
+            "rev" => if out.contains("rev") { fail bad_ref_url("URL '$text' contains multiple commit hashes") }
+            "ref" => if out.contains("ref") { fail bad_ref_url("URL '$text' contains multiple branch/tag names") }
+            "host" | "narHash" => {}
+            _ => fail bad_ref_url("URL '$text' contains unknown parameter '$name'")
+        }
+        out.insert(name.clone(), .Text { s: url.query.lookup(name) ?? "" })
+    }
+    out.insert("type", .Text { s: url.scheme.clone() })
+    out.insert("owner", .Text { s: path[0].clone() })
+    out.insert("repo", .Text { s: path[1].clone() })
+    check_forge_ref(out)?
+    check_ref(out)?
+    out
+}
+
+priv fn hg_ref(url: nix_util.url.ParsedURL, transport: str, mut warnings: Vec<str>) -> std.Map<str, RefAttr> fails { BadRef } {
+    let u = url.clone()
+    u.scheme = transport.clone()
+    let out: std.Map<str, RefAttr> = Map.new()
+    out.insert("type", .Text { s: "hg" })
+    for name in ["rev", "ref"] {
+        if url.query.lookup(name) is .Some(s) { out.insert(name.clone(), .Text { s: s }) }
+        drop_param(mut u, name)
+    }
+    out.insert("url", .Text { s: url_text(u) })
+    check_hg_ref(out, mut warnings)?
+    out
+}
+
+/// A name that the registry has to resolve.
+priv fn indirect_ref(url: nix_util.url.ParsedURL) -> std.Map<str, RefAttr> fails { BadRef } {
+    let path = url.path_segments(true)
+    let text = url_text(url)
+    let n = path.len()
+    if n == 0 || n > 3 { fail bad_ref_url("GitHub URL '$text' is invalid") }
+    let out: std.Map<str, RefAttr> = Map.new()
+    if n == 2 && !is_commit(path[1]) {
+        if !is_legal_ref(path[1]) { fail bad_ref_url("in flake URL '$text', '${path[1]}' is not a commit hash or branch/tag name") }
+        out.insert("ref", .Text { s: path[1].clone() })
+    }
+    if n == 3 {
+        if !is_legal_ref(path[1]) { fail bad_ref_url("in flake URL '$text', '${path[1]}' is not a branch/tag name") }
+        if !is_commit(path[2]) { fail bad_ref_url("in flake URL '$text', '${path[2]}' is not a commit hash") }
+        out.insert("ref", .Text { s: path[1].clone() })
+    }
+    if n > 1 && is_commit(path[n - 1]) { out.insert("rev", .Text { s: ref_commit(path[n - 1])? }) }
+    if !is_flake_id(path[0]) { fail bad_ref_url("'${path[0]}' is not a valid flake ID") }
+    out.insert("type", .Text { s: "indirect" })
+    out.insert("id", .Text { s: path[0].clone() })
+    out
+}
+
+priv fn path_ref(url: nix_util.url.ParsedURL) -> std.Map<str, RefAttr> fails { BadRef } {
+    let text = url_text(url)
+    if url.authority is .Some(a) {
+        if !a.host.is_empty() { fail bad_ref("path URL '$text' should not have an authority ('${a.to_str()}')") }
+    }
+    let out: std.Map<str, RefAttr> = Map.new()
+    let path = nix_util.url.url_path_to_path(url.path) catch { e => fail bad_ref_url(e.message(text)) }
+    out.insert("type", .Text { s: "path" })
+    out.insert("path", .Text { s: path })
+    let names = url.query.keys()
+    names.sort()
+    for name in names {
+        let s = url.query.lookup(name) ?? ""
+        if name == "rev" || name == "narHash" {
+            out.insert(name.clone(), .Text { s: s })
+        } else if name == "revCount" || name == "lastModified" {
+            let .Some(n) = ref_number(s) else { fail bad_ref("path URL '$text' has invalid parameter '$name'") }
+            out.insert(name.clone(), .Number { n: n })
+        } else {
+            fail bad_ref("path URL '$text' has unsupported parameter '$name'")
+        }
+    }
+    out
+}
+
+// ---- from attributes ----
+
+priv const FORGE_ATTRS: [str; 8] = ["owner", "repo", "ref", "rev", "narHash", "lastModified", "host", "treeHash"]
+priv const INDIRECT_ATTRS: [str; 4] = ["id", "ref", "rev", "narHash"]
+priv const PATH_ATTRS: [str; 5] = ["path", "rev", "revCount", "lastModified", "narHash"]
+priv const HG_ATTRS: [str; 6] = ["url", "ref", "rev", "revCount", "narHash", "name"]
+priv const WEB_ATTRS: [str; 7] = ["url", "narHash", "name", "unpack", "rev", "revCount", "lastModified"]
+priv const GIT_ATTRS: [str; 18] = [
+    "url", "ref", "rev", "shallow", "submodules", "lfs", "exportIgnore", "lastModified", "revCount", "narHash", "allRefs",
+    "name", "dirtyRev", "dirtyShortRev", "verifyCommit", "keytype", "publicKey", "publicKeys",
+]
+
+/// Checks attributes like `Input::fromAttrs`. Fixes the URL of a Git repository.
+priv fn check_ref_attrs(mut attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) fails { BadRef } {
+    let .Some(kind) = ref_text(attrs, "type")? else {
+        fail bad_ref("'type' attribute to specify input scheme is required but not provided")
+    }
+    for name in ref_names(attrs) {
+        let known = name == "type" || name == "__final" || match kind {
+            "github" | "gitlab" | "sourcehut" => is_one_of(FORGE_ATTRS, name)
+            "indirect" => is_one_of(INDIRECT_ATTRS, name)
+            "path" => is_one_of(PATH_ATTRS, name)
+            "git" => is_one_of(GIT_ATTRS, name)
+            "hg" => is_one_of(HG_ATTRS, name)
+            "file" | "tarball" => is_one_of(WEB_ATTRS, name)
+            _ => true
+        }
+        if !known { fail bad_ref("input attribute '$name' not supported by scheme '$kind'") }
+    }
+    match kind {
+        "github" | "gitlab" | "sourcehut" => check_forge_ref(attrs)?
+        "indirect" => {
+            let id = need_ref_text(attrs, "id")?
+            if !is_flake_id(id) { fail bad_ref_url("'$id' is not a valid flake ID") }
+        }
+        "path" => { let _ = need_ref_text(attrs, "path")? }
+        "git" => check_git_ref(mut attrs, mut warnings)?
+        "hg" => check_hg_ref(attrs, mut warnings)?
+        _ => {}
+    }
+    check_ref(attrs)?
+}
+
+priv fn is_one_of(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// What every scheme wants.
+priv fn check_ref(attrs: std.Map<str, RefAttr>) fails { BadRef } {
+    let _ = ref_text(attrs, "ref")?
+    check_ref_number(attrs, "revCount")?
+    check_ref_number(attrs, "lastModified")?
+}
+
+priv fn check_forge_ref(attrs: std.Map<str, RefAttr>) fails { BadRef } {
+    let _ = need_ref_text(attrs, "owner")?
+    let _ = need_ref_text(attrs, "repo")?
+    let branch = ref_text(attrs, "ref")?
+    let commit = ref_text(attrs, "rev")?
+    if branch is .Some(b) {
+        if commit is .Some(c) {
+            fail bad_ref_url("input ${ref_json(attrs)} contains both a commit hash ('$c') and a branch/tag name ('$b')")
+        }
+    }
+    if commit is .Some(c) { let _ = ref_commit(c)? }
+    if branch is .Some(b) {
+        if !is_legal_ref(b) { fail bad_ref_url("input ${ref_json(attrs)} contains an invalid branch/tag name") }
+    }
+    if ref_text(attrs, "host")? is .Some(h) {
+        for c in bytes_of(h) {
+            if !is_letter(c) && !is_digit(c) && c != '.' && c != '-' {
+                fail bad_ref_url("input ${ref_json(attrs)} contains an invalid instance host")
+            }
+        }
+    }
+}
+
+priv fn check_git_ref(mut attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) fails { BadRef } {
+    for name in ["verifyCommit", "keytype", "publicKey", "publicKeys"] {
+        if attrs.contains(name) {
+            fail bad_ref(feature_problem("verified-fetches"))
+        }
+    }
+    if ref_text(attrs, "ref")? is .Some(b) {
+        if !is_legal_ref(b) { fail bad_ref_url("invalid Git branch/tag name '$b'") }
+    }
+    let url = need_ref_text(attrs, "url")?
+    let fixed = nix_util.url.fix_git_url(url) catch { e => fail bad_ref_url(e.message(url)) }
+    warn_git_url(mut warnings, url)
+    attrs.insert("url", .Text { s: url_text(fixed) })
+    for name in ["shallow", "submodules", "allRefs"] { let _ = ref_flag(attrs, name)? }
+}
+
+priv fn check_hg_ref(attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) fails { BadRef } {
+    let url = need_ref_text(attrs, "url")?
+    let _ = nix_util.url.parse_url(url, false) catch { e => fail bad_ref_url(e.message(url)) }
+    warn_url(mut warnings, url)
+    if ref_text(attrs, "ref")? is .Some(b) {
+        if !is_plain_ref(b) { fail bad_ref_url("invalid Mercurial branch/tag name '$b'") }
+    }
+}
+
+// ---- to text ----
+
+/// `builtins.flakeRefToString`
+priv fn flake_ref_text(move attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) -> str fails { BadRef } {
+    let all = attrs.clone()
+    let input: std.Map<str, RefAttr> = Map.new()
+    for name in attrs.keys() { if name != "dir" { if attrs.lookup(name) is .Some(a) { input.insert(name.clone(), a) } } }
+    check_ref_attrs(mut input, mut warnings)?
+    let dir = ref_text(all, "dir")? ?? ""
+    let url = ref_to_url(input, mut warnings)?
+    if !dir.is_empty() && !url.query.contains("dir") { url.query.insert("dir", dir) }
+    url_text(url)
+}
+
+/// `Input::toURL` for attributes that passed `check_ref_attrs`.
+priv fn ref_to_url(attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) -> nix_util.url.ParsedURL fails { BadRef } {
+    let kind = need_ref_text(attrs, "type")?
+    match kind {
+        "github" | "gitlab" | "sourcehut" | "indirect" => {
+            let path: Vec<str> = []
+            for name in (if kind == "indirect" { ["id", ""] } else { ["owner", "repo"] }) {
+                if !name.is_empty() { path.push(need_ref_text(attrs, name)?) }
+            }
+            if ref_text(attrs, "ref")? is .Some(b) { path.push(b) }
+            if ref_text(attrs, "rev")? is .Some(c) { path.push(ref_commit(c)?) }
+            let scheme = if kind == "indirect" { "flake" } else { kind.clone() }
+            let url = nix_util.url.ParsedURL { scheme: scheme, authority: .None, path: path, query: Map.new(), fragment: "" }
+            if kind != "indirect" {
+                add_nar_hash(mut url, attrs)?
+                if ref_text(attrs, "host")? is .Some(h) { url.query.insert("host", h) }
+            }
+            url
+        }
+        "path" => {
+            let path = nix_util.url.path_to_url_path(need_ref_text(attrs, "path")?)
+            let url = nix_util.url.ParsedURL { scheme: "path", authority: .None, path: path, query: Map.new(), fragment: "" }
+            for name in ref_names(attrs) {
+                if name == "path" || name == "type" || name == "__final" { continue }
+                match attrs.lookup(name) {
+                    .Some(.Text { s }) => url.query.insert(name.clone(), s)
+                    .Some(.Number { n }) => url.query.insert(name.clone(), "$n")
+                    .Some(.Flag { b }) => url.query.insert(name.clone(), if b { "1" } else { "0" })
+                    .None => {}
+                }
+            }
+            url
+        }
+        "git" | "hg" => {
+            let url = parse_ref_url(attrs, mut warnings)?
+            if kind == "hg" { url.scheme = "hg+${url.scheme}" } else if url.scheme != "git" { url.scheme = "git+${url.scheme}" }
+            if ref_text(attrs, "rev")? is .Some(c) { url.query.insert("rev", ref_commit(c)?) }
+            if ref_text(attrs, "ref")? is .Some(b) { url.query.insert("ref", b) }
+            if kind == "git" {
+                for name in ["shallow", "lfs", "submodules", "exportIgnore"] {
+                    if ref_flag(attrs, name)? { url.query.insert(name.clone(), "1") }
+                }
+            }
+            url
+        }
+        "file" | "tarball" => {
+            let url = parse_ref_url(attrs, mut warnings)?
+            add_nar_hash(mut url, attrs)?
+            url
+        }
+        _ => fail bad_ref("cannot show unsupported input '${ref_json(attrs)}'")
+    }
+}
+
+priv fn parse_ref_url(attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) -> nix_util.url.ParsedURL fails { BadRef } {
+    let text = need_ref_text(attrs, "url")?
+    let url = nix_util.url.parse_url(text, false) catch { e => fail bad_ref_url(e.message(text)) }
+    warn_url(mut warnings, text)
+    url
+}
+
+priv fn add_nar_hash(mut url: nix_util.url.ParsedURL, attrs: std.Map<str, RefAttr>) fails { BadRef } {
+    let .Some(s) = ref_text(attrs, "narHash")? else { return }
+    if s.is_empty() {
+        url.query.insert("narHash", "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        return
+    }
+    let h = nix_util.hash.parse_sri(s) catch { _ => fail bad_ref(nix_util.hash.sri_problem(s)) }
+    if h.algo != .SHA256 { fail bad_ref("narHash must use SHA-256") }
+    url.query.insert("narHash", h.to_str(.SRI, true))
+}
+
+// ---- the builtins ----
+
+priv fn parse_flake_ref_prim(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let s = want_plain_string(mut vm, a, pos)?
+    let warnings: Vec<str> = []
+    let parsed: Result<std.Map<str, RefAttr>, BadRef> = try {
+        .Ok(parse_flake_ref(vm.text_str(s), mut warnings)?)
+    } catch { e => .Err(e) }
+    for w in warnings { log_line(mut vm, "warning: $w") }
+    let attrs = match parsed {
+        .Ok(x) => x
+        .Err(e) => fail vm.err(.Other, e.text, pos)
+    }
+    let made: Vec<(u64, u64)> = []
+    for name in ref_names(attrs) {
+        let sym = vm.intern(name)
+        let w = match attrs.lookup(name) {
+            .Some(.Text { s: t }) => vm.str_of(t, 0)
+            .Some(.Number { n }) => vm.int(n.to_i64())
+            .Some(.Flag { b }) => from_bool(b)
+            .None => NULL
+        }
+        made.push((sym.to_u64() << 32, w))
+    }
+    vm.make_attrs(mut made)
+}
+
+priv fn flake_ref_to_string(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let set = want_attrs(mut vm, a, pos)?
+    let attrs: std.Map<str, RefAttr> = Map.new()
+    for i in 0..attrs_len(set) {
+        let v = force(mut vm, idx(set) + 1 + i)?
+        let name = vm.name_str(vm.key_sym(set, i))
+        if is_int(v) {
+            let n = vm.as_int(v)
+            if n < 0 { fail vm.err(.Other, "negative value given for flake ref attr $name: $n", pos) }
+            attrs.insert(name, .Number { n: n.to_u64() })
+        } else if v == TRUE || v == FALSE {
+            attrs.insert(name, .Flag { b: v == TRUE })
+        } else if tag(v) == T_STR {
+            attrs.insert(name, .Text { s: vm.text_str(v) })
+        } else {
+            let what = show_type(vm, v)
+            let kinds = "integers, Booleans, and strings"
+            fail vm.err(.Other, "flake reference attribute sets may only contain $kinds, but attribute '$name' is $what", pos)
+        }
+    }
+    let warnings: Vec<str> = []
+    let text: Result<str, BadRef> = try { .Ok(flake_ref_text(attrs, mut warnings)?) } catch { e => .Err(e) }
+    for w in warnings { log_line(mut vm, "warning: $w") }
+    match text {
+        .Ok(s) => vm.str_of(s, 0)
+        .Err(e) => fail vm.err(.Other, e.text, pos)
+    }
+}
+
+// ---- fetching ----
+
+/// `fetchTree` and `fetchGit`, up to the point where Nix would download something.
+priv fn fetch_tree(mut vm: Vm, a: u64, is_git: bool, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let who = if is_git { "fetchGit" } else { "fetchTree" }
+    let v = force_word(mut vm, a)?
+    let warnings: Vec<str> = []
+    let input: Result<str, BadRef> = .Ok("")
+    if tag(v) == T_ATTRS {
+        let attrs = fetch_attrs(mut vm, v, who, mut warnings, pos)?
+        input = try { .Ok(checked_ref(attrs, mut warnings)?) } catch { e => .Err(e) }
+    } else {
+        let s = coerce(mut vm, v, false, false, pos)?
+        let text = vm.text_str(s)
+        input = try { .Ok(if is_git { fixed_git_url(text, mut warnings)? } else { ref_from_text(text, mut warnings)? }) } catch { e => .Err(e) }
+    }
+    fail fetch_failed(mut vm, who, input, warnings, pos)
+}
+
+/// The attributes of `fetchTree` and `fetchGit`.
+priv fn fetch_attrs(mut vm: Vm, set: u64, who: str, mut warnings: Vec<str>, pos: u32) -> std.Map<str, RefAttr> needs { std.sys.Fs } fails { Fail } {
+    let attrs: std.Map<str, RefAttr> = Map.new()
+    let is_git = who == "fetchGit"
+    let type_name = vm.intern("type")
+    let cell = vm.find(set, type_name)
+    if is_git {
+        if cell != 0 { fail vm.err(.Other, "unexpected argument 'type'", pos) }
+        attrs.insert("type", .Text { s: "git" })
+    } else {
+        if cell == 0 { fail vm.err(.Other, "argument 'type' is missing in call to '$who'", pos) }
+        let s = want_plain_string(mut vm, vm.share(cell), pos)?
+        attrs.insert("type", .Text { s: vm.text_str(s) })
+    }
+    for i in 0..attrs_len(set) {
+        let sym = vm.key_sym(set, i)
+        if sym == type_name { continue }
+        let name = vm.name_str(sym)
+        let v = force(mut vm, idx(set) + 1 + i)?
+        if tag(v) == T_STR || tag(v) == T_PATH {
+            let s = coerce(mut vm, v, false, false, pos)?
+            let text = vm.text_str(s)
+            if is_git && name == "url" {
+                text = fixed_git_url(text, mut warnings) catch { e => fail vm.err(.Other, e.text, pos) }
+            }
+            attrs.insert(name, .Text { s: text })
+        } else if v == TRUE || v == FALSE {
+            attrs.insert(name, .Flag { b: v == TRUE })
+        } else if is_int(v) {
+            let n = vm.as_int(v)
+            if n < 0 { fail vm.err(.Other, "negative value given for '$who' argument '$name': $n", pos) }
+            attrs.insert(name, .Number { n: n.to_u64() })
+        } else if name == "publicKeys" {
+            need_feature(mut vm, "verified-fetches", pos)?
+        } else {
+            let what = show_type(vm, v)
+            fail vm.err(.Type, "argument '$name' to '$who' is $what while a string, Boolean or integer is expected", pos)
+        }
+    }
+    if is_git && !attrs.contains("exportIgnore") {
+        let has_submodules = ref_flag(attrs, "submodules") catch { e => fail vm.err(.Other, e.text, pos) }
+        if !has_submodules { attrs.insert("exportIgnore", .Flag { b: true }) }
+    }
+    if !is_git && !attrs.contains("shallow") {
+        if attrs.lookup("type") is .Some(.Text { s }) { if s == "git" { attrs.insert("shallow", .Flag { b: true }) } }
+    }
+    if !is_git && attrs.contains("name") {
+        fail vm.err(.Other, "argument 'name' isn’t supported in call to '$who'", pos)
+    }
+    attrs
+}
+
+/// The URL of a Git repository, which can be a path or have the form `host:path`.
+priv fn fixed_git_url(text: str, mut warnings: Vec<str>) -> str fails { BadRef } {
+    let url = nix_util.url.fix_git_url(text) catch { e => fail bad_ref(e.message(text)) }
+    warn_git_url(mut warnings, text)
+    url_text(url)
+}
+
+priv fn warn_git_url(mut warnings: Vec<str>, url: str) {
+    if nix_util.url.scp_warning(url) is .Some(w) { warnings.push(w) } else if url.contains("://") { warn_url(mut warnings, url) }
+}
+
+/// What the attributes mean, as a URL.
+priv fn checked_ref(move attrs: std.Map<str, RefAttr>, mut warnings: Vec<str>) -> str fails { BadRef } {
+    check_ref_attrs(mut attrs, mut warnings)?
+    url_text(ref_to_url(attrs, mut warnings)?)
+}
+
+/// `Input::fromURL` for text that has to be a whole URL.
+priv fn ref_from_text(text: str, mut warnings: Vec<str>) -> str fails { BadRef } {
+    let url = nix_util.url.parse_url(text, false) catch { e => fail bad_ref(e.message(text)) }
+    warn_url(mut warnings, text)
+    let attrs = ref_from_url(url, mut warnings)?
+    url_text(ref_to_url(attrs, mut warnings)?)
+}
+
+/// `fetchMercurial`, up to the download.
+priv fn fetch_mercurial(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, a)?
+    let url = ""
+    let rev = ""
+    if tag(v) == T_ATTRS {
+        for i in 0..attrs_len(v) {
+            let name = vm.name_str(vm.key_sym(v, i))
+            let at = vm.words[vm.keys(v) + i].to_u32()
+            let x = vm.share(idx(v) + 1 + i)
+            match name {
+                "url" => {
+                    let u = force_word(mut vm, x)?
+                    let s = coerce(mut vm, u, false, false, at)?
+                    url = vm.text_str(s)
+                }
+                "rev" => {
+                    let s = want_plain_string(mut vm, x, at)?
+                    rev = vm.text_str(s)
+                }
+                "name" => { let _ = want_plain_string(mut vm, x, at)? }
+                _ => fail vm.err(.Other, "unsupported argument '$name' to 'fetchMercurial'", at)
+            }
+        }
+        if url.is_empty() { fail vm.err(.Other, "'url' argument required", pos) }
+    } else {
+        let s = coerce(mut vm, v, false, false, pos)?
+        url = vm.text_str(s)
+    }
+    if !url.contains("://") { url = "file://$url" }
+    let attrs: std.Map<str, RefAttr> = Map.new()
+    attrs.insert("type", .Text { s: "hg" })
+    attrs.insert("url", .Text { s: url })
+    // Unlike with `fetchGit`, `rev` can also be a branch or a tag.
+    if !rev.is_empty() { attrs.insert(if is_commit(rev) { "rev" } else { "ref" }, .Text { s: rev }) }
+    let warnings: Vec<str> = []
+    let text: Result<str, BadRef> = try { .Ok(checked_ref(attrs, mut warnings)?) } catch { e => .Err(e) }
+    fail fetch_failed(mut vm, "fetchMercurial", text, warnings, pos)
+}
+
+/// `what` is the URL that Nix would download, or what is wrong with the arguments.
+@cold
+priv fn fetch_failed(mut vm: Vm, who: str, what: Result<str, BadRef>, warnings: Vec<str>, pos: u32) -> Fail {
+    for w in warnings { log_line(mut vm, "warning: $w") }
+    match what {
+        .Ok(url) => vm.err(.Other, "'$who' needs to download '$url', which is not supported yet", pos)
+        .Err(e) => vm.err(.Other, e.text.clone(), pos)
+    }
+}

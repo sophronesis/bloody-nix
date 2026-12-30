@@ -1,0 +1,307 @@
+namespace nix_expr.vm
+
+// Builtins on strings, versions, hashes and string contexts.
+
+@inline(always)
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline(always)
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// `substring start length string`: a negative length means the rest of the string.
+priv fn substring(mut vm: Vm, a: u64, b: u64, c: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let start = want_int(mut vm, a, pos)?
+    if start < 0 { fail vm.err(.Other, "negative start position in 'substring'", pos) }
+    let want = want_int(mut vm, b, pos)?
+    let v = force_word(mut vm, c)?
+    let s = coerce(mut vm, v, false, true, pos)?
+    let ctx = vm.context(s)
+    let len = vm.text_len(s)
+    let from = start.to_u64()
+    if from >= len || want == 0 { return if ctx == 0 { vm.empty_str } else { vm.str_at(0, 0, ctx) } }
+    let n = len - from
+    if want > 0 && want.to_u64() < n { n = want.to_u64() }
+    if n == len { return s }
+    vm.str_at(vm.text_off(s) + from, n, ctx)
+}
+
+/// `concatStringsSep separator list`
+priv fn concat_strings_sep(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let sep = want_string(mut vm, a, pos)?
+    let l = want_list(mut vm, b, pos)?
+    let ctx = vm.context(sep)
+    if mid(l) == 0 { return if ctx == 0 { vm.empty_str } else { vm.str_at(0, 0, ctx) } }
+    let base = vm.stack.len()
+    for i in 0..mid(l) {
+        if i > 0 && vm.text_len(sep) > 0 { vm.stack.push(sep) }
+        let x = force(mut vm, idx(l) + i)?
+        let s = coerce(mut vm, x, false, true, pos)?
+        vm.stack.push(s)
+    }
+    let s = join_stack(mut vm, base)
+    if ctx == 0 || vm.context(s) == ctx { return s }
+    let all = merge_context(mut vm, vm.context(s), ctx)
+    vm.str_at(vm.text_off(s), vm.text_len(s), all)
+}
+
+/// `replaceStrings from to string`
+priv fn replace_strings(mut vm: Vm, a: u64, b: u64, c: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let from = want_list(mut vm, a, pos)?
+    let to = want_list(mut vm, b, pos)?
+    let n = mid(from)
+    if n != mid(to) {
+        fail vm.err(.Other, "'from' and 'to' arguments passed to builtins.replaceStrings have different lengths", pos)
+    }
+    let olds: Vec<u64> = Vec.with_capacity<u64>(n)
+    // Which bytes something to replace starts with.
+    let starts: [bool; 256] = [false; 256]
+    let anywhere = false
+    for i in 0..n {
+        let s = want_string(mut vm, vm.share(idx(from) + i), pos)?
+        olds.push(s)
+        if vm.text_len(s) == 0 { anywhere = true } else { starts[vm.bytes[vm.text_off(s)]] = true }
+    }
+    let news: Vec<u64> = Vec.filled<u64>(n, HOLE)
+    let s = want_string(mut vm, c, pos)?
+    let ctx = vm.context(s)
+    let off = vm.text_off(s)
+    let len = vm.text_len(s)
+    let out: Vec<u8> = []
+    let changed = false
+    let kept: u64 = 0
+    let at: u64 = 0
+    // One step past the end, where an empty string can still be replaced.
+    while at <= len {
+        if !anywhere {
+            while at < len && !starts[vm.bytes[off + at]] { at += 1 }
+            if at == len { break }
+        }
+        let which = n
+        for i in 0..n {
+            let size = vm.text_len(olds[i])
+            if size <= len - at && std.bytes.eq(vm.bytes.view_of()[off + at..off + at + size], vm.text(olds[i])) {
+                which = i
+                break
+            }
+        }
+        if which == n {
+            at += 1
+            continue
+        }
+        if news[which] == HOLE {
+            let w = want_string(mut vm, vm.share(idx(to) + which), pos)?
+            ctx = merge_context(mut vm, ctx, vm.context(w))
+            news[which] = w
+        }
+        changed = true
+        out.push_bytes(vm.bytes.view_of()[off + kept..off + at])
+        out.push_bytes(vm.text(news[which]))
+        let size = vm.text_len(olds[which])
+        if size == 0 {
+            // The byte after it stays, and nothing else is looked for in front of it.
+            if at < len { out.push(vm.bytes[off + at]) }
+            size = 1
+        }
+        at += size
+        kept = at
+    }
+    if !changed { return s }
+    if kept < len { out.push_bytes(vm.bytes.view_of()[off + kept..off + len]) }
+    vm.str_of(out, ctx)
+}
+
+// ---- versions ----
+
+/// The part of a version that starts at `at`: a number or a word, empty at the end.
+priv fn next_component(s: [u8], at: u64) -> (u64, u64) {
+    let i = at
+    while i < s.len() && (s[i] == '.' || s[i] == '-') { i += 1 }
+    let from = i
+    if i < s.len() && is_digit(s[i]) {
+        while i < s.len() && is_digit(s[i]) { i += 1 }
+    } else {
+        while i < s.len() && !is_digit(s[i]) && s[i] != '.' && s[i] != '-' { i += 1 }
+    }
+    (from, i)
+}
+
+/// A part of a version as a number that fits in 32 bits, or -1.
+priv fn component_number(s: [u8]) -> i64 {
+    if s.len() == 0 { return -1 }
+    let x: i64 = 0
+    for c in s {
+        if !is_digit(c) { return -1 }
+        x = x * 10 + (c - '0').to_i64()
+        if x > 2147483647 { return -1 }
+    }
+    x
+}
+
+priv fn component_less(a: [u8], b: [u8]) -> bool {
+    let x = component_number(a)
+    let y = component_number(b)
+    if x >= 0 && y >= 0 { return x < y }
+    if a.len() == 0 && y >= 0 { return true }
+    let a_pre = std.bytes.eq(a, b"pre")
+    let b_pre = std.bytes.eq(b, b"pre")
+    if a_pre && !b_pre { return true }
+    if b_pre { return false }
+    // `2.3a` is before `2.3.1`.
+    if y >= 0 { return true }
+    if x >= 0 { return false }
+    std.bytes.cmp(a, b) is .Less
+}
+
+/// -1, 0 or 1
+priv fn compare_versions(a: [u8], b: [u8]) -> i64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        let (x, x_end) = next_component(a, i)
+        let (y, y_end) = next_component(b, j)
+        if component_less(a[x..x_end], b[y..y_end]) { return -1 }
+        if component_less(b[y..y_end], a[x..x_end]) { return 1 }
+        i = x_end
+        j = y_end
+    }
+    0
+}
+
+// ---- contexts ----
+
+/// `unsafeDiscardOutputDependency`: derivations with all they need become plain paths.
+priv fn discard_output_dependency(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, a)?
+    let s = coerce(mut vm, v, false, true, pos)?
+    let ctx = vm.context(s)
+    if ctx == 0 { return s }
+    let out: u64 = 0
+    for i in 1..vm.words[ctx] + 1 {
+        let e = vm.words[ctx + i].to_u32()
+        if vm.name(e)[0] == '=' { e = vm.unmarked(e) }
+        out = vm.add_context(out, e)
+    }
+    vm.str_at(vm.text_off(s), vm.text_len(s), out)
+}
+
+/// `addDrvOutputDependencies`: the opposite, for a string with one element of context.
+priv fn add_output_dependencies(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, a)?
+    let s = coerce(mut vm, v, false, true, pos)?
+    let ctx = vm.context(s)
+    let n = if ctx == 0 { 0 } else { vm.words[ctx] }
+    if n != 1 {
+        let text = vm.text_str(s)
+        fail vm.err(.Other, "context of string '$text' must have exactly one element, but has $n", pos)
+    }
+    let e = vm.words[ctx + 1].to_u32()
+    if vm.name(e)[0] == '=' { return s }
+    let name = vm.name_str(e)
+    if name.starts_with("!") {
+        let end = std.bytes.find_byte(name, 1, name.len(), '!')
+        let out = std.text.from_utf8_lossy(bytes_of(name)[1..end])
+        fail vm.err(
+            .Other,
+            "`addDrvOutputDependencies` can only act on derivations, not on a derivation output such as '$out'",
+            pos,
+        )
+    }
+    if !name.ends_with(".drv") { fail vm.err(.Other, "path '$name' is not a derivation", pos) }
+    let sym = vm.intern("=$name")
+    let one = vm.one_context(sym)
+    vm.str_at(vm.text_off(s), vm.text_len(s), one)
+}
+
+/// `getContext string`
+priv fn get_context(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let s = want_string(mut vm, a, pos)?
+    let ctx = vm.context(s)
+    if ctx == 0 { return EMPTY_ATTRS }
+    // (path, output), where the output is 0 for the path itself and 1 for all of them.
+    let parts: Vec<(u32, u32)> = []
+    for i in 1..vm.words[ctx] + 1 {
+        let e = vm.words[ctx + i].to_u32()
+        let kind = vm.name(e)[0]
+        if kind == '!' {
+            parts.push(output_of(mut vm, e))
+        } else if kind == '=' {
+            parts.push((vm.unmarked(e), 1))
+        } else {
+            parts.push((e, 0))
+        }
+    }
+    let paths: Vec<u32> = []
+    for p in parts { if !paths.contains(p.0) { paths.push(p.0) } }
+    let out: Vec<(u64, u64)> = []
+    for p in paths {
+        let info: Vec<(u64, u64)> = []
+        let outputs: Vec<u32> = []
+        for q in parts {
+            if q.0 != p { continue }
+            if q.1 == 0 {
+                info.push((vm.s.path.to_u64() << 32, TRUE))
+            } else if q.1 == 1 {
+                let all = vm.intern("allOutputs")
+                info.push((all.to_u64() << 32, TRUE))
+            } else {
+                outputs.push(q.1)
+            }
+        }
+        if !outputs.is_empty() {
+            sort_names(vm, mut outputs)
+            let base = vm.stack.len()
+            for o in outputs {
+                let w = vm.name_word(o)
+                vm.stack.push(w)
+            }
+            let l = vm.list_from(base)
+            info.push((vm.s.outputs.to_u64() << 32, l))
+        }
+        let w = vm.make_attrs(mut info)
+        out.push((p.to_u64() << 32, w))
+    }
+    vm.make_attrs(mut out)
+}
+
+/// `appendContext string context`
+priv fn append_context(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let s = want_string(mut vm, a, pos)?
+    let set = want_attrs(mut vm, b, pos)?
+    let ctx = vm.context(s)
+    for i in 0..attrs_len(set) {
+        let at = vm.words[vm.keys(set) + i].to_u32()
+        let sym = vm.key_sym(set, i)
+        let path = vm.name_str(sym)
+        if !is_store_path(vm, path) {
+            let shown = shown_name(vm, sym)
+            fail vm.err(.Other, "context key '$shown' is not a store path", at)
+        }
+        let info = force(mut vm, idx(set) + 1 + i)?
+        if tag(info) != T_ATTRS { fail expected(mut vm, "a set", info, at) }
+        let cell = vm.find(info, vm.s.path)
+        if cell != 0 && want_bool(mut vm, vm.share(cell), at)? { ctx = vm.add_context(ctx, sym) }
+        let all = vm.intern("allOutputs")
+        cell = vm.find(info, all)
+        if cell != 0 && want_bool(mut vm, vm.share(cell), at)? {
+            if !path.ends_with(".drv") {
+                fail vm.err(.Other, "tried to add all-outputs context of $path, which is not a derivation, to a string", at)
+            }
+            let e = vm.intern("=$path")
+            ctx = vm.add_context(ctx, e)
+        }
+        cell = vm.find(info, vm.s.outputs)
+        if cell != 0 {
+            let l = want_list(mut vm, vm.share(cell), at)?
+            if mid(l) > 0 && !path.ends_with(".drv") {
+                fail vm.err(.Other, "tried to add derivation output context of $path, which is not a derivation, to a string", at)
+            }
+            for k in idx(l)..idx(l) + mid(l) {
+                let o = want_plain_string(mut vm, vm.share(k), at)?
+                let out = intern_text(mut vm, o)
+                let e = output_context(mut vm, out, path)
+                ctx = vm.add_context(ctx, e)
+            }
+        }
+    }
+    if ctx == vm.context(s) { s } else { vm.str_at(vm.text_off(s), vm.text_len(s), ctx) }
+}

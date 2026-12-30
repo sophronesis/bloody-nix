@@ -1,0 +1,134 @@
+namespace nix_expr.vm
+
+// Tests for `vm/lexer.blood`. The expected results come from Nix 2.35.6.
+
+test "vm lexer: numbers" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            ("1.5e3", "1500"),
+            (".5", "0.5"),
+            ("1.", "1"),
+            ("007", "7"),
+            ("[ 1.5.5 ]", "[ 1.5 0.5 ]"),
+            ("[ 1e3 ]", "error: undefined variable 'e3'"),
+            ("1.0e-3", "0.001"),
+            ("0.1", "0.1"),
+            ("1e+3", "error: undefined variable 'e'"),
+            ("9223372036854775807", "9223372036854775807"),
+            ("9223372036854775808", "error: invalid integer '9223372036854775808'"),
+            ("1.0e999", "error: invalid float '1.0e999'"),
+            ("[1.2.3]", "[ 1.2 0.3 ]"),
+        ]) == ""
+    }
+}
+
+test "vm lexer: strings" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#""a\n\t\r\"\\\q""#, r#""a\n\t\r\"\\q""#),
+            (r#""\${x} $${x} $ $$ $a""#, r#""\${x} $\${x} $ $$ $a""#),
+            (r#""a${"b"}c""#, r#""abc""#),
+            (r#""${"$"}{x}""#, r#""\${x}""#),
+            (
+                r#"''
+    a
+      b
+
+    c
+  ''"#,
+                r#""a\n  b\n\nc\n""#,
+            ),
+            (
+                r#"''  a
+   b''"#,
+                r#""a\n b""#,
+            ),
+            (r#"''a''${b} $${c} ''' ''$ ''\n ''\t|''"#, r#""a\${b} $\${c} '' $ \n \t|""#),
+            (
+                r#"''
+	a
+		b
+''"#,
+                r#""\ta\n\t\tb\n""#,
+            ),
+            (
+                r#"''
+  ${"x"}
+    y''"#,
+                r#""x\n  y""#,
+            ),
+            (
+                r#""a
+b""#,
+                r#""a\nb""#,
+            ),
+            ("''''", r#""""#),
+        ]) == ""
+    }
+}
+
+test "vm lexer: names, paths and URLs" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            ("let a-b' = 1; _x = 2; in [ a-b' _x ]", "[ 1 2 ]"),
+            ("let a = 5; in a -1", "4"),
+            ("let x-1 = 7; in x-1", "7"),
+            ("x:x", r#""x:x""#),
+            ("http://example.org/a?b=c&d=%20~e", r#""http://example.org/a?b=c&d=%20~e""#),
+            ("(x: x) 1", "1"),
+            ("builtins.typeOf /a/b", r#""path""#),
+            ("/a/./b/../c", "/a/c"),
+            ("./a+b", "/a+b"),
+            ("toString ./.", r#""/""#),
+            (r#"/a/${"b"}c"#, "/a/bc"),
+            ("a:b", r#""a:b""#),
+            ("1/2", "/1/2"),
+            ("1 /2", "error: attempt to call something which is not a function but an integer: 1"),
+            ("builtins.typeOf /a/b.c-d", r#""path""#),
+            ("import=1", "error: syntax error, unexpected '=', expecting end of file"),
+        ]) == ""
+    }
+}
+
+test "vm lexer: comments" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"1 # x
++ 1"#,
+                "2",
+            ),
+            ("/* a * b ** */ 2", "2"),
+            ("/**/ 3", "3"),
+            ("/* /* */ 4", "4"),
+            (
+                r#"#
+5"#,
+                "5",
+            ),
+            ("6 /* x", "error: syntax error, unexpected '*'"),
+        ]) == ""
+    }
+}
+
+test "vm lexer: what is refused" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#""abc"#, r#"error: syntax error, unexpected end of file, expecting '"'"#),
+            (
+                "''abc",
+                r#"error: syntax error, unexpected end of file, expecting indented string or '${' or end of an indented string"#,
+            ),
+            (r#"\"#, "error: syntax error, unexpected invalid token"),
+            (r#"$"#, "error: syntax error, unexpected invalid token"),
+            ("1 ^ 2", "error: syntax error, unexpected invalid token, expecting end of file"),
+            ("`", "error: syntax error, unexpected invalid token"),
+            (r#""${"#, "error: syntax error, unexpected end of file"),
+            ("/a/", "error: path has a trailing slash"),
+            ("a/b/", "error: path has a trailing slash"),
+            ("<a", "error: syntax error, unexpected '<'"),
+            ("99999999999999999999", "error: invalid integer '99999999999999999999'"),
+            (r#""a${1"#, "error: syntax error, unexpected end of file, expecting '}'"),
+        ]) == ""
+    }
+}

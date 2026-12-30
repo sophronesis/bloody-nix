@@ -1,0 +1,16 @@
+namespace nix_expr.vm
+
+// Tests for `vm/value.blood`.
+
+test "vm value: a whole value for the rest of the program" {
+    provide { std.sys.SystemFs } {
+        let vm = new()
+        let v = vm.eval_text("{ b = [ 1 \"x\" null true /p ]; a = { c = 2.5; }; }", "/")?
+        assert vm.value(v)? == .Attrs { entries: [
+            ("a", .Attrs { entries: [("c", .Float { raw: "2.5" })] }),
+            ("b", .List { items: [.Int { value: 1 }, .Str { value: "x" }, .Null, .Bool { value: true }, .Path { value: "/p" }] }),
+        ] }
+        let r: Result<nix_expr.value.Value, Fail> = try { .Ok(vm.value(vm.eval_text("[ (throw \"a\") ]", "/")?)?) } catch { e => .Err(e) }
+        assert r.is_err()
+    }
+}

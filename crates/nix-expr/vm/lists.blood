@@ -1,0 +1,318 @@
+namespace nix_expr.vm
+
+// Builtins on sets and lists that take more than a few lines.
+
+/// `removeAttrs set names`
+priv fn remove_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let set = want_attrs(mut vm, a, pos)?
+    let l = want_list(mut vm, b, pos)?
+    let n = attrs_len(set)
+    let gone: Vec<bool> = Vec.filled<bool>(n, false)
+    let left = n
+    for i in idx(l)..idx(l) + mid(l) {
+        let name = want_plain_string(mut vm, vm.share(i), pos)?
+        let sym = intern_text(mut vm, name)
+        let cell = vm.find(set, sym)
+        if cell == 0 { continue }
+        let at = cell - idx(set) - 1
+        if !gone[at] {
+            gone[at] = true
+            left -= 1
+        }
+    }
+    if left == 0 { return EMPTY_ATTRS }
+    // Without a change it is still a new set, which a message can show.
+    let from = vm.keys(set)
+    let keys = if left == n { from } else { vm.words.len() }
+    if left < n { for i in 0..n { if !gone[i] { vm.words.push(vm.words[from + i]) } } }
+    let obj = vm.words.len()
+    vm.words.push(keys << 32)
+    for i in 0..n { if !gone[i] { vm.words.push(vm.share(idx(set) + 1 + i)) } }
+    attrs(obj, left)
+}
+
+/// `listToAttrs [ { name = ..; value = ..; } .. ]`: of several entries with one name the
+/// first counts.
+priv fn list_to_attrs(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let l = want_list(mut vm, a, pos)?
+    let entries: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(mid(l))
+    for i in 0..mid(l) {
+        let e = force(mut vm, idx(l) + i)?
+        if tag(e) != T_ATTRS { fail expected(mut vm, "a set", e, pos) }
+        let cell = vm.find(e, vm.s.name)
+        if cell == 0 { fail no_attr(mut vm, e, vm.s.name, pos) }
+        let name = want_plain_string(mut vm, vm.share(cell), vm.attr_pos(e, cell))?
+        let sym = intern_text(mut vm, name)
+        entries.push(((sym.to_u64() << 32) | i, e))
+    }
+    entries.sort_by { x, y => x.0.cmp(y.0) }
+    let cells: Vec<u64> = Vec.with_capacity<u64>(entries.len())
+    let keys = vm.words.len()
+    let last: u64 = 0
+    for e in entries {
+        if e.0 >> 32 == last { continue }
+        last = e.0 >> 32
+        let cell = vm.find(e.1, vm.s.value)
+        if cell == 0 { fail no_attr(mut vm, e.1, vm.s.value, pos) }
+        cells.push(cell)
+        vm.words.push((last << 32) | vm.attr_pos(e.1, cell).to_u64())
+    }
+    if cells.is_empty() { return EMPTY_ATTRS }
+    let obj = vm.words.len()
+    vm.words.push(keys << 32)
+    for c in cells { vm.words.push(vm.share(c)) }
+    attrs(obj, cells.len())
+}
+
+/// `intersectAttrs a b`: the attributes of `b` whose names are in `a`.
+priv fn intersect_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let x = want_attrs(mut vm, a, pos)?
+    let y = want_attrs(mut vm, b, pos)?
+    let found: Vec<u64> = []
+    if attrs_len(x) < attrs_len(y) {
+        for i in 0..attrs_len(x) {
+            let cell = vm.find(y, vm.key_sym(x, i))
+            if cell != 0 { found.push(cell) }
+        }
+    } else {
+        for i in 0..attrs_len(y) { if vm.find(x, vm.key_sym(y, i)) != 0 { found.push(idx(y) + 1 + i) } }
+    }
+    if found.len() == attrs_len(y) { return y }
+    if found.is_empty() { return EMPTY_ATTRS }
+    let from = vm.keys(y)
+    let keys = vm.words.len()
+    for c in found { vm.words.push(vm.words[from + (c - idx(y) - 1)]) }
+    let obj = vm.words.len()
+    vm.words.push(keys << 32)
+    for c in found { vm.words.push(vm.share(c)) }
+    attrs(obj, found.len())
+}
+
+/// `catAttrs name sets`
+priv fn cat_attrs(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let name = want_plain_string(mut vm, a, pos)?
+    let sym = intern_text(mut vm, name)
+    let l = want_list(mut vm, b, pos)?
+    let base = vm.stack.len()
+    for i in idx(l)..idx(l) + mid(l) {
+        let set = want_attrs(mut vm, vm.share(i), pos)?
+        let cell = vm.find(set, sym)
+        if cell != 0 { vm.stack.push(vm.share(cell)) }
+    }
+    vm.list_from(base)
+}
+
+/// `functionArgs f`: for every formal argument whether it has a default.
+priv fn function_args(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let f = force_word(mut vm, a)?
+    if tag(f) == T_PRIM || tag(f) == T_PAPP { return EMPTY_ATTRS }
+    if tag(f) != T_LAM {
+        let what = show_type(vm, f)
+        fail vm.type_err("'functionArgs' requires a function", "a function", what, pos)
+    }
+    let n = vm.nodes[mid(f)]
+    if n.op != .LambdaSet { return EMPTY_ATTRS }
+    let count = vm.ex[n.a]
+    if count == 0 { return EMPTY_ATTRS }
+    let keys = vm.words.len()
+    for i in 0..count {
+        let at = n.a + 3 + i * 3
+        vm.words.push((vm.ex[at].to_u64() << 32) | vm.ex[at + 2].to_u64())
+    }
+    let obj = vm.words.len()
+    vm.words.push(keys << 32)
+    for i in 0..count { vm.words.push(from_bool(vm.ex[n.a + 4 + i * 3] != NONE)) }
+    attrs(obj, count.to_u64())
+}
+
+/// Collects values that come as `(symbol << 32 | running number, value)` into one list for
+/// every symbol: `(symbol << 32, list)`.
+priv fn group(mut vm: Vm, mut all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    all.sort_by { x, y => x.0.cmp(y.0) }
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let sym = all[i].0 >> 32
+        let start = vm.words.len()
+        while i < all.len() && all[i].0 >> 32 == sym {
+            vm.words.push(all[i].1)
+            i += 1
+        }
+        out.push((sym << 32, list(start, vm.words.len() - start)))
+    }
+    out
+}
+
+/// `zipAttrsWith f sets`: `f name values` for every name, called when it is needed.
+priv fn zip_attrs_with(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let f = want_function(mut vm, a, pos)?
+    let l = want_list(mut vm, b, pos)?
+    let all: Vec<(u64, u64)> = []
+    for i in idx(l)..idx(l) + mid(l) {
+        let set = want_attrs(mut vm, vm.share(i), pos)?
+        for k in 0..attrs_len(set) {
+            all.push(((vm.key_sym(set, k).to_u64() << 32) | all.len(), vm.share(idx(set) + 1 + k)))
+        }
+    }
+    let groups = group(mut vm, mut all)
+    for i in 0..groups.len() {
+        let name = vm.name_word((groups[i].0 >> 32).to_u32())
+        let d = vm.words.len()
+        vm.words.push(APP_CALL2)
+        vm.words.push(f)
+        vm.words.push(name)
+        vm.words.push(groups[i].1)
+        groups[i].1 = pack(T_APP, 0, d)
+    }
+    vm.make_attrs(mut groups)
+}
+
+/// `groupBy f list`
+priv fn group_by(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let f = want_function(mut vm, a, pos)?
+    let l = want_list(mut vm, b, pos)?
+    let all: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(mid(l))
+    for i in 0..mid(l) {
+        let r = apply(mut vm, f, vm.share(idx(l) + i))?
+        let name = want_plain_string(mut vm, r, pos)?
+        let sym = intern_text(mut vm, name)
+        all.push(((sym.to_u64() << 32) | i, vm.share(idx(l) + i)))
+    }
+    let groups = group(mut vm, mut all)
+    vm.make_attrs(mut groups)
+}
+
+/// `partition f list`
+priv fn partition(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let f = want_function(mut vm, a, pos)?
+    let l = want_list(mut vm, b, pos)?
+    let base = vm.stack.len()
+    let others: Vec<u64> = []
+    for i in idx(l)..idx(l) + mid(l) {
+        let _ = force(mut vm, i)?
+        let x = vm.share(i)
+        if holds(mut vm, f, x, pos)? { vm.stack.push(x) } else { others.push(x) }
+    }
+    let right = vm.list_from(base)
+    for x in others { vm.stack.push(x) }
+    let wrong = vm.list_from(base)
+    let e: Vec<(u64, u64)> = [(vm.s.right.to_u64() << 32, right), (vm.s.wrong.to_u64() << 32, wrong)]
+    vm.make_attrs(mut e)
+}
+
+/// Whether `x` goes before `y`. `f` is null for the order of `lessThan`.
+priv fn goes_before(mut vm: Vm, f: u64, x: u64, y: u64, pos: u32) -> bool needs { std.sys.Fs } fails { Fail } {
+    if f == NULL {
+        let a = force_word(mut vm, x)?
+        let b = force_word(mut vm, y)?
+        return less(mut vm, a, b, pos)?
+    }
+    let r = apply2(mut vm, f, x, y)?
+    if r == TRUE { return true }
+    if r == FALSE { return false }
+    fail expected(mut vm, "a Boolean", r, pos)
+}
+
+/// `sort f list`. The comparison can be a function that is no order, that fails or that prints
+/// something, so this has to make the same comparisons as Nix, in the same order.
+priv fn sort(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let l = want_list(mut vm, b, pos)?
+    let n = mid(l)
+    if n == 0 { return l }
+    let f = want_function(mut vm, a, pos)?
+    if tag(f) == T_PRIM && PRIMS[mid(f)].op == .LessThan { f = NULL }
+    let xs = Vec.with_capacity<u64>(n)
+    for i in idx(l)..idx(l) + n {
+        let _ = force(mut vm, i)?
+        xs.push(vm.share(i))
+    }
+    // After a failure nothing is compared any more.
+    let done: Result<(), Fail> = .Ok(())
+    nix_util.sort.peeksort(mut xs, { x, y =>
+        if done.is_err() { return false }
+        let r: Result<bool, Fail> = try { .Ok(goes_before(mut vm, f, x, y, pos)?) } catch { e => .Err(e) }
+        match r {
+            .Ok(first) => first
+            .Err(e) => {
+                done = .Err(e)
+                false
+            }
+        }
+    })
+    let _ = done?
+    let start = vm.words.len()
+    for x in xs { vm.words.push(x) }
+    list(start, n)
+}
+
+/// The keys `genericClosure` has seen. Strings, by far the most common ones, are kept by
+/// symbol, anything else sorted.
+priv struct SeenKeys {
+    names: std.Set<u32>
+    sorted: Vec<u64>
+    first: u64
+}
+
+/// Adds a key, unless an equal one is there already.
+priv fn add_key(mut vm: Vm, mut seen: SeenKeys, key: u64, pos: u32) -> bool needs { std.sys.Fs } fails { Fail } {
+    if seen.first == HOLE { seen.first = key }
+    // Keys that cannot be compared to each other are an error.
+    let _ = less(mut vm, key, seen.first, pos)?
+    if tag(key) == T_STR { return seen.names.insert(intern_text(mut vm, key)) }
+    let lo: u64 = 0
+    let hi = seen.sorted.len()
+    while lo < hi {
+        let m = (lo + hi) >> 1
+        if less(mut vm, seen.sorted[m], key, pos)? { lo = m + 1 } else { hi = m }
+    }
+    if lo < seen.sorted.len() && !less(mut vm, key, seen.sorted[lo], pos)? { return false }
+    put_at(mut seen.sorted, lo, key)
+    true
+}
+
+/// Makes `x` the element `i` of a list, where the elements from there on move up.
+priv fn put_at<T: std.Copy>(mut v: Vec<T>, i: u64, move x: T) {
+    let at = v.len()
+    v.push(move x)
+    while at > i {
+        v.swap(at, at - 1)
+        at -= 1
+    }
+}
+
+/// `genericClosure { startSet, operator }`
+priv fn generic_closure(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let set = want_attrs(mut vm, a, pos)?
+    let from = vm.find(set, vm.s.start_set)
+    if from == 0 { fail no_attr(mut vm, set, vm.s.start_set, pos) }
+    let start = want_list(mut vm, vm.share(from), pos)?
+    if mid(start) == 0 { return start }
+    let op = vm.find(set, vm.s.operator)
+    if op == 0 { fail no_attr(mut vm, set, vm.s.operator, pos) }
+    let f = want_function(mut vm, vm.share(op), pos)?
+    let work: Vec<u64> = []
+    for i in idx(start)..idx(start) + mid(start) { work.push(vm.share(i)) }
+    let seen = SeenKeys { names: std.Set.new(), sorted: [], first: HOLE }
+    let out: Vec<u64> = []
+    let next: u64 = 0
+    while next < work.len() {
+        let e = want_attrs(mut vm, work[next], pos)?
+        next += 1
+        let cell = vm.find(e, vm.s.key)
+        if cell == 0 { fail no_attr(mut vm, e, vm.s.key, pos) }
+        let key = force(mut vm, cell)?
+        if (out.len() > 0 || tag(key) == T_STR) && !add_key(mut vm, mut seen, key, pos)? { continue }
+        if seen.first == HOLE {
+            // Nothing to compare the first one with.
+            seen.first = key
+            seen.sorted.push(key)
+        }
+        out.push(e)
+        let more = apply(mut vm, f, e)?
+        if tag(more) != T_LIST { fail expected(mut vm, "a list", more, pos) }
+        for i in idx(more)..idx(more) + mid(more) { work.push(force(mut vm, i)?) }
+    }
+    let at = vm.words.len()
+    for x in out { vm.words.push(x) }
+    list(at, out.len())
+}

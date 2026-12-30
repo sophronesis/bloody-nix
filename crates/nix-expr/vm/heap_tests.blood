@@ -1,0 +1,43 @@
+namespace nix_expr.vm
+
+// Tests for `vm/heap.blood`.
+
+test "vm heap: numbers inside of a word and next to it" {
+    let vm = new()
+    let ints: Vec<i64> = [0, 1, -1, 1 << 27, -(1 << 27), 1 << 58, -(1 << 58), 1 << 59, 1 << 60, i64.MAX, i64.MIN]
+    for x in ints {
+        let w = vm.int(x)
+        assert is_int(w)
+        assert vm.as_int(w) == x
+    }
+    let floats: Vec<f64> = [0.0, 1.5, -0.1, 1.0e300]
+    for x in floats {
+        let w = vm.float(x)
+        assert !is_int(w)
+        assert vm.as_float(w) == x
+    }
+}
+
+test "vm heap: a name is one symbol" {
+    let vm = new()
+    let a = vm.intern("some name")
+    assert vm.intern("some other name") != a
+    assert vm.intern("some name") == a
+    assert vm.name_str(a) == "some name"
+    assert vm.cmp_names(a, vm.intern("some")) is .Greater
+}
+
+test "vm heap: attributes are found by symbol and listed by name" {
+    let vm = new()
+    let zz = vm.intern("zz")
+    let aa = vm.intern("aa")
+    let entries: Vec<(u64, u64)> = [(aa.to_u64() << 32, vm.int(1)), (zz.to_u64() << 32, vm.int(2))]
+    let s = vm.make_attrs(mut entries)
+    assert attrs_len(s) == 2
+    assert vm.as_int(vm.words[vm.find(s, zz)]) == 2
+    assert vm.as_int(vm.words[vm.find(s, aa)]) == 1
+    assert vm.find(s, vm.intern("bb")) == 0
+    // `zz` is the older symbol.
+    assert vm.key_sym(s, 0) == zz
+    assert vm.name_order(s) == [1, 0]
+}

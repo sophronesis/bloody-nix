@@ -1,0 +1,75 @@
+namespace nix_expr.vm
+
+// Tests for `vm/regex.blood`. The expected results come from Nix 2.35.6.
+
+test "vm regex: match" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"builtins.match "a" "a""#, "[ ]"),
+            (r#"builtins.match "a" "b""#, "null"),
+            (r#"builtins.match "a*" "aaa""#, "[ ]"),
+            (r#"builtins.match "(a*)(b?)" "aab""#, r#"[ "aa" "b" ]"#),
+            (r#"builtins.match "(a)|b" "b""#, "[ null ]"),
+            (r#"builtins.match "[[:space:]]*([^ ]+) *" " x ""#, r#"[ "x" ]"#),
+            (r#"builtins.match "[a-c]+" "abcabc""#, "[ ]"),
+            (r#"builtins.match "[^a-c]+" "xyz""#, "[ ]"),
+            (r#"builtins.match "a{2,3}" "aa""#, "[ ]"),
+            (r#"builtins.match "a{2,3}" "aaaa""#, "null"),
+            (r#"builtins.match "(a|ab)(c|bcd)(d*)" "abcd""#, r#"[ "a" "bcd" "" ]"#),
+            (r#"builtins.match "[]a]+" "]a""#, "[ ]"),
+            (r#"builtins.match "[a-]+" "a-a""#, "[ ]"),
+            (r#"builtins.match "a.c" "a\nc""#, "[ ]"),
+            (r#"builtins.match "^a$" "a""#, "[ ]"),
+            (r#"builtins.match "" """#, "[ ]"),
+            (r#"builtins.match "()" """#, r#"[ "" ]"#),
+            (r#"builtins.match "(a*)*" "aa""#, r#"[ "" ]"#),
+            (r#"builtins.match "((a)|(b))*" "ab""#, r#"[ "b" "a" "b" ]"#),
+            (r#"builtins.match "x{0}" """#, "[ ]"),
+            (r#"builtins.match "\\." ".""#, "[ ]"),
+            (r#"builtins.match "[[:alnum:]_]+" "a_1""#, "[ ]"),
+            (r#"builtins.match "[.]" ".""#, "[ ]"),
+            (r#"builtins.match "(.*)\\.nix" "a.b.nix""#, r#"[ "a.b" ]"#),
+            (r#"builtins.match "[^\n]+" "ab""#, "[ ]"),
+            (r#"builtins.match "a{,2}" "a""#, r#"error: invalid regular expression 'a{,2}'"#),
+        ]) == ""
+    }
+}
+
+test "vm regex: split" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"builtins.split "," "a,b,,c""#, r#"[ "a" [ ] "b" [ ] "" [ ] "c" ]"#),
+            (r#"builtins.split "(,)" "a,b""#, r#"[ "a" [ "," ] "b" ]"#),
+            (r#"builtins.split "(a)b" "abc""#, r#"[ "" [ "a" ] "c" ]"#),
+            (r#"builtins.split "([ac])" "abc""#, r#"[ "" [ "a" ] "b" [ "c" ] "" ]"#),
+            (r#"builtins.split "" "ab""#, r#"[ "" [ ] "a" [ ] "b" [ ] "" ]"#),
+            (r#"builtins.split "x*" "axb""#, r#"[ "" [ ] "a" [ ] "" [ ] "b" [ ] "" ]"#),
+            (r#"builtins.split "([[:upper:]]+)" " FOO ""#, r#"[ " " [ "FOO" ] " " ]"#),
+            (r#"builtins.split "(a)|(b)" "ab""#, r#"[ "" [ "a" null ] "" [ null "b" ] "" ]"#),
+            (r#"builtins.split "^a" "aa""#, r#"[ "" [ ] "a" ]"#),
+            (r#"builtins.split "$" "a""#, r#"[ "a" [ ] "" ]"#),
+            (r#"builtins.split "a" """#, r#"[ "" ]"#),
+        ]) == ""
+    }
+}
+
+test "vm regex: what is refused" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"builtins.match "(" "a""#, "error: invalid regular expression '('"),
+            (r#"builtins.match "a)" "a""#, "error: invalid regular expression 'a)'"),
+            (r#"builtins.match "[" "a""#, "error: invalid regular expression '['"),
+            (r#"builtins.match "*" "a""#, "error: invalid regular expression '*'"),
+            (r#"builtins.match "a{2" "a""#, r#"error: invalid regular expression 'a{2'"#),
+            (r#"builtins.match "a{3,2}" "a""#, r#"error: invalid regular expression 'a{3,2}'"#),
+            (r#"builtins.match "[b-a]" "a""#, "error: invalid regular expression '[b-a]'"),
+            (r#"builtins.match "\\" "a""#, r#"error: invalid regular expression '\'"#),
+            (r#"builtins.match "[[:foo:]]" "a""#, "error: invalid regular expression '[[:foo:]]'"),
+            (r#"builtins.split "(" "a""#, "error: invalid regular expression '('"),
+            (r#"builtins.match "a**" "a""#, "[ ]"),
+            (r#"builtins.match "+" "a""#, "error: invalid regular expression '+'"),
+            (r#"builtins.match 1 "a""#, "error: expected a string but found an integer: 1"),
+            (r#"builtins.match "a" 1"#, "error: expected a string but found an integer: 1"),
+        ]) == ""
+    }
+}

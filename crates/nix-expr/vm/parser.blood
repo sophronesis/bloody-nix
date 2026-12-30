@@ -1,0 +1,1212 @@
+namespace nix_expr.vm
+
+// Recursive-descent parser with precedence climbing. It follows the productions of Nix's
+// `parser.y`, including the odd ones: `or` as an argument, `let { body = ..; }`, checks
+// for duplicate attributes while parsing, and comparisons that do not chain.
+//
+// It writes nodes with names in them. Attribute sets stay `SetParts` until the scope
+// pass, because `a.b = 1; a.c = 2;` and `a = { .. }; a.c = 2;` add to an earlier set.
+
+/// One attribute, or one formal argument with `node` as its default.
+@derive(Copy)
+priv struct Entry {
+    sym: u32
+    pos: u32
+    node: u32
+    /// `PLAIN`, `INHERITED`, or which `inherit (..)` source of its set it comes from.
+    from: u32
+}
+
+priv const PLAIN: u32 = 0xffff_ffff
+/// `inherit x;`: the name is looked up outside the set.
+priv const INHERITED: u32 = 0xffff_fffe
+
+/// `${name} = value;`
+@derive(Copy)
+priv struct DynEntry {
+    name: u32
+    pos: u32
+    node: u32
+}
+
+/// The parts of an attribute set: ranges of `Parser.entries` (sorted by symbol),
+/// `Parser.dyns` and `Parser.sources`.
+@derive(Copy)
+priv struct SetParts {
+    entries: u32
+    n: u32
+    dyns: u32
+    n_dyn: u32
+    sources: u32
+    n_src: u32
+    is_rec: bool
+}
+
+priv struct Parser {
+    /// Where the lexer continues.
+    pos: u64
+    end: u64
+    tok: Token
+    tok2: Token
+    /// How many of `tok` and `tok2` are read ahead.
+    ahead: u64
+    /// End of the last token used.
+    last: u32
+    depth: u64
+    /// The last `x or`, while it can still be an argument, and where it ends.
+    cursed: u32
+    cursed_end: u32
+    /// The directory of the file, without a `/` at the end, and the home directory.
+    dir: u64
+    dir_len: u64
+    home: u64
+    home_len: u64
+
+    // Stacks for lists that are being read.
+    ids: Vec<u32>
+    ind: Vec<IndPart>
+    new_entries: Vec<Entry>
+    new_dyns: Vec<DynEntry>
+    new_sources: Vec<u32>
+    order: Vec<u64>
+    prefix: Vec<u32>
+
+    // Finished sets.
+    sets: Vec<SetParts>
+    entries: Vec<Entry>
+    dyns: Vec<DynEntry>
+    sources: Vec<u32>
+}
+
+priv fn new_parser() -> Parser {
+    let none = Token { kind: .Eof, at: 0, end: 0 }
+    Parser {
+        pos: 0, end: 0, tok: none, tok2: none, ahead: 0, last: 0, depth: 0, cursed: NONE, cursed_end: 0,
+        dir: 0, dir_len: 0, home: 0, home_len: 0,
+        ids: [], ind: [], new_entries: [], new_dyns: [], new_sources: [], order: [], prefix: [],
+        sets: [], entries: [], dyns: [], sources: [],
+    }
+}
+
+@inline(always)
+priv fn add_node(mut vm: Vm, op: Op, a: u32, b: u32, c: u32, pos: u32) -> u32 {
+    let id = vm.nodes.len().to_u32()
+    vm.nodes.push(Node { op: op, a: a, b: b, c: c })
+    vm.npos.push(pos)
+    id
+}
+
+priv fn add_const(mut vm: Vm, w: u64, pos: u32) -> u32 {
+    add_node(mut vm, .Const, w.to_u32(), (w >> 32).to_u32(), 0, pos)
+}
+
+@inline(always)
+priv fn peek(vm: Vm, mut p: Parser) -> Token {
+    if p.ahead == 0 {
+        p.tok = lex(vm.bytes, p.pos, p.end)
+        p.pos = p.tok.end.to_u64()
+        p.ahead = 1
+    }
+    p.tok
+}
+
+priv fn peek2(vm: Vm, mut p: Parser) -> Token {
+    let _ = peek(vm, mut p)
+    if p.ahead == 1 {
+        p.tok2 = lex(vm.bytes, p.pos, p.end)
+        p.pos = p.tok2.end.to_u64()
+        p.ahead = 2
+    }
+    p.tok2
+}
+
+/// The token after `peek2`, which has to come first.
+priv fn peek3(vm: Vm, p: Parser) -> Tok { lex(vm.bytes, p.pos, p.end).kind }
+
+@inline(always)
+priv fn bump(vm: Vm, mut p: Parser) -> Token {
+    let t = peek(vm, mut p)
+    p.last = t.end
+    if p.ahead == 2 { p.tok = p.tok2 }
+    p.ahead -= 1
+    t
+}
+
+@cold
+priv fn unexpected(mut vm: Vm, t: Token, expecting: str) -> Fail {
+    if is_disabled(vm, t.kind) { return disabled_feature(mut vm, "pipe-operators", t.at) }
+    let what = describe(t.kind)
+    let more = if expecting.is_empty() { "" } else { ", expecting $expecting" }
+    vm.err(.Syntax, "syntax error, unexpected $what$more", t.at)
+}
+
+priv fn is_disabled(vm: Vm, t: Tok) -> bool { (t == .PipeInto || t == .PipeFrom) && !vm.has_feature("pipe-operators") }
+
+@inline(always)
+priv fn expect(mut vm: Vm, mut p: Parser, kind: Tok, expecting: str) -> Token fails { Fail } {
+    let t = peek(vm, mut p)
+    if t.kind != kind { fail unexpected(mut vm, t, expecting) }
+    bump(vm, mut p)
+}
+
+priv fn deeper(mut vm: Vm, mut p: Parser) fails { Fail } {
+    p.depth += 1
+    if p.depth > vm.limits.source {
+        let at = peek(vm, mut p).at
+        fail vm.err(.Depth, "stack overflow (possible infinite recursion)", at)
+    }
+}
+
+/// Parses everything up to `p.end` and returns the root node.
+priv fn parse_source(mut vm: Vm, mut p: Parser) -> u32 fails { Fail } {
+    let root = parse_expr(mut vm, mut p)?
+    let t = peek(vm, mut p)
+    if t.kind != .Eof { fail unexpected(mut vm, t, "end of file") }
+    root
+}
+
+priv fn parse_expr(mut vm: Vm, mut p: Parser) -> u32 fails { Fail } {
+    deeper(mut vm, mut p)?
+    let t = peek(vm, mut p)
+    let node = match t.kind {
+        .Id => {
+            let n = peek2(vm, mut p).kind
+            if n == .Colon {
+                let _ = bump(vm, mut p)
+                let _ = bump(vm, mut p)
+                let arg = vm.intern_at(t.at.to_u64(), (t.end - t.at).to_u64())
+                let body = parse_expr(mut vm, mut p)?
+                add_node(mut vm, .Lambda, arg, body, 0, t.at)
+            } else if n == .At {
+                let _ = bump(vm, mut p)
+                let _ = bump(vm, mut p)
+                let arg = vm.intern_at(t.at.to_u64(), (t.end - t.at).to_u64())
+                parse_lambda(mut vm, mut p, t, arg)?
+            } else {
+                parse_if(mut vm, mut p)?
+            }
+        }
+        .LBrace => {
+            let formals = match peek2(vm, mut p).kind {
+                .Ellipsis => true
+                .RBrace => {
+                    let k = peek3(vm, p)
+                    k == .Colon || k == .At
+                }
+                .Id => {
+                    let k = peek3(vm, p)
+                    k == .Comma || k == .Question || k == .RBrace
+                }
+                _ => false
+            }
+            if formals { parse_lambda(mut vm, mut p, t, 0)? } else { parse_if(mut vm, mut p)? }
+        }
+        .Assert => {
+            let _ = bump(vm, mut p)
+            let cond = parse_expr(mut vm, mut p)?
+            let _ = expect(mut vm, mut p, .Semi, "';'")?
+            let body = parse_expr(mut vm, mut p)?
+            add_node(mut vm, .Assert, cond, body, 0, t.at)
+        }
+        .With => {
+            let _ = bump(vm, mut p)
+            let set = parse_expr(mut vm, mut p)?
+            let _ = expect(mut vm, mut p, .Semi, "';'")?
+            let body = parse_expr(mut vm, mut p)?
+            add_node(mut vm, .With, set, body, 0, t.at)
+        }
+        .Let => {
+            if peek2(vm, mut p).kind == .LBrace {
+                parse_if(mut vm, mut p)?
+            } else {
+                let _ = bump(vm, mut p)
+                let set = parse_bindings(mut vm, mut p, .In, true)?
+                let _ = expect(mut vm, mut p, .In, "'in'")?
+                let body = parse_expr(mut vm, mut p)?
+                if p.sets[set].n_dyn != 0 {
+                    fail vm.err(.Syntax, "dynamic attributes not allowed in let", t.at)
+                }
+                add_node(mut vm, .Let, set, body, 0, t.at)
+            }
+        }
+        _ => parse_if(mut vm, mut p)?
+    }
+    p.depth -= 1
+    node
+}
+
+/// `{ a, b ? 1, .. } @ args: body` from the brace on; `arg` is the name of an earlier `args @`.
+priv fn parse_lambda(mut vm: Vm, mut p: Parser, start: Token, arg: u32) -> u32 fails { Fail } {
+    let first = p.new_entries.len()
+    let _ = expect(mut vm, mut p, .LBrace, "'{'")?
+    let ellipsis = false
+    while true {
+        let t = peek(vm, mut p)
+        if t.kind == .RBrace {
+            let _ = bump(vm, mut p)
+            break
+        }
+        if t.kind == .Ellipsis {
+            let _ = bump(vm, mut p)
+            let _ = expect(mut vm, mut p, .RBrace, "'}'")?
+            ellipsis = true
+            break
+        }
+        if t.kind != .Id { fail unexpected(mut vm, t, "identifier or '...' or '}'") }
+        let _ = bump(vm, mut p)
+        let sym = vm.intern_at(t.at.to_u64(), (t.end - t.at).to_u64())
+        let default = NONE
+        if peek(vm, mut p).kind == .Question {
+            let _ = bump(vm, mut p)
+            default = parse_expr(mut vm, mut p)?
+        }
+        p.new_entries.push(Entry { sym: sym, pos: t.at, node: default, from: PLAIN })
+        let n = peek(vm, mut p)
+        if n.kind != .Comma && n.kind != .RBrace { fail unexpected(mut vm, n, "'}' or ','") }
+        if n.kind == .Comma { let _ = bump(vm, mut p) }
+    }
+    let name = arg
+    if arg == 0 && peek(vm, mut p).kind == .At {
+        let _ = bump(vm, mut p)
+        let t = expect(mut vm, mut p, .Id, "identifier")?
+        name = vm.intern_at(t.at.to_u64(), (t.end - t.at).to_u64())
+    }
+    let _ = expect(mut vm, mut p, .Colon, if name == 0 { "':' or '@'" } else { "':'" })?
+    let body = parse_expr(mut vm, mut p)?
+
+    // [number of formals][1 if others are allowed][name of the whole set][symbol, default, position]..
+    let at = vm.ex.len().to_u32()
+    let n = p.new_entries.len() - first
+    vm.ex.push(n.to_u32())
+    vm.ex.push(if ellipsis { 1 } else { 0 })
+    vm.ex.push(name)
+    let keys = p.order.len()
+    for i in 0..n { p.order.push((p.new_entries[first + i].sym.to_u64() << 32) | i) }
+    sort_from(mut p.order, keys)
+    let last: u32 = 0
+    let dup = NONE
+    for i in 0..n {
+        let e = p.new_entries[first + (p.order[keys + i] & LOW32)]
+        if e.sym == last && dup == NONE { dup = (first + (p.order[keys + i] & LOW32)).to_u32() }
+        last = e.sym
+        vm.ex.push(e.sym)
+        vm.ex.push(e.node)
+        vm.ex.push(e.pos)
+    }
+    if dup != NONE {
+        let e = p.new_entries[dup.to_u64()]
+        let s = shown_name(vm, e.sym)
+        fail vm.err(.Syntax, "duplicate formal function argument '$s'", e.pos)
+    }
+    if name != 0 {
+        for i in 0..n {
+            if p.new_entries[first + i].sym == name {
+                let s = shown_name(vm, name)
+                fail vm.err(.Syntax, "duplicate formal function argument '$s'", start.at)
+            }
+        }
+    }
+    p.order.truncate(keys)
+    p.new_entries.truncate(first)
+    add_node(mut vm, .LambdaSet, at, body, 0, start.at)
+}
+
+priv fn parse_if(mut vm: Vm, mut p: Parser) -> u32 fails { Fail } {
+    let t = peek(vm, mut p)
+    if t.kind == .If {
+        let _ = bump(vm, mut p)
+        let cond = parse_expr(mut vm, mut p)?
+        let _ = expect(mut vm, mut p, .Then, "'then'")?
+        let yes = parse_expr(mut vm, mut p)?
+        let _ = expect(mut vm, mut p, .Else, "'else'")?
+        let no = parse_expr(mut vm, mut p)?
+        return add_node(mut vm, .If, cond, yes, no, t.at)
+    }
+    let left = parse_op(mut vm, mut p, 0)?
+    let op = peek(vm, mut p).kind
+    if is_disabled(vm, op) { fail disabled_feature(mut vm, "pipe-operators", p.tok.at) }
+    if op == .PipeInto {
+        while peek(vm, mut p).kind == .PipeInto {
+            let o = bump(vm, mut p)
+            let f = parse_op(mut vm, mut p, 0)?
+            left = make_call(mut vm, f, left, o.at)
+        }
+    } else if op == .PipeFrom {
+        let first = p.ids.len()
+        p.ids.push(left)
+        while peek(vm, mut p).kind == .PipeFrom {
+            p.ids.push(bump(vm, mut p).at)
+            p.ids.push(parse_op(mut vm, mut p, 0)?)
+        }
+        let i = p.ids.len() - 1
+        left = p.ids[i]
+        while i > first {
+            left = make_call(mut vm, p.ids[i - 2], left, p.ids[i - 1])
+            i -= 2
+        }
+        p.ids.truncate(first)
+    }
+    left
+}
+
+/// Applies `f` to one more argument.
+priv fn make_call(mut vm: Vm, f: u32, arg: u32, pos: u32) -> u32 {
+    let n = vm.nodes[f]
+    let at = vm.ex.len().to_u32()
+    if n.op == .Call {
+        for i in 0..n.c { vm.ex.push(vm.ex[(n.b + i).to_u64()]) }
+        vm.ex.push(arg)
+        vm.nodes[f] = Node { op: .Call, a: n.a, b: at, c: n.c + 1 }
+        return f
+    }
+    vm.ex.push(arg)
+    add_node(mut vm, .Call, f, at, 1, pos)
+}
+
+priv fn source_text(vm: Vm, t: Token) -> str {
+    std.text.from_utf8_lossy(vm.bytes.view_of()[t.at.to_u64()..t.end.to_u64()])
+}
+
+@cold
+priv fn lint(mut vm: Vm, level: Lint, text: str, pos: u32) fails { Fail } {
+    if level == .Fatal { fail vm.err(.Syntax, text.clone(), pos) }
+    warn_at(mut vm, text, pos)
+}
+
+/// The binding power of a binary operator, or 0.
+@inline(always)
+priv fn binding_power(t: Tok) -> u64 {
+    match t {
+        .Arrow => 1
+        .OrOr => 2
+        .AndAnd => 3
+        .EqEq | .NotEq => 4
+        .Less | .Greater | .LessEq | .GreaterEq => 5
+        .Update => 6
+        .Plus | .Minus => 8
+        .Star | .Slash => 9
+        .Concat => 10
+        .Question => 11
+        _ => 0
+    }
+}
+
+priv const POWER_NOT: u64 = 7
+priv const POWER_NEG: u64 = 12
+
+priv fn parse_op(mut vm: Vm, mut p: Parser, min: u64) -> u32 fails { Fail } {
+    let t = peek(vm, mut p)
+    let left: u32 = 0
+    if t.kind == .Bang {
+        let _ = bump(vm, mut p)
+        deeper(mut vm, mut p)?
+        let x = parse_op(mut vm, mut p, POWER_NOT + 1)?
+        p.depth -= 1
+        left = add_node(mut vm, .Not, x, 0, 0, t.at)
+    } else if t.kind == .Minus {
+        let _ = bump(vm, mut p)
+        deeper(mut vm, mut p)?
+        let x = parse_op(mut vm, mut p, POWER_NEG + 1)?
+        p.depth -= 1
+        left = add_node(mut vm, .Neg, x, 0, 0, t.at)
+    } else {
+        left = parse_app(mut vm, mut p)?
+    }
+    while true {
+        let o = peek(vm, mut p)
+        let power = binding_power(o.kind)
+        if power == 0 || power < min { break }
+        let _ = bump(vm, mut p)
+        if o.kind == .Question {
+            let at = parse_attr_path(mut vm, mut p)?
+            left = add_node(mut vm, .HasAttr, left, at, 0, o.at)
+            continue
+        }
+        let right_assoc = o.kind == .Arrow || o.kind == .Update || o.kind == .Concat
+        deeper(mut vm, mut p)?
+        let right = parse_op(mut vm, mut p, if right_assoc { power } else { power + 1 })?
+        p.depth -= 1
+        left = binary(mut vm, o, left, right)
+        if power == 4 || power == 5 {
+            let n = peek(vm, mut p)
+            if binding_power(n.kind) == power { fail unexpected(mut vm, n, "") }
+        }
+    }
+    left
+}
+
+priv fn binary(mut vm: Vm, o: Token, a: u32, b: u32) -> u32 {
+    match o.kind {
+        .Arrow => add_node(mut vm, .Impl, a, b, 0, o.at)
+        .OrOr => add_node(mut vm, .Or, a, b, 0, o.at)
+        .AndAnd => add_node(mut vm, .And, a, b, 0, o.at)
+        .EqEq => add_node(mut vm, .Eq, a, b, 0, o.at)
+        .NotEq => add_node(mut vm, .Neq, a, b, 0, o.at)
+        .Less => add_node(mut vm, .Lt, a, b, 0, o.at)
+        .Greater => add_node(mut vm, .Lt, b, a, 0, o.at)
+        .LessEq => {
+            let lt = add_node(mut vm, .Lt, b, a, 0, o.at)
+            add_node(mut vm, .Not, lt, 0, 0, o.at)
+        }
+        .GreaterEq => {
+            let lt = add_node(mut vm, .Lt, a, b, 0, o.at)
+            add_node(mut vm, .Not, lt, 0, 0, o.at)
+        }
+        .Update => add_node(mut vm, .Update, a, b, 0, o.at)
+        .Minus => add_node(mut vm, .Sub, a, b, 0, o.at)
+        .Star => add_node(mut vm, .Mul, a, b, 0, o.at)
+        .Slash => add_node(mut vm, .Div, a, b, 0, o.at)
+        .Concat => add_node(mut vm, .Concat, a, b, 0, o.at)
+        _ => {
+            let at = vm.ex.len().to_u32()
+            vm.ex.push(a)
+            vm.ex.push(b)
+            add_node(mut vm, .Join, at, 2, 0, o.at)
+        }
+    }
+}
+
+@inline(always)
+priv fn starts_simple(t: Tok) -> bool {
+    match t {
+        .Id | .Int | .Float | .Quote | .IndOpen | .Path | .HomePath | .SearchPath | .Uri | .LParen | .Let
+        | .Rec | .LBrace | .LBracket => true
+        _ => false
+    }
+}
+
+/// Sorts the end of `xs` from `first` on.
+priv fn sort_from(mut xs: Vec<u64>, first: u64) {
+    let end = xs.len()
+    let part = xs.slice_mut(first, end)
+    std.slice.sort_u64(mut part)
+}
+
+/// Moves `p.ids[first..]` to `vm.ex`.
+priv fn commit_ids(mut vm: Vm, mut p: Parser, first: u64) -> u32 {
+    let at = vm.ex.len().to_u32()
+    for i in first..p.ids.len() { vm.ex.push(p.ids[i]) }
+    p.ids.truncate(first)
+    at
+}
+
+priv fn parse_app(mut vm: Vm, mut p: Parser) -> u32 fails { Fail } {
+    let start = peek(vm, mut p).at
+    let f = parse_select(mut vm, mut p)?
+    p.cursed = NONE
+    if !starts_simple(peek(vm, mut p).kind) { return f }
+    let first = p.ids.len()
+    while starts_simple(peek(vm, mut p).kind) {
+        let a = parse_select(mut vm, mut p)?
+        if a == p.cursed { cursed_or(mut vm, p) }
+        p.ids.push(a)
+    }
+    let n = (p.ids.len() - first).to_u32()
+    let at = commit_ids(mut vm, mut p, first)
+    add_node(mut vm, .Call, f, at, n, start)
+}
+
+priv fn parse_select(mut vm: Vm, mut p: Parser) -> u32 fails { Fail } {
+    let start = peek(vm, mut p).at
+    let x = parse_simple(mut vm, mut p)?
+    let t = peek(vm, mut p).kind
+    if t == .Dot {
+        let _ = bump(vm, mut p)
+        let path = parse_attr_path(mut vm, mut p)?
+        let default = NONE
+        if peek(vm, mut p).kind == .Or {
+            let _ = bump(vm, mut p)
+            deeper(mut vm, mut p)?
+            default = parse_select(mut vm, mut p)?
+            if default == p.cursed { cursed_or(mut vm, p) }
+            p.depth -= 1
+        }
+        if vm.ex[path] == 1 && (vm.ex[path + 1] & 1) == 0 {
+            return add_node(mut vm, .Select1, x, vm.ex[path + 1] >> 1, default, start)
+        }
+        return add_node(mut vm, .Select, x, path, default, start)
+    }
+    if t == .Or {
+        let _ = bump(vm, mut p)
+        let name = add_node(mut vm, .Name, vm.s.or_, 0, 0, start)
+        let at = vm.ex.len().to_u32()
+        vm.ex.push(name)
+        p.cursed = add_node(mut vm, .Call, x, at, 1, start)
+        p.cursed_end = p.last
+        return p.cursed
+    }
+    x
+}
+
+/// `f x or` calls `f` with `x or`, which looks like it calls it with `x` and `or`.
+@cold
+priv fn cursed_or(mut vm: Vm, p: Parser) {
+    let pos = vm.npos[p.cursed]
+    let at = vm.pos_text(pos)
+    let text = std.text.from_utf8_lossy(vm.bytes.view_of()[pos.to_u64()..p.cursed_end.to_u64()])
+    let how = "This expression uses `or` as an identifier in a way that will change in a future Nix release."
+    let todo = "Wrap this entire expression in parentheses to preserve its current meaning:\n    ($text)"
+    let where_to = "Give feedback at https://github.com/NixOS/nix/pull/11121"
+    log_line(mut vm, "warning: at $at: $how\n$todo\n$where_to")
+}
+
+priv const CUR_POS: str = "__curPos"
+
+priv fn parse_simple(mut vm: Vm, mut p: Parser) -> u32 fails { Fail } {
+    let t = bump(vm, mut p)
+    match t.kind {
+        .Id => {
+            let at = t.at.to_u64()
+            let end = t.end.to_u64()
+            if end - at == CUR_POS.len() && std.bytes.eq(vm.bytes.view_of()[at..end], CUR_POS) {
+                return add_node(mut vm, .CurPos, 0, 0, 0, t.at)
+            }
+            let sym = vm.intern_at(at, end - at)
+            add_node(mut vm, .Name, sym, 0, 0, t.at)
+        }
+        .Int => {
+            let v: u64 = 0
+            for i in t.at..t.end {
+                let d = (vm.bytes[i] - '0').to_u64()
+                if v > (i64.MAX.to_u64() - d) / 10 {
+                    let s = source_text(vm, t)
+                    fail vm.err(.Syntax, "invalid integer '$s'", t.at)
+                }
+                v = v * 10 + d
+            }
+            let w = vm.int(v.to_i64())
+            add_const(mut vm, w, t.at)
+        }
+        .Float => {
+            let x = parse_float(vm.bytes.view_of()[t.at.to_u64()..t.end.to_u64()])
+            if x is .None {
+                let s = source_text(vm, t)
+                fail vm.err(.Syntax, "invalid float '$s'", t.at)
+            }
+            let w = vm.float(x ?? 0.0)
+            add_const(mut vm, w, t.at)
+        }
+        .Quote => parse_string(mut vm, mut p, t.at)?
+        .IndOpen => parse_indented(mut vm, mut p, t.at)?
+        .Path | .HomePath => parse_path(mut vm, mut p, t)?
+        .SearchPath => {
+            // `__findFile __nixPath "x/y"`, with the names looked up where the path stands.
+            let f = add_node(mut vm, .Name, vm.s.find_file, 0, 0, t.at)
+            let path = add_node(mut vm, .Name, vm.s.nix_path, 0, 0, t.at)
+            let w = vm.str_at(t.at.to_u64() + 1, (t.end - t.at - 2).to_u64(), 0)
+            let name = add_const(mut vm, w, t.at)
+            let at = vm.ex.len().to_u32()
+            vm.ex.push(path)
+            vm.ex.push(name)
+            add_node(mut vm, .Call, f, at, 2, t.at)
+        }
+        .Uri => {
+            if vm.lints.urls != .Ignore {
+                let how = if vm.lints.urls == .Fatal { "disallowed" } else { "discouraged" }
+                let s = source_text(vm, t)
+                lint(
+                    mut vm, vm.lints.urls,
+                    "URL literals are $how. Consider using a string literal \"$s\" instead (lint-url-literals)", t.at,
+                )?
+            }
+            let w = vm.str_at(t.at.to_u64(), (t.end - t.at).to_u64(), 0)
+            add_const(mut vm, w, t.at)
+        }
+        .LParen => {
+            let x = parse_expr(mut vm, mut p)?
+            let _ = expect(mut vm, mut p, .RParen, "')'")?
+            x
+        }
+        .Let => {
+            let _ = expect(mut vm, mut p, .LBrace, "'{'")?
+            let set = parse_bindings(mut vm, mut p, .RBrace, true)?
+            let _ = expect(mut vm, mut p, .RBrace, "'}'")?
+            let node = add_node(mut vm, .Attrs, set, 0, 0, t.at)
+            add_node(mut vm, .Select1, node, vm.s.body, NONE, t.at)
+        }
+        .Rec => {
+            let _ = expect(mut vm, mut p, .LBrace, "'{'")?
+            let set = parse_bindings(mut vm, mut p, .RBrace, true)?
+            let _ = expect(mut vm, mut p, .RBrace, "'}'")?
+            add_node(mut vm, .Attrs, set, 0, 0, t.at)
+        }
+        .LBrace => {
+            let set = parse_bindings(mut vm, mut p, .RBrace, false)?
+            let _ = expect(mut vm, mut p, .RBrace, "'}'")?
+            add_node(mut vm, .Attrs, set, 0, 0, t.at)
+        }
+        .LBracket => {
+            deeper(mut vm, mut p)?
+            let first = p.ids.len()
+            while true {
+                let n = peek(vm, mut p)
+                if n.kind == .RBracket { break }
+                if !starts_simple(n.kind) { fail unexpected(mut vm, n, "") }
+                let x = parse_select(mut vm, mut p)?
+                if x == p.cursed { cursed_or(mut vm, p) }
+                p.ids.push(x)
+            }
+            let _ = bump(vm, mut p)
+            p.depth -= 1
+            let n = (p.ids.len() - first).to_u32()
+            if n == 0 { return add_const(mut vm, EMPTY_LIST, t.at) }
+            let at = commit_ids(mut vm, mut p, first)
+            add_node(mut vm, .List, at, n, 0, t.at)
+        }
+        _ => fail unexpected(mut vm, t, "")
+    }
+}
+
+/// A float literal, unless `strtod` would report a range error for it.
+priv fn parse_float(t: [u8]) -> Option<f64> {
+    let s = std.text.from_utf8_lossy(t)
+    let x = std.num.parse_f64(s) catch { std.Malformed { .. } => return .None }
+    if x.is_nan() || x > f64.MAX { return .None }
+    if x != 0.0 && x < f64.MIN_POSITIVE { return .None }
+    if x == 0.0 {
+        for c in t {
+            if c == 'e' || c == 'E' { break }
+            if c != '0' && c != '.' { return .None }
+        }
+    }
+    .Some(x)
+}
+
+/// A string from the opening quote on.
+priv fn parse_string(mut vm: Vm, mut p: Parser, pos: u32) -> u32 fails { Fail } {
+    let first = p.ids.len()
+    while true {
+        let piece = lex_string(mut vm, mut p)?
+        p.last = p.pos.to_u32()
+        if !piece.interp && p.ids.len() == first {
+            let w = vm.str_at(piece.at, piece.len, 0)
+            return add_const(mut vm, w, pos)
+        }
+        if piece.len > 0 {
+            let w = vm.str_at(piece.at, piece.len, 0)
+            let node = add_const(mut vm, w, piece.at.to_u32())
+            p.ids.push(node)
+        }
+        if !piece.interp { break }
+        let x = parse_expr(mut vm, mut p)?
+        let _ = expect(mut vm, mut p, .RBrace, "'}'")?
+        p.ids.push(x)
+    }
+    let n = (p.ids.len() - first).to_u32()
+    let at = commit_ids(mut vm, mut p, first)
+    add_node(mut vm, .Join, at, n, 1, pos)
+}
+
+/// An indented string from the opening quotes on: `ParserState::stripIndentation`.
+priv fn parse_indented(mut vm: Vm, mut p: Parser, pos: u32) -> u32 fails { Fail } {
+    let first = p.ind.len()
+    while lex_indented(mut vm, mut p)? {
+        let x = parse_expr(mut vm, mut p)?
+        let _ = expect(mut vm, mut p, .RBrace, "'}'")?
+        p.ind.push(IndPart { kind: .Interp, at: x.to_u64(), len: 0 })
+    }
+    p.last = p.pos.to_u32()
+    let last = p.ind.len()
+
+    // The smallest indentation. Lines of only spaces do not count.
+    let at_start = true
+    let indent: u64 = u64.MAX
+    let cur: u64 = 0
+    for k in first..last {
+        let part = p.ind[k]
+        if part.kind != .Text {
+            if at_start {
+                at_start = false
+                indent = std.num.min(indent, cur)
+            }
+            continue
+        }
+        let i = part.at
+        let end = part.at + part.len
+        while i < end {
+            if !at_start {
+                i = std.bytes.find_byte(vm.bytes, i, end, '\n')
+                if i < end {
+                    at_start = true
+                    cur = 0
+                    i += 1
+                }
+                continue
+            }
+            let c = vm.bytes[i]
+            if c == ' ' {
+                cur += 1
+            } else if c == '\n' {
+                cur = 0
+            } else {
+                at_start = false
+                indent = std.num.min(indent, cur)
+            }
+            i += 1
+        }
+    }
+
+    // Copy the text without it. As in Nix, an escape is a literal of its own.
+    let ids = p.ids.len()
+    let dropped: u64 = 0
+    at_start = true
+    for k in first..last {
+        let part = p.ind[k]
+        if part.kind == .Interp {
+            at_start = false
+            dropped = 0
+            p.ids.push(part.at.to_u32())
+            continue
+        }
+        let out = vm.bytes.len()
+        let i = part.at
+        let end = part.at + part.len
+        while i < end {
+            if at_start {
+                let c = vm.bytes[i]
+                if c == ' ' {
+                    if dropped >= indent { vm.bytes.push(c) }
+                    dropped += 1
+                } else {
+                    if c != '\n' { at_start = false }
+                    dropped = 0
+                    vm.bytes.push(c)
+                }
+                i += 1
+            } else {
+                let eol = std.bytes.find_byte(vm.bytes, i, end, '\n')
+                if eol < end {
+                    eol += 1
+                    at_start = true
+                }
+                vm.dup_bytes(i, eol - i)
+                i = eol
+            }
+        }
+        if k + 1 == last {
+            // Drop a last line of only spaces.
+            let j = vm.bytes.len()
+            while j > out && vm.bytes[j - 1] == ' ' { j -= 1 }
+            if j > out && vm.bytes[j - 1] == '\n' { vm.bytes.truncate(j) }
+        }
+        let len = vm.bytes.len() - out
+        if len > 0 {
+            let w = vm.str_at(out, len, 0)
+            let node = add_const(mut vm, w, pos)
+            p.ids.push(node)
+        }
+    }
+    p.ind.truncate(first)
+    let n = (p.ids.len() - ids).to_u32()
+    if n == 0 { return add_const(mut vm, vm.empty_str, pos) }
+    if n == 1 && is_text(vm, p.ids[ids]) {
+        let only = p.ids[ids]
+        p.ids.truncate(ids)
+        return only
+    }
+    let at = commit_ids(mut vm, mut p, ids)
+    add_node(mut vm, .Join, at, n, 1, pos)
+}
+
+/// Appends the canonical form of a path to `vm.bytes`. A relative path starts at the
+/// canonical directory `vm.bytes[dir..dir + dir_len]`. Returns where it starts.
+priv fn push_canon_path(mut vm: Vm, dir: u64, dir_len: u64, at: u64, len: u64) -> u64 {
+    let out = vm.bytes.len()
+    let i = at
+    let end = at + len
+    if len == 0 || vm.bytes[at] != '/' { vm.dup_bytes(dir, dir_len) }
+    // The root alone is the empty text until the end.
+    if vm.bytes.len() == out + 1 { vm.bytes.truncate(out) }
+    while i < end {
+        let j = std.bytes.find_byte(vm.bytes, i, end, '/')
+        let dot = vm.bytes[i] == '.'
+        if j == i || (j == i + 1 && dot) {
+        } else if j == i + 2 && dot && vm.bytes[i + 1] == '.' {
+            let k = vm.bytes.len()
+            while k > out && vm.bytes[k - 1] != '/' { k -= 1 }
+            if k > out { vm.bytes.truncate(k - 1) }
+        } else {
+            vm.bytes.push('/')
+            vm.dup_bytes(i, j - i)
+        }
+        i = j + 1
+    }
+    if vm.bytes.len() == out { vm.bytes.push('/') }
+    out
+}
+
+priv fn parse_path(mut vm: Vm, mut p: Parser, t: Token) -> u32 fails { Fail } {
+    let at = t.at.to_u64()
+    let len = (t.end - t.at).to_u64()
+    let fixed = t.kind == .HomePath || vm.bytes[at] == '/'
+    if fixed && vm.lints.absolute_paths != .Ignore {
+        let s = source_text(vm, t)
+        let kind = if t.kind == .HomePath { "home" } else { "absolute" }
+        let advice = "Consider replacing path literal '$s' by a string, relative path, or parameter"
+        lint(
+            mut vm, vm.lints.absolute_paths,
+            "$kind path literals are not portable. $advice (lint-absolute-path-literals)", t.at,
+        )?
+    }
+    if !fixed && vm.bytes[at] != '.' && vm.lints.short_paths != .Ignore {
+        let s = source_text(vm, t)
+        lint(
+            mut vm, vm.lints.short_paths,
+            "relative path literal '$s' should be prefixed with '.' for clarity: './$s' (lint-short-path-literals)", t.at,
+        )?
+    }
+    let out = if t.kind == .HomePath {
+        // `~/x` is `$HOME/x`.
+        let from = vm.bytes.len()
+        vm.dup_bytes(p.home, p.home_len)
+        vm.dup_bytes(at + 1, len - 1)
+        let n = vm.bytes.len() - from
+        push_canon_path(mut vm, 0, 0, from, n)
+    } else {
+        push_canon_path(mut vm, p.dir, p.dir_len, at, len)
+    }
+    let slash = vm.bytes[at + len - 1] == '/'
+    if slash && len > 1 { vm.bytes.push('/') }
+    let w = vm.path_at(out, vm.bytes.len() - out)
+
+    // The rest of the path, up to the first character that cannot be in one.
+    let first = p.ids.len()
+    let text_only = false
+    let piece = t.at
+    while true {
+        let i = p.pos
+        if vm.bytes[i] == '$' && vm.bytes[i + 1] == '{' {
+            if p.ids.len() == first {
+                let node = add_const(mut vm, w, t.at)
+                p.ids.push(node)
+            }
+            text_only = false
+            p.pos = i + 2
+            let x = parse_expr(mut vm, mut p)?
+            piece = expect(mut vm, mut p, .RBrace, "'}'")?.at
+            p.ids.push(x)
+            slash = false
+            continue
+        }
+        let e = scan_path(vm.bytes, i)
+        if e == 0 {
+            e = skip_class(vm.bytes, i, PATH_CHAR)
+            if vm.bytes[e] == '/' { e += 1 }
+        }
+        if e == i {
+            let at_end = i >= p.end
+            if slash { fail vm.err(.Syntax, "path has a trailing slash", if at_end { piece } else { i.to_u32() }) }
+            if text_only { fail vm.err(.Syntax, "syntax error, unexpected end of path, expecting '$${'", if at_end { t.at } else { piece }) }
+            if at_end {
+                // This is where Nix sees the end of a file that ends with a path.
+                p.tok = Token { kind: .Eof, at: piece, end: i.to_u32() }
+                p.ahead = 1
+            }
+            break
+        }
+        if text_only { fail vm.err(.Syntax, "syntax error, unexpected string, expecting '$${'", i.to_u32()) }
+        // Text can follow only an interpolation.
+        text_only = p.ids.len() == first
+        if text_only {
+            let node = add_const(mut vm, w, t.at)
+            p.ids.push(node)
+        }
+        let s = vm.str_at(i, e - i, 0)
+        let node = add_const(mut vm, s, i.to_u32())
+        p.ids.push(node)
+        piece = i.to_u32()
+        slash = vm.bytes[e - 1] == '/'
+        p.pos = e
+    }
+    p.last = p.pos.to_u32()
+    if p.ids.len() == first { return add_const(mut vm, w, t.at) }
+    let n = (p.ids.len() - first).to_u32()
+    let parts = commit_ids(mut vm, mut p, first)
+    add_node(mut vm, .Join, parts, n, 0, t.at)
+}
+
+/// `a.b.${c}` as [length][element].. in `vm.ex`; an element is `symbol << 1` or `node << 1 | 1`.
+priv fn parse_attr_path(mut vm: Vm, mut p: Parser) -> u32 fails { Fail } {
+    let first = p.ids.len()
+    p.ids.push(0)
+    while true {
+        let e = parse_attr_name(mut vm, mut p)?
+        p.ids.push(e)
+        if peek(vm, mut p).kind != .Dot { break }
+        let _ = bump(vm, mut p)
+    }
+    p.ids[first] = (p.ids.len() - first - 1).to_u32()
+    commit_ids(mut vm, mut p, first)
+}
+
+priv fn parse_attr_name(mut vm: Vm, mut p: Parser) -> u32 fails { Fail } {
+    let t = peek(vm, mut p)
+    let node: u32 = 0
+    if t.kind == .Id || t.kind == .Or {
+        let _ = bump(vm, mut p)
+        return vm.intern_at(t.at.to_u64(), (t.end - t.at).to_u64()) << 1
+    } else if t.kind == .Quote {
+        let _ = bump(vm, mut p)
+        node = parse_string(mut vm, mut p, t.at)?
+    } else if t.kind == .DollarCurly {
+        let _ = bump(vm, mut p)
+        node = parse_expr(mut vm, mut p)?
+        let _ = expect(mut vm, mut p, .RBrace, "'}'")?
+    } else {
+        fail unexpected(mut vm, t, "identifier or 'or' or '$${' or '\"'")
+    }
+    // `"x"` and `${"x"}` are plain names.
+    let n = vm.nodes[node]
+    let w = n.a.to_u64() | (n.b.to_u64() << 32)
+    if n.op == .Const && tag(w) == T_STR {
+        let at = vm.text_off(w)
+        let len = vm.text_len(w)
+        return vm.intern_at(at, len) << 1
+    }
+    (node << 1) | 1
+}
+
+/// The bindings up to `closer`, as an index into `p.sets`.
+priv fn parse_bindings(mut vm: Vm, mut p: Parser, closer: Tok, is_rec: bool) -> u32 fails { Fail } {
+    deeper(mut vm, mut p)?
+    let entries = p.new_entries.len()
+    let dyns = p.new_dyns.len()
+    let sources = p.new_sources.len()
+    let more = true
+    while more {
+        let n_entries = p.new_entries.len()
+        let n_dyns = p.new_dyns.len()
+        let n_sources = p.new_sources.len()
+        let order = p.order.len()
+        let prefix = p.prefix.len()
+        more = read_binding(mut vm, mut p, closer, is_rec, sources) catch { e => {
+            // Nix would have seen a duplicate among the complete bindings before this error.
+            p.new_entries.truncate(n_entries)
+            p.new_dyns.truncate(n_dyns)
+            p.new_sources.truncate(n_sources)
+            p.order.truncate(order)
+            p.prefix.truncate(prefix)
+            let _ = finish_set(mut vm, mut p, entries, dyns, sources, is_rec)?
+            fail e
+        } }
+    }
+    p.depth -= 1
+    finish_set(mut vm, mut p, entries, dyns, sources, is_rec)?
+}
+
+
+/// Reads a binding, or says that there are no more.
+priv fn read_binding(mut vm: Vm, mut p: Parser, closer: Tok, is_rec: bool, sources: u64) -> bool fails { Fail } {
+    let t = peek(vm, mut p)
+    if t.kind == closer { return false }
+    if t.kind == .Inherit {
+        read_inherit(mut vm, mut p, sources)?
+        return true
+    }
+    if t.kind != .Id && t.kind != .Or && t.kind != .Quote && t.kind != .DollarCurly {
+        let what = if closer == .In { "'in' or 'inherit'" } else if is_rec { "'inherit' or '}'" } else { "'inherit'" }
+        fail unexpected(mut vm, t, what)
+    }
+    let first = p.ids.len()
+    while true {
+        let e = parse_attr_name(mut vm, mut p)?
+        p.ids.push(e)
+        if peek(vm, mut p).kind != .Dot { break }
+        let _ = bump(vm, mut p)
+    }
+    let _ = expect(mut vm, mut p, .Assign, "'.' or '='")?
+    let value = parse_expr(mut vm, mut p)?
+    let _ = expect(mut vm, mut p, .Semi, "';'")?
+    // `a.b.c = x;` is `a = { b = { c = x; }; };`.
+    let i = p.ids.len() - 1
+    while i > first {
+        let n_entries = p.new_entries.len()
+        let n_dyns = p.new_dyns.len()
+        let n_sources = p.new_sources.len()
+        add_binding(mut vm, mut p, p.ids[i], value, t.at)
+        let set = finish_set(mut vm, mut p, n_entries, n_dyns, n_sources, false)?
+        value = add_node(mut vm, .Attrs, set, 0, 0, t.at)
+        i -= 1
+    }
+    add_binding(mut vm, mut p, p.ids[first], value, t.at)
+    p.ids.truncate(first)
+    true
+}
+
+priv fn add_binding(mut vm: Vm, mut p: Parser, name: u32, value: u32, pos: u32) {
+    if (name & 1) == 1 {
+        p.new_dyns.push(DynEntry { name: name >> 1, pos: pos, node: value })
+        return
+    }
+    let sym = name >> 1
+    p.new_entries.push(Entry { sym: sym, pos: pos, node: value, from: PLAIN })
+    // Functions carry the name they are bound to, for error messages.
+    let x = value
+    while vm.nodes[x].op == .Lambda || vm.nodes[x].op == .LambdaSet {
+        vm.nodes[x].c = sym
+        x = vm.nodes[x].b
+    }
+}
+
+priv fn read_inherit(mut vm: Vm, mut p: Parser, sources: u64) fails { Fail } {
+    let _ = bump(vm, mut p)
+    let from = INHERITED
+    if peek(vm, mut p).kind == .LParen {
+        let _ = bump(vm, mut p)
+        let x = parse_expr(mut vm, mut p)?
+        let _ = expect(mut vm, mut p, .RParen, "')'")?
+        from = (p.new_sources.len() - sources).to_u32()
+        p.new_sources.push(x)
+    }
+    while true {
+        let t = peek(vm, mut p)
+        if t.kind == .Semi {
+            let _ = bump(vm, mut p)
+            return
+        }
+        if t.kind != .Id && t.kind != .Or && t.kind != .Quote && t.kind != .DollarCurly {
+            fail unexpected(mut vm, t, "")
+        }
+        let name = parse_attr_name(mut vm, mut p)?
+        if (name & 1) == 1 { fail vm.err(.Syntax, "dynamic attributes not allowed in inherit", t.at) }
+        let sym = name >> 1
+        let node = add_node(mut vm, .Name, sym, 0, 0, t.at)
+        p.new_entries.push(Entry { sym: sym, pos: t.at, node: node, from: from })
+    }
+}
+
+/// Turns the bindings since the marks into a set, sorted by symbol, and merges what is
+/// defined more than once: `ParserState::addAttr`.
+priv fn finish_set(mut vm: Vm, mut p: Parser, entries: u64, dyns: u64, sources: u64, is_rec: bool) -> u32 fails { Fail } {
+    let end = p.new_entries.len()
+    let bad = Clash { first: entries, end: end, binding: end, pos: 0, before: 0, text: "" }
+    let set = collect_set(mut vm, mut p, entries, dyns, sources, is_rec, mut bad)
+    if bad.binding < end {
+        let at = vm.pos_text(bad.before)
+        fail vm.err(.Syntax, "attribute '${bad.text}' already defined at $at", bad.pos)
+    }
+    set
+}
+
+priv fn collect_set(
+    mut vm: Vm, mut p: Parser, entries: u64, dyns: u64, sources: u64, is_rec: bool, mut bad: Clash,
+) -> u32 {
+    let n = p.new_entries.len() - entries
+    let keys = p.order.len()
+    let sorted = true
+    let last: u32 = 0
+    for i in 0..n {
+        let sym = p.new_entries[entries + i].sym
+        if sym <= last { sorted = false }
+        last = sym
+        p.order.push((sym.to_u64() << 32) | i)
+    }
+    if !sorted { sort_from(mut p.order, keys) }
+
+    // Merging a name reads and collects other sets, so it comes before this set is stored.
+    let distinct = n
+    if !sorted {
+        let i: u64 = 0
+        while i < n {
+            let sym = p.order[keys + i] >> 32
+            let j = i + 1
+            while j < n && (p.order[keys + j] >> 32) == sym { j += 1 }
+            if j > i + 1 {
+                merge_entries(mut vm, mut p, entries, keys + i, j - i, mut bad)
+                distinct -= j - i - 1
+            }
+            i = j
+        }
+    }
+
+    let set = SetParts {
+        entries: p.entries.len().to_u32(), n: distinct.to_u32(),
+        dyns: p.dyns.len().to_u32(), n_dyn: (p.new_dyns.len() - dyns).to_u32(),
+        sources: p.sources.len().to_u32(), n_src: (p.new_sources.len() - sources).to_u32(),
+        is_rec: is_rec,
+    }
+    let prev: u64 = 0
+    for i in 0..n {
+        let k = p.order[keys + i]
+        if k >> 32 == prev { continue }
+        prev = k >> 32
+        p.entries.push(p.new_entries[entries + (k & LOW32)])
+    }
+    p.order.truncate(keys)
+    p.new_entries.truncate(entries)
+    for i in dyns..p.new_dyns.len() { p.dyns.push(p.new_dyns[i]) }
+    p.new_dyns.truncate(dyns)
+    for i in sources..p.new_sources.len() { p.sources.push(p.new_sources[i]) }
+    p.new_sources.truncate(sources)
+    p.sets.push(set)
+    (p.sets.len() - 1).to_u32()
+}
+
+/// The attribute that Nix would find first of those that are defined twice. It adds one
+/// binding of the set after the other, and what is in a binding in the order of the symbols.
+priv struct Clash {
+    /// The bindings of the set, in `p.new_entries`.
+    first: u64
+    end: u64
+    /// The one that defines the attribute again, `end` for none.
+    binding: u64
+    pos: u32
+    before: u32
+    text: str
+}
+
+/// Merges `count` definitions of one name into the first: `p.order[from..from + count]`.
+priv fn merge_entries(mut vm: Vm, mut p: Parser, entries: u64, from: u64, count: u64, mut bad: Clash) {
+    let first_at = entries + (p.order[from] & LOW32)
+    let first = p.new_entries[first_at]
+    p.prefix.push(first.sym)
+    let m_entries = p.new_entries.len()
+    let m_dyns = p.new_dyns.len()
+    let m_sources = p.new_sources.len()
+    let ok = is_plain_set(vm, first)
+    let is_rec = false
+    for i in 0..count {
+        let e = p.new_entries[entries + (p.order[from + i] & LOW32)]
+        if !ok || !is_plain_set(vm, e) {
+            if i == 0 { continue }
+            // It is in the last binding that does not start after it.
+            let k = bad.first
+            while k + 1 < bad.end && p.new_entries[k + 1].pos <= e.pos { k += 1 }
+            if k < bad.binding {
+                bad.binding = k
+                bad.pos = e.pos
+                bad.before = first.pos
+                bad.text = prefix_text(vm, p)
+            }
+            continue
+        }
+        let set = p.sets[vm.nodes[e.node].a]
+        // Only the first set decides if the result is recursive.
+        if i == 0 { is_rec = set.is_rec }
+        let shift = (p.new_sources.len() - m_sources).to_u32()
+        for k in 0..set.n {
+            let x = p.entries[(set.entries + k).to_u64()]
+            if x.from != PLAIN && x.from != INHERITED { x.from += shift }
+            p.new_entries.push(x)
+        }
+        for k in 0..set.n_dyn { p.new_dyns.push(p.dyns[(set.dyns + k).to_u64()]) }
+        for k in 0..set.n_src { p.new_sources.push(p.sources[(set.sources + k).to_u64()]) }
+    }
+    if ok {
+        let merged = collect_set(mut vm, mut p, m_entries, m_dyns, m_sources, is_rec, mut bad)
+        vm.nodes[first.node].a = merged
+    }
+    let depth = p.prefix.len()
+    p.prefix.truncate(depth - 1)
+}
+
+priv fn is_plain_set(vm: Vm, e: Entry) -> bool { e.from == PLAIN && vm.nodes[e.node].op == .Attrs }
+
+priv fn prefix_text(vm: Vm, p: Parser) -> str {
+    let s = ""
+    for sym in p.prefix {
+        if !s.is_empty() { s.push(".") }
+        s.push(shown_name(vm, sym))
+    }
+    s
+}

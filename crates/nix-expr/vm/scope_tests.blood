@@ -1,0 +1,67 @@
+namespace nix_expr.vm
+
+// Tests for `vm/scope.blood`. The expected results come from Nix 2.35.6.
+
+test "vm scope: names are looked up from the inside out" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            ("let a = 1; in let a = 2; in a", "2"),
+            (r#"let a = 1; in with { a = 2; }; a"#, "1"),
+            (r#"with { a = 1; }; with { a = 2; }; a"#, "2"),
+            (r#"with { a = 1; b = 3; }; with { a = 2; }; [ a b ]"#, "[ 2 3 ]"),
+            ("let x = 1; f = x: x; in f 2", "2"),
+            (r#"let x = 1; f = { x ? 5 }: x; in f { }"#, "5"),
+            (r#"{ x = 1; y = rec { x = 2; z = x; }; }"#, r#"{ x = 1; y = { x = 2; z = 2; }; }"#),
+            (r#"let x = 1; in { inherit x; }"#, r#"{ x = 1; }"#),
+            (r#"let x = 1; in rec { inherit x; y = x; }"#, r#"{ x = 1; y = 1; }"#),
+            (r#"let s = { a = 1; }; in { inherit (s) a; }"#, r#"{ a = 1; }"#),
+            (r#"with { x = 1; }; { inherit x; }"#, r#"{ x = 1; }"#),
+            ("let true = false; in true", "false"),
+            (r#"with { true = 5; }; true"#, "true"),
+            ("let null = 1; in null", "1"),
+            ("let a = b; b = a; c = 1; in c", "1"),
+            (r#"{ a ? b, b ? 1 }: a"#, "<LAMBDA>"),
+            (r#"({ a ? b, b ? 1 }: a) { }"#, "1"),
+            (r#"({ a ? b, b ? 1 } @ s: [ a s ]) { b = 2; }"#, r#"[ 2 { b = 2; } ]"#),
+            (r#"with (with { a = { b = 1; }; }; a); b"#, "1"),
+            ("let f = n: if n == 0 then [ ] else [ n ] ++ f (n - 1); in f 3", "[ 3 2 1 ]"),
+            (r#"with { }; let a = 1; in with { a = 2; }; a"#, "1"),
+        ]) == ""
+    }
+}
+
+test "vm scope: unknown names" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            ("a", "error: undefined variable 'a'"),
+            ("let b = 1; in a", "error: undefined variable 'a'"),
+            (r#"with { }; a"#, "error: undefined variable 'a'"),
+            (r#"with { b = 1; }; a"#, "error: undefined variable 'a'"),
+            ("with 1; a", "error: expected a set but found an integer: 1"),
+            (r#"with { a = throw "x"; }; a"#, "error: x"),
+            (r#"{ inherit a; }"#, "error: undefined variable 'a'"),
+            ("x: y", "error: undefined variable 'y'"),
+            ("let f = x: y; in 1", "error: undefined variable 'y'"),
+            (r#"({ a }: b) { a = 1; }"#, "error: undefined variable 'b'"),
+            (r#"with throw "no"; 1"#, "1"),
+            (r#"with throw "no"; a"#, "error: no"),
+        ]) == ""
+    }
+}
+
+test "vm scope: special names" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            ("let __add = a: b: a; in 1 + 2", "3"),
+            ("let __sub = a: b: 42; in 5 - 3", "42"),
+            (
+                "let __lessThan = a: b: 42; in [ (5 < 3) (5 >= 3) ]",
+                "error: expected a Boolean but found an integer: 42",
+            ),
+            ("let __mul = a: b: 7; __div = a: b: 8; in [ (1 * 1) (1 / 1) ]", "[ 7 8 ]"),
+            ("let __findFile = a: b: b; in <x/y>", r#""x/y""#),
+            ("let __nixPath = 5; __findFile = a: b: a; in <x>", "5"),
+            ("let __curPos = 1; in builtins.typeOf __curPos", r#""null""#),
+        ]) == ""
+    }
+}

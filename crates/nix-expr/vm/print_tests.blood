@@ -1,0 +1,120 @@
+namespace nix_expr.vm
+
+// Tests for `vm/print.blood`. The expected results come from Nix 2.35.6.
+
+test "vm print: values" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            ("1", "1"),
+            ("-1", "-1"),
+            ("1.0", "1"),
+            ("0.1", "0.1"),
+            ("1.0e100", "1e+100"),
+            ("1.0e-7", "1e-07"),
+            ("123456789.0", "1.23457e+08"),
+            ("100000.0", "100000"),
+            ("1000000.0", "1e+06"),
+            ("true", "true"),
+            ("null", "null"),
+            (r#""a\"b\\c\n\r\t\${d} $e""#, r#""a\"b\\c\n\r\t\${d} $e""#),
+            ("/a/b", "/a/b"),
+            ("[ ]", "[ ]"),
+            (r#"{ }"#, r#"{ }"#),
+            ("[ 1 [ 2 ] ]", "[ 1 [ 2 ] ]"),
+            (r#"{ a = { b = [ { } ]; }; }"#, r#"{ a = { b = [ { } ]; }; }"#),
+            (
+                r#"{ "a b" = 1; "1a" = 2; a-b = 3; "if" = 4; "" = 5; "a.b" = 6; }"#,
+                r#"{ "" = 5; "1a" = 2; "a b" = 1; a-b = 3; "a.b" = 6; "if" = 4; }"#,
+            ),
+            ("x: x", "<LAMBDA>"),
+            (r#"{ a, b ? 1 }: a"#, "<LAMBDA>"),
+            ("let f = x: x; in [ f f ]", "[ <LAMBDA> <LAMBDA> ]"),
+            ("builtins.map", "<PRIMOP>"),
+            ("builtins.map (x: x)", "<PRIMOP-APP>"),
+            ("[ builtins.add (builtins.add 1) ]", "[ <PRIMOP> <PRIMOP-APP> ]"),
+            (
+                r#"derivation { name = "a"; system = "s"; builder = "b"; }"#,
+                r#"{ all = [ «repeated» ]; builder = "b"; drvAttrs = { builder = "b"; name = "a"; system = "s"; }; drvPath = "/nix/store/pn5w9v350w6b152fg17i8iinyi3g0di4-a.drv"; name = "a"; out = «repeated»; outPath = "/nix/store/dxf718d43nfd27n0ks5dv1yyq75xv2yk-a"; outputName = "out"; system = "s"; type = "derivation"; }"#,
+            ),
+            (r#"let s = { a = 1; }; in [ s s ]"#, r#"[ { a = 1; } «repeated» ]"#),
+            ("let l = [ 1 ]; in [ l l ]", "[ [ 1 ] «repeated» ]"),
+            (r#"let s = { a = s; }; in s"#, r#"{ a = «repeated»; }"#),
+        ]) == ""
+    }
+}
+
+test "vm print: in messages" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"throw (toString (1 + "a"))"#, "error: cannot add a string to an integer"),
+            ("[ 1 2 3 ] + 1", "error: cannot coerce a list to a string: [ 1 2 3 ]"),
+            (
+                r#"{ a = 1; b = [ 1 2 ]; } + 1"#,
+                r#"error: cannot coerce a set to a string: { a = 1; b = «thunk»; }"#,
+            ),
+            (
+                r#"{ a = { b = { c = { d = { e = 1; }; }; }; }; } + 1"#,
+                r#"error: cannot coerce a set to a string: { a = «thunk»; }"#,
+            ),
+            ("[ [ [ [ [ [ 1 ] ] ] ] ] ] + 1", "error: cannot coerce a list to a string: [ «thunk» ]"),
+            ("(x: x) + 1", "error: cannot coerce a function to a string: «lambda @ «string»:1:2»"),
+            ("builtins.map + 1", "error: cannot coerce the built-in function 'map' to a string: «primop map»"),
+            (
+                "builtins.map 1 + 1",
+                "error: cannot coerce the partially applied built-in function 'map' to a string: «partially applied primop map»",
+            ),
+            ("null + 1", "error: cannot coerce null to a string: null"),
+            (
+                "(builtins.genList (x: x) 30) + 1",
+                "error: cannot coerce a list to a string: [ «thunk» «thunk» «thunk» «thunk» «thunk» «thunk» «thunk» «thunk» «thunk» «thunk» «20 items elided» ]",
+            ),
+            (
+                r#"(builtins.listToAttrs (builtins.genList (x: { name = "a${toString x}"; value = x; }) 30)) + 1"#,
+                r#"error: cannot coerce a set to a string: { a0 = 0; a1 = 1; a10 = 10; a11 = 11; a12 = 12; a13 = 13; a14 = 14; a15 = 15; a16 = 16; a17 = 17; «20 attributes elided» }"#,
+            ),
+            (r#"{ a = throw "x"; } + 1"#, r#"error: cannot coerce a set to a string: { a = «thunk»; }"#),
+            (
+                r#"{ type = "derivation"; drvPath = "/x"; } + 1"#,
+                r#"error: cannot coerce a set to a string: { type = "derivation"; drvPath = "/x"; }"#,
+            ),
+            (r#"{ "a b" = 1; } + 1"#, r#"error: cannot coerce a set to a string: { "a b" = 1; }"#),
+            (r#"1.5 + { }"#, "error: cannot add a set to a float"),
+            ("1", "1"),
+            ("true + 1", "error: cannot coerce a Boolean to a string: true"),
+            ("/a/b + 1", "error: cannot coerce an integer to a string: 1"),
+        ]) == ""
+    }
+}
+
+test "vm print: what nothing asked for" {
+    provide { std.sys.SystemFs } {
+        assert wrong_lazy([
+            (
+                r#"{ a = x: x; b = { y }: y; c = map; d = builtins.map; e = map (x: x); f = rec { }; g = { }; h = [ (x: x) { } [ ] 1 ]; i = -1; j = [ ]; k = 1 + 1; l = null; m = true; n = builtins.true; }"#,
+                r#"{ a = <CODE>; b = <CODE>; c = <PRIMOP>; d = <CODE>; e = <CODE>; f = <CODE>; g = <CODE>; h = <CODE>; i = <CODE>; j = [ ]; k = <CODE>; l = null; m = true; n = <CODE>; }"#,
+            ),
+            (
+                r#"{ a = "x"; b = "${"x"}"; c = ''x''; d = ''x''\ty''; e = "x$y"; f = ''x$y''; g = /a/b; h = /a + "b"; i = 1.5; }"#,
+                r#"{ a = "x"; b = <CODE>; c = "x"; d = <CODE>; e = "x$y"; f = "x$y"; g = /a/b; h = <CODE>; i = 1.5; }"#,
+            ),
+            (r#"let f = x: x; in { a = f; b = f; }"#, r#"{ a = <CODE>; b = <CODE>; }"#),
+            (r#"let f = x: x; in builtins.seq f { a = f; b = f; }"#, r#"{ a = <LAMBDA>; b = <LAMBDA>; }"#),
+            (r#"(x: { a = x; }) { }"#, r#"{ a = <CODE>; }"#),
+            (r#"let s = { x = { }; }; in builtins.seq s.x s"#, r#"{ x = { }; }"#),
+            (
+                r#"let s = rec { a = b; b = { }; c = x: x; d = c; }; in builtins.seq s.a (builtins.seq s.d s)"#,
+                r#"{ a = { }; b = { }; c = <LAMBDA>; d = <LAMBDA>; }"#,
+            ),
+            (
+                r#"({ a ? 1, b ? { }, c ? (x: x) }: { inherit a b c; }) { }"#,
+                r#"{ a = 1; b = <CODE>; c = <CODE>; }"#,
+            ),
+            ("let l = [ (1 + 1) (2 + 2) ]; in builtins.seq (l < [ 2 5 ]) l", "[ 2 4 ]"),
+            (r#"builtins.tail [ 1 { } (x: x) ]"#, "[ <CODE> <CODE> ]"),
+            (
+                r#"builtins.attrNames { name = "a"; system = "b"; builder = "c"; }"#,
+                r#"[ "builder" "name" "system" ]"#,
+            ),
+        ]) == ""
+    }
+}

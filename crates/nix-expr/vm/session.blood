@@ -1,0 +1,500 @@
+namespace nix_expr.vm
+
+// The interface of the evaluator: what a program that uses it calls. A value is a word,
+// see `heap.blood`, and is only good for the `Vm` it came from.
+
+/// Takes over the environment of the process, as `NAME=value` entries: for
+/// `builtins.getEnv` and `$HOME`.
+pub fn Vm.set_env(mut vm: Vm, move env: Vec<std.bytes.Bytes>) {
+    for e in env {
+        let b = e.view_of()
+        if std.bytes.starts_with(b, b"HOME=/") { vm.home = std.text.from_utf8_lossy(b[5..b.len()]) }
+    }
+    vm.env = env
+}
+
+/// Moves the store, which is in `/nix/store` otherwise. All store paths change with it.
+pub fn Vm.set_store_dir(mut vm: Vm, dir: str) {
+    vm.store_dir = canon_path(mut vm, "/", dir)
+    let w = vm.str_of(vm.store_dir.clone(), 0)
+    vm.set_builtin("storeDir", w)
+}
+
+/// Sets `builtins.currentSystem`.
+pub fn Vm.set_system(mut vm: Vm, system: str) {
+    let w = vm.str_of(system, 0)
+    vm.set_builtin("currentSystem", w)
+}
+
+/// Sets `builtins.currentTime`, in seconds.
+pub fn Vm.set_time(mut vm: Vm, now: i64) {
+    let w = vm.int(now)
+    vm.set_builtin("currentTime", w)
+}
+
+/// `path` without `.` and `..`, starting at the working directory if it is relative.
+pub fn Vm.absolute(mut vm: Vm, path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    if path.is_empty() { fail vm.err(.Other, "empty path", 0) }
+    let dir = if path.starts_with("/") { "/" } else {
+        std.sys.Fs.resolve(".") catch { e => fail io_failed(mut vm, "getting status of", e, 0) }
+    }
+    canon_path(mut vm, dir, path)
+}
+
+/// The value of an expression. Relative paths in it start at the absolute directory `dir`.
+pub fn Vm.eval_text(mut vm: Vm, text: [u8], dir: str) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let home = vm.home.clone()
+    let root = compile(mut vm, text, 0, dir, home, 0)?
+    eval(mut vm, root, 0)?
+}
+
+/// The value of a file, as with `import`. `<name>` is looked up in the search path.
+pub fn Vm.eval_file(mut vm: Vm, path: str) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let p = file_argument(mut vm, path)?
+    import_file(mut vm, p, 0, 0)?
+}
+
+/// Where `<name>` is.
+pub fn Vm.look_up(mut vm: Vm, name: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let sym = vm.intern("nixPath")
+    let entries = force(mut vm, vm.find(vm.builtins, sym))?
+    let w = vm.str_of(name, 0)
+    let found = find_file(mut vm, entries, w, 0)?
+    vm.text_str(found)
+}
+
+priv fn file_argument(mut vm: Vm, path: str) -> u64 needs { std.sys.Fs } fails { Fail } {
+    if path.starts_with("<") && path.ends_with(">") {
+        let found = vm.look_up(path[1..path.len() - 1].clone())?
+        return vm.path_of(found)
+    }
+    let full = vm.absolute(path)?
+    vm.path_of(full)
+}
+
+/// The text of a file.
+pub fn Vm.read_text(mut vm: Vm, path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fail } {
+    let data = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut data) catch { e => {
+        fail vm.err(.Other, "opening file \"$path\": ${e.kind.message()}", 0)
+    } }
+    data
+}
+
+/// Adds an argument for `Vm.auto_call`: the option `--argstr`.
+pub fn Vm.add_string_arg(mut vm: Vm, name: str, text: [u8]) {
+    let w = vm.str_of(text, 0)
+    add_auto_arg(mut vm, name, w)
+}
+
+/// Adds an argument for `Vm.auto_call`: the option `--arg`. The expression is evaluated
+/// when the function needs it.
+pub fn Vm.add_arg(mut vm: Vm, name: str, text: str, dir: str) fails { Fail } {
+    let home = vm.home.clone()
+    let root = compile(mut vm, text, 0, dir, home, 0)?
+    add_auto_arg(mut vm, name, pack(T_SUSP, root.to_u64(), 0))
+}
+
+priv fn add_auto_arg(mut vm: Vm, name: str, w: u64) {
+    let sym = vm.intern(name)
+    let e: Vec<(u64, u64)> = [(sym.to_u64() << 32, w)]
+    let set = vm.make_attrs(mut e)
+    vm.auto_args = update(mut vm, vm.auto_args, set)
+}
+
+/// Calls a function that takes a set, as the Nix tools do with what they evaluate, and
+/// gives back anything else as it is. The arguments are those of `add_arg` and
+/// `add_string_arg`, and the others need a default.
+pub fn Vm.auto_call(mut vm: Vm, v: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let f = force_word(mut vm, v)?
+    if tag(f) == T_ATTRS {
+        let cell = vm.find(f, vm.s.functor)
+        if cell == 0 { return f }
+        let g = force(mut vm, cell)?
+        let bound = apply(mut vm, g, f)?
+        return vm.auto_call(bound)?
+    }
+    if tag(f) != T_LAM || vm.nodes[mid(f)].op != .LambdaSet { return f }
+    let n = vm.nodes[mid(f)]
+    let args: Vec<(u64, u64)> = []
+    if vm.ex[n.a + 1] == 1 { return apply(mut vm, f, vm.auto_args)? }
+    for i in 0..vm.ex[n.a] {
+        let sym = vm.ex[n.a + 3 + i * 3]
+        let cell = vm.find(vm.auto_args, sym)
+        if cell != 0 { args.push((sym.to_u64() << 32, vm.share(cell))) }
+        if cell != 0 || vm.ex[n.a + 4 + i * 3] != NONE { continue }
+        let s = shown_name(vm, sym)
+        fail vm.err(
+            .MissingArg,
+            """
+            cannot evaluate a function that has an argument without a value ('$s')
+            Nix attempted to evaluate a function as a top level expression; in
+            this case it must have its arguments supplied either by default
+            values, or passed explicitly with '--arg' or '--argstr'. See
+            https://nix.dev/manual/nix/stable/language/syntax.html#functions.
+            """,
+            vm.ex[n.a + 5 + i * 3],
+        )
+    }
+    let set = vm.make_attrs(mut args)
+    apply(mut vm, f, set)?
+}
+
+/// The value at an attribute path such as `a.b.0."c d"`. Functions on the way are called
+/// with `Vm.auto_call`.
+pub fn Vm.select(mut vm: Vm, v: u64, path: str) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let x = v
+    let b = bytes_of(path)
+    let i: u64 = 0
+    while i < b.len() {
+        let name: Vec<u8> = []
+        if b[i] == '"' {
+            i += 1
+            while i < b.len() && b[i] != '"' {
+                name.push(b[i])
+                i += 1
+            }
+            i += 1
+        } else {
+            while i < b.len() && b[i] != '.' {
+                name.push(b[i])
+                i += 1
+            }
+        }
+        i += 1
+        x = vm.auto_call(x)?
+        let at = component_number(name)
+        let want = if at < 0 { T_ATTRS } else { T_LIST }
+        if tag(x) != want {
+            let kind = if at < 0 { "a set" } else { "a list" }
+            let what = show_type(vm, x)
+            let text = "the expression selected by the selection path '$path' should be $kind but is $what"
+            fail vm.type_err(text, kind.clone(), what, 0)
+        }
+        if at >= 0 {
+            if at.to_u64() >= mid(x) { fail vm.err(.Index, "list index $at in selection path '$path' is out of range", 0) }
+            x = force(mut vm, idx(x) + at.to_u64())?
+            continue
+        }
+        let sym = vm.intern(name)
+        let cell = vm.find(x, sym)
+        if cell == 0 {
+            let s = std.text.from_utf8_lossy(name)
+            let e = vm.err(.Missing, "attribute '$s' in selection path '$path' not found", 0)
+            vm.error.hint = did_you_mean(vm, attr_syms(vm, x), name)
+            fail e
+        }
+        x = force(mut vm, cell)?
+    }
+    x
+}
+
+/// A value as JSON. Unless it is `strict`, a part that is not evaluated yet is an error.
+pub fn Vm.json(mut vm: Vm, v: u64, strict: bool) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    let out: Vec<u8> = []
+    let ctx: u64 = 0
+    to_json(mut vm, mut out, v, JsonMode { copy: true, strict: strict, for_env: false }, mut ctx, 0)?
+    out
+}
+
+/// A value as XML.
+pub fn Vm.xml(mut vm: Vm, v: u64, mode: XmlMode) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    let ctx: u64 = 0
+    xml_document(mut vm, v, mode, mut ctx, 0)?
+}
+
+/// The text of a string, without quotes.
+pub fn Vm.raw(mut vm: Vm, v: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    let s = coerce(mut vm, v, false, false, 0)?
+    vm.text(s).to_vec()
+}
+
+/// `nix-instantiate --parse`: the source `text` as Nix understands it. Relative paths in it
+/// start at the absolute directory `dir`.
+pub fn Vm.unparse(mut vm: Vm, text: [u8], dir: str) -> Vec<u8> fails { Fail } {
+    unparse_source(mut vm, text, 0, dir)?
+}
+
+/// `Vm.unparse` for a file.
+pub fn Vm.unparse_file(mut vm: Vm, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    let given = file_argument(mut vm, path)?
+    let file = import_target(mut vm, vm.text_str(given), 0)?
+    let data = read_contents(mut vm, file, 0)?
+    let p = vm.path_of(file)
+    unparse_source(mut vm, data, p, parent_dir(file))?
+}
+
+priv fn unparse_source(mut vm: Vm, text: [u8], path: u64, dir: [u8]) -> Vec<u8> fails { Fail } {
+    let home = vm.home.clone()
+    let f = add_source(mut vm, text, path, dir, home)
+    let p = parser_at(vm, f, vm.files[f].start)
+    let root = parse_source(mut vm, mut p)?
+    let out: Vec<u8> = []
+    show_expr(vm, p, mut out, root)
+    // For names that are not defined.
+    bind_root(mut vm, p, root, 0)?
+    out
+}
+
+/// Makes the message of a failed assertion. For `assert a == b` it says what is different.
+priv fn explain_assertion(mut vm: Vm) needs { std.sys.Fs } {
+    let node = vm.error.assertion
+    if node == 0 { return }
+    let n = vm.nodes[node]
+    let pos = vm.npos[node]
+    let trace = std.mem.take(mut vm.error.trace)
+    let f = vm.file_of(pos)
+    // The nodes have lost their names, so the condition is read again.
+    let p = parser_at(vm, f, pos.to_u64() + "assert".len())
+    let shown: Vec<u8> = []
+    let cond = parse_expr(mut vm, mut p) ?? NONE
+    if cond != NONE { show_expr(vm, p, mut shown, cond) }
+    let text = std.text.from_utf8_lossy(shown)
+    let why = ""
+    if vm.nodes[n.a].op == .Eq {
+        let m = vm.mark()
+        vm.depth = 0
+        vm.nest = 0
+        why = explain_equality(mut vm, vm.nodes[n.a], vm.error.env) ?? ""
+        vm.reset(m)
+    }
+    let e = if why.is_empty() { vm.err(.Assert, "assertion '$text' failed", pos) } else {
+        let e = vm.err(.Assert, why, 0)
+        vm.while_(e, "while evaluating the condition of the assertion '$text'", pos)
+    }
+    let _ = e
+    vm.error.trace.append_move(move trace)
+}
+
+priv fn explain_equality(mut vm: Vm, n: Node, env: u64) -> str needs { std.sys.Fs } fails { Fail } {
+    let a = eval(mut vm, n.a, env)?
+    let b = eval(mut vm, n.b, env)?
+    let cells = vm.words.len()
+    vm.words.push(a)
+    vm.words.push(b)
+    difference(mut vm, cells, cells + 1)?
+}
+
+/// Why the values of two cells are not equal, or an empty text: `assertEqValues`.
+priv fn difference(mut vm: Vm, x: u64, y: u64) -> str needs { std.sys.Fs } fails { Fail } {
+    let a = force(mut vm, x)?
+    let b = force(mut vm, y)?
+    let ta = tag(a)
+    let tb = tag(b)
+    if ta >= T_ATTRS && ta == tb && vm.owner(x) == vm.owner(y) { return "" }
+    let sa = brief(mut vm, a)
+    let sb = brief(mut vm, b)
+    let is_num = is_int(a) || ta == T_FLT
+    if is_num && (is_int(b) || tb == T_FLT) {
+        if equal(mut vm, a, b)? { return "" }
+        return "${show_type(vm, a)} with value '$sa' is not equal to ${show_type(vm, b)} with value '$sb'"
+    }
+    if !same_type(a, b) {
+        return "${show_type(vm, a)} of value '$sa' is not equal to ${show_type(vm, b)} of value '$sb'"
+    }
+    if ta >= T_LAM { return "distinct functions and immediate comparisons of identical functions compare as unequal" }
+    if ta == T_IMM { return if a == b { "" } else { "boolean '$sa' is not equal to boolean '$sb'" } }
+    if ta == T_STR || ta == T_PATH {
+        if equal(mut vm, a, b)? { return "" }
+        let what = if ta == T_STR { "string" } else { "path" }
+        return "$what '$sa' is not equal to $what '$sb'"
+    }
+    let n = attrs_len(a)
+    let m = attrs_len(b)
+    if ta == T_LIST {
+        if n != m {
+            return "list of size '$n' is not equal to list of size '$m', left hand side is '$sa', right hand side is '$sb'"
+        }
+        for i in 0..n {
+            let why = difference(mut vm, idx(a) + i, idx(b) + i)?
+            if !why.is_empty() { return why }
+        }
+        return ""
+    }
+    if is_derivation(mut vm, a)? && is_derivation(mut vm, b)? {
+        let i = vm.find(a, vm.s.out_path)
+        let j = vm.find(b, vm.s.out_path)
+        if i != 0 && j != 0 { return difference(mut vm, i, j)? }
+    }
+    if n != m { return "attribute names of attribute set '$sa' differs from attribute set '$sb'" }
+    for i in 0..n {
+        let p = vm.key_sym(a, i)
+        let q = vm.key_sym(b, i)
+        if p != q {
+            if vm.find(b, p) == 0 {
+                return "attribute name '${shown_name(vm, p)}' is contained in '$sa', but not in '$sb'"
+            }
+            return "attribute name '${shown_name(vm, q)}' is missing in '$sa', but is contained in '$sb'"
+        }
+        let why = difference(mut vm, idx(a) + 1 + i, idx(b) + 1 + i)?
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+/// The message of the current error.
+pub fn Vm.message(mut vm: Vm) -> str needs { std.sys.Fs } {
+    explain_assertion(mut vm)
+    vm.error.text.clone()
+}
+
+/// The current error as Nix prints it: with the source around its position, and with
+/// everything that led to it if `show_trace` is set.
+pub fn Vm.error_text(mut vm: Vm) -> str needs { std.sys.Fs } {
+    explain_assertion(mut vm)
+    let out = ""
+    if vm.show_trace && !vm.error.trace.is_empty() {
+        let i = vm.error.trace.len()
+        while i > 0 {
+            i -= 1
+            let pos = vm.error.trace[i].pos
+            out.push("\n… ${vm.error.trace[i].text}\n")
+            if vm.file_of(pos) != 0 {
+                out.push("  at ${vm.pos_text(pos)}:")
+                vm.push_snippet(mut out, pos)
+                out.push("\n")
+            }
+        }
+        out.push("\nerror: ")
+    }
+    out.push("${vm.error.text}\n")
+    if vm.file_of(vm.error.pos) != 0 {
+        let pos = vm.error.pos
+        out.push("at ${vm.pos_text(pos)}:")
+        vm.push_snippet(mut out, pos)
+    }
+    if !vm.error.hint.is_empty() { out = "${out.trim_end()}\n${vm.error.hint}" }
+    for_terminal(framed("error: ", out))
+}
+
+/// `text` behind `prefix`, with the lines after the first one as far to the right (`indent`).
+/// As in Nix there are no spaces at the end of a line, and nothing at all for an empty text.
+priv fn framed(prefix: str, text: str) -> str {
+    let out = ""
+    let lines = nix_util.util.chomp(text)
+    if lines.is_empty() { return out }
+    let margin = ""
+    for _ in 0..prefix.len() { margin.push(" ") }
+    for line in lines.split("\n") {
+        let first = out.is_empty()
+        if !first { out.push("\n") }
+        out.push(nix_util.util.chomp(if first { "$prefix$line" } else { "$margin$line" }))
+    }
+    out
+}
+
+/// Appends a warning to `Vm.log`.
+priv fn warn_at(mut vm: Vm, text: str, pos: u32) {
+    let out = "$text\n"
+    if vm.file_of(pos) != 0 {
+        out.push("at ${vm.pos_text(pos)}:")
+        vm.push_snippet(mut out, pos)
+    }
+    log_line(mut vm, framed("warning: ", out))
+}
+
+pub fn Vm.has_feature(vm: Vm, name: str) -> bool {
+    for f in vm.features { if f == name { return true } }
+    false
+}
+
+priv fn need_feature(mut vm: Vm, name: str, pos: u32) fails { Fail } {
+    if !vm.has_feature(name) { fail disabled_feature(mut vm, name, pos) }
+}
+
+@cold
+priv fn disabled_feature(mut vm: Vm, name: str, pos: u32) -> Fail {
+    vm.err(.Syntax, feature_problem(name), pos)
+}
+
+priv fn feature_problem(name: str) -> str {
+    "experimental Nix feature '$name' is disabled; add '--extra-experimental-features $name' to enable it"
+}
+
+/// Appends a message to `Vm.log`.
+priv fn log_line(mut vm: Vm, text: str) {
+    vm.log.push_bytes(for_terminal(text))
+    vm.log.push('\n')
+}
+
+/// A message as Nix's logger writes it: without control sequences and with spaces for tabs,
+/// whose stops count from the start of the whole message (`filterANSIEscapes`).
+priv fn for_terminal(text: str) -> str {
+    let b = bytes_of(text)
+    let special = false
+    for c in b { if c == '\t' || c == '\r' || c == 7 || c == ESC { special = true } }
+    if !special { return text.clone() }
+    let out: Vec<u8> = []
+    let width: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '\t' {
+            out.push(' ')
+            width += 1
+            while width % 8 != 0 {
+                out.push(' ')
+                width += 1
+            }
+        } else if c == ESC {
+            if i < b.len() && b[i] == '[' {
+                i += 1
+                while i < b.len() && b[i] >= 0x20 && b[i] <= 0x3f { i += 1 }
+            }
+            i += 1
+        } else if c != '\r' && c != 7 {
+            // The later bytes of a character take no space, and neither do line ends.
+            if c >= ' ' && (c < 0x80 || c >= 0xc0) { width += 1 }
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv const ESC: u8 = 0x1b
+
+/// Which of `names` look like `name`: `Suggestions::bestMatches`.
+priv fn did_you_mean(vm: Vm, names: Vec<u32>, name: [u8]) -> str {
+    let near: Vec<(u64, u32)> = []
+    for sym in names {
+        let d = edit_distance(name, vm.name(sym))
+        if d <= 2 { near.push((d, sym)) }
+    }
+    if near.is_empty() { return "" }
+    near.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { vm.cmp_names(a.1, b.1) } }
+    if near.len() > 5 { near.truncate(5) }
+    let out = if near.len() == 1 { "Did you mean " } else { "Did you mean one of " }
+    for i in 0..near.len() {
+        if i > 0 { out.push(if i + 1 == near.len() { " or " } else { ", " }) }
+        out.push(vm.name_str(near[i].1))
+    }
+    out.push("?")
+    out
+}
+
+priv fn attr_syms(vm: Vm, set: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..attrs_len(set) { out.push(vm.key_sym(set, i)) }
+    out
+}
+
+/// How many bytes to insert, remove or replace, if it is at most 2.
+priv fn edit_distance(a: [u8], b: [u8]) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    if n > m + 2 || m > n + 2 { return 3 }
+    let row: Vec<u64> = []
+    for j in 0..m + 1 { row.push(j) }
+    for i in 0..n {
+        // `row[j]` still belongs to the previous byte, and `corner` is the one before it.
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..m {
+            let replaced = if a[i] == b[j] { corner } else { corner + 1 }
+            corner = row[j + 1]
+            row[j + 1] = std.num.min(replaced, std.num.min(corner, row[j]) + 1)
+        }
+    }
+    row[m]
+}

@@ -1,0 +1,52 @@
+namespace nix_expr.vm
+
+// Tests for `vm/corepkgs.blood`. The expected results come from Nix 2.35.6.
+
+test "vm corepkgs: fetchurl.nix" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"(import <nix/fetchurl.nix> { url = "http://x/y"; sha256 = "0000000000000000000000000000000000000000000000000000"; }).drvPath"#,
+                r#""/nix/store/8igv8jm1cw9fgsycs01xlr644h933c2x-y.drv""#,
+            ),
+            (
+                r#"(import <nix/fetchurl.nix> { url = "http://x/y"; hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; executable = true; }).outPath"#,
+                r#""/nix/store/6246mi7k86fq1sxr2a9f1visa50f7mdh-y""#,
+            ),
+            (
+                "builtins.functionArgs (import <nix/fetchurl.nix>)",
+                r#"{ executable = true; hash = true; impure = true; md5 = true; name = true; outputHash = true; outputHashAlgo = true; sha1 = true; sha256 = true; sha512 = true; system = true; unpack = true; url = false; }"#,
+            ),
+            ("<nix/fetchurl.nix>", "<nix/fetchurl.nix>"),
+            ("import <nix/nothing.nix>", "error: path '<nix/nothing.nix>' does not exist"),
+            ("builtins.readFile <nix/nothing.nix>", "error: file '<nix/nothing.nix>' does not exist"),
+            (
+                r#"builtins.hashFile "sha256" <nix/fetchurl.nix>"#,
+                r#""b95cd173a041baf555b071de6a9df30c45ca350f9c41ab800551ba93918f238d""#,
+            ),
+            (r#""${<nix/fetchurl.nix>}""#, r#""/nix/store/kwfa7llp72xrl3xalgwhzcvpzkx6djh9-fetchurl.nix""#),
+            ("builtins.readDir <nix/.>", r#"{ "fetchurl.nix" = "regular"; }"#),
+            ("builtins.readDir <nix/fetchurl.nix>", "error: file '<nix/fetchurl.nix>' is not a directory"),
+            ("builtins.readFileType <nix/fetchurl.nix>", r#""regular""#),
+            ("builtins.pathExists <nix/nothing.nix>", "false"),
+            ("builtins.dirOf <nix/fetchurl.nix>", "<nix/>"),
+            ("builtins.dirOf <nix/.>", "<nix/>"),
+            ("import <nix/.>", "error: file '<nix/default.nix>' does not exist"),
+            ("toString <nix/fetchurl.nix>", r#""/fetchurl.nix""#),
+            (r#"<nix/fetchurl.nix> + "/a""#, "/fetchurl.nix/a"),
+        ]) == ""
+    }
+}
+
+test "vm corepkgs: derivation" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            ("builtins.functionArgs derivation", r#"{ outputs = true; }"#),
+            ("derivation", "<LAMBDA>"),
+            (
+                r#"builtins.attrNames (derivation { name = "x"; system = "s"; builder = "/b"; })"#,
+                r#"[ "all" "builder" "drvAttrs" "drvPath" "name" "out" "outPath" "outputName" "system" "type" ]"#,
+            ),
+        ]) == ""
+    }
+}

@@ -1,0 +1,203 @@
+namespace nix_expr.vm
+
+// Tests for `vm/files.blood`.
+
+test "vm files: import, the search path and copies to the store" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-vm-files-")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        write_links(dir)?
+        assert wrong_in(dir, [
+            // Paths in a file start where the file really is, if it is a link itself.
+            ("import ./a/b", "{ file = DIR/a/file; here = DIR/a/b; }"),
+            ("import ./to-a/b", "{ file = DIR/to-a/file; here = DIR/to-a/b; }"),
+            ("import ./a/absolute", "{ file = DIR/a/file; here = DIR/a/b; }"),
+            ("import ./loop", "error: too many symbolic links encountered while traversing the path 'DIR/loop'"),
+            ("import ./a", "error: path 'DIR/a/default.nix' does not exist"),
+            ("builtins.findFile [ { prefix = \"x\"; path = ./up; } ] \"x/file\"", "DIR/a/file"),
+            ("builtins.findFile [ { prefix = \"\"; path = ./up; } ] \"b/../file\"", "DIR/a/file"),
+            ("builtins.findFile [ { prefix = \"x\"; path = ./up; } ] \"x/../file\"", "DIR/a/file"),
+            (
+                "builtins.findFile [ { prefix = \"x\"; path = ./dangling; } { prefix = \"x\"; path = ./a; } ] \"x\"",
+                "warning: Nix search path entry 'DIR/dangling' does not exist, ignoring\nDIR/a",
+            ),
+            (
+                "builtins.findFile [ { prefix = \"x\"; path = ./a; } ] \"xy\"",
+                "error: file 'xy' was not found in the Nix search path (add it using $$NIX_PATH or -I)",
+            ),
+            ("builtins.hashFile \"md5\" ./l3", "\"1cb251ec0d568de6a929b520c4aed8d1\""),
+            // From `nix-store --add` and `nix-store --add-fixed sha256`.
+            (r#""${./a/file}""#, "\"/nix/store/1xzijs8vpwwl47gprplmrdk9gdykfds4-file\""),
+            ("builtins.path { path = ./a/file; name = \"y\"; }", "\"/nix/store/521m9ib796969jllslnrpi2dspzdq6lx-y\""),
+            ("builtins.path { path = ./a/file; recursive = false; }", "\"/nix/store/6k06s5cg6swfbl803956s1macj0b5cbs-file\""),
+            ("builtins.path { path = ./a; filter = p: t: baseNameOf p == \"file\"; }", "\"/nix/store/1bp439mix3xbrahgyz0dvh00p01b8ywp-a\""),
+            ("builtins.filterSource (p: t: t != \"symlink\") ./a", "\"/nix/store/7aivlzbdfrn1y68sb91qxbfi6z438q2r-a\""),
+        ]) == ""
+    }
+}
+
+test "vm files: nothing is read unless files are allowed" {
+    provide { std.sys.SystemFs } {
+        let refused = "error: access to path '/etc/passwd' is forbidden: files are not available to this evaluation"
+        let uses = [
+            "builtins.readFile /etc/passwd",
+            "builtins.pathExists /etc/passwd",
+            "import /etc/passwd",
+            r#""${/etc/passwd}""#,
+            "builtins.path { path = /etc/passwd; }",
+            "builtins.findFile [ { prefix = \"\"; path = \"/etc/passwd\"; } ] \"x\"",
+        ]
+        for text in uses {
+            let vm = new()
+            assert shown_by(mut vm, text) == refused
+        }
+        // Those that come with Nix can always be read.
+        let vm = new()
+        assert shown_by(mut vm, "(import <nix/fetchurl.nix> { url = \"http://x/y\"; }).name") == "\"y\""
+    }
+}
+
+test "vm files: where the attributes of a set come from" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-vm-origin-")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        // Only code in a file has positions, and the result of `mapAttrs` has none.
+        let text = """
+            let
+              at = name: set:
+                let p = builtins.unsafeGetAttrPos name set; in
+                if p == null then "none" else "$${toString p.line}:$${toString p.column}";
+              s = { a = 1; b.c = 2; };
+              m = builtins.mapAttrs (name: value: value) s;
+            in
+            [
+              (at "a" s)
+              (at "a" m)
+              (at "c" m.b)
+              (at "a" (s // m))
+              (at "a" (m // s))
+              (at "a" (removeAttrs s [ "b" ]))
+              (at "a" (builtins.intersectAttrs m s))
+              (at "a" (builtins.intersectAttrs s m))
+              (at "x" (builtins.mapAttrs (name: value: { x = value; }) s).a)
+              (at "a" (builtins.functionArgs ({ a, b ? 1 }: 1)))
+              (at "a" (builtins.listToAttrs [ { name = "a"; value = 1; } ]))
+              (at "a" (builtins.groupBy (x: x) [ "a" ]))
+              (at "a" (builtins.fromJSON "{\\"a\\":1}"))
+              (at "a" { inherit (s) a; })
+              (at "a" { "$${"a"}" = 1; })
+              (at "a" rec { a.b = 1; a.c = a.b; })
+            ]
+            """
+        std.sys.Fs.write("$dir/default.nix", std.bytes.of_str(text))?
+        assert wrong_in(dir, [
+            (
+                "import ./.",
+                r#"[ "5:9" "none" "5:16" "none" "5:9" "5:9" "5:9" "none" "17:46" "18:37" "19:49" "none" "none" "22:25" "23:13" "24:17" ]"#,
+            ),
+        ]) == ""
+    }
+}
+
+test "vm files: what is not there because nothing is downloaded" {
+    provide { std.sys.SystemFs } {
+        let h = "0000000000000000000000000000000000000000000000000000"
+        let tarball = "(builtins.fetchTarball { url = \"https://a.b/c.tar.gz\"; sha256 = \"$h\"; })"
+        let file = "(builtins.fetchurl { url = \"https://a.b/c\"; sha256 = \"$h\"; })"
+        let source = "path '/nix/store/bqfq4db6nwycmkdrql9igsbrayqsw3g2-source' needs a download of 'https://a.b/c.tar.gz', which is not supported yet"
+        assert wrong_in("/nowhere", [
+            // The path is known.
+            (tarball.clone(), "\"/nix/store/bqfq4db6nwycmkdrql9igsbrayqsw3g2-source\""),
+            ("import $tarball", "error: $source"),
+            ("builtins.pathExists ($tarball + \"/x\")", "error: $source"),
+            (
+                "builtins.findFile [ { prefix = \"x\"; path = $tarball; } ] \"x/y\"",
+                "error: cannot find '/nix/store/bqfq4db6nwycmkdrql9igsbrayqsw3g2-source', since ${source.replace("/nix/store/", "")}",
+            ),
+            (
+                "builtins.readFile $file",
+                "error: path '/nix/store/cvn4rihb5c1655vcx26xa69vvvzkk9fr-c' needs a download of 'https://a.b/c', which is not supported yet",
+            ),
+            ("$tarball + toString (builtins.pathExists /nix/store/x)", "\"/nix/store/bqfq4db6nwycmkdrql9igsbrayqsw3g2-source\""),
+        ]) == ""
+    }
+}
+
+test "vm files: what an evaluation made is not in the store" {
+    provide { std.sys.SystemFs } {
+        // Nothing is written, and Nix does not either with `--eval`. It then refuses to read these.
+        let file = "(builtins.toFile \"abc\" \"1\")"
+        let refused: [str] = [
+            "builtins.readFile $file",
+            "builtins.pathExists $file",
+            "builtins.readDir $file",
+            "builtins.readFileType $file",
+            "builtins.hashFile \"md5\" $file",
+            "import $file",
+            "builtins.filterSource (a: b: true) $file",
+            "builtins.path { path = $file; name = \"n\"; }",
+        ]
+        let cases: Vec<(str, str)> = [
+            // Files come before derivations.
+            (
+                "builtins.readFile (toString (builtins.toFile \"abd\" \"2\") + (derivation { name = \"x\"; system = \"y\"; builder = \"z\"; }))",
+                "error: path '/nix/store/v3270ads2ajprq838dy2ciy48r2bg19w-abd' is not valid",
+            ),
+            (
+                "builtins.findFile [ { prefix = \"a\"; path = $file; } ] \"a\"",
+                "error: cannot find '/nix/store/kyk23kgmrm195s28vf5q0zhknii8hc9r-abc', since path 'kyk23kgmrm195s28vf5q0zhknii8hc9r-abc' is not valid",
+            ),
+            // Without the context it is a path like any other.
+            ("builtins.pathExists (builtins.unsafeDiscardStringContext $file)", "false"),
+            ("builtins.storePath $file", "\"/nix/store/kyk23kgmrm195s28vf5q0zhknii8hc9r-abc\""),
+            ("builtins.storePath \"/nix/store/nix\"", "error: 'nix' is too short to be a valid store path"),
+            ("builtins.storePath \"/nix/storex\"", "error: path '/nix/storex' is not in the Nix store"),
+            (
+                "builtins.storePath \"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-\"",
+                "error: path 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-' is not a valid store path: name must not be empty",
+            ),
+            (
+                "builtins.storePath \"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaae-b\"",
+                "error: store path 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaae-b' contains illegal base-32 character 'e'",
+            ),
+            (
+                "builtins.storePath \"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-b\"",
+                "error: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-b' can't name a store path because the hash part is not followed by a '-'",
+            ),
+        ]
+        for text in refused {
+            cases.push((text.clone(), "error: path '/nix/store/kyk23kgmrm195s28vf5q0zhknii8hc9r-abc' is not valid"))
+        }
+        assert wrong_in("/nowhere", cases) == ""
+    }
+}
+
+test "vm files: a text in the store that could have references" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-vm-store-")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        let here = "$dir/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-here"
+        let other = "$dir/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-other"
+        std.sys.Fs.create_dir(here)?
+        std.sys.Fs.create_dir(other)?
+        std.sys.Fs.create_dir("$dir/outside")?
+        let gone = "$dir/cccccccccccccccccccccccccccccccc-gone"
+        for (file, text) in [
+            ("$here/one", "1 $gone/x '$other/bin' 2"), ("$here/none", "$gone $dir/x"), ("$dir/outside/one", "$other"),
+        ] {
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+        }
+        std.sys.Fs.symlink("$here/one", "$dir/outside/link")?
+        let warning = "warning: '$here/one' mentions '$other', which is missing in the context of the text if it is a reference\n"
+        for (file, want) in [("$here/one", warning.clone()), ("$dir/outside/link", warning.clone()), ("$here/none", "")] {
+            let vm = new()
+            vm.files_allowed = true
+            vm.set_store_dir(dir)
+            let got = shown_by(mut vm, "builtins.seq (builtins.readFile \"$file\") 1")
+            assert got == "${want}1"
+        }
+    }
+}

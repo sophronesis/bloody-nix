@@ -1,0 +1,400 @@
+namespace nix_expr.vm
+
+// Value heap of the lazy evaluator.
+//
+// A Nix value is one 64-bit word: a 4-bit tag, a 28-bit field and a 32-bit index.
+// Closures and suspended expressions fit in the word itself, so a `let` binding, a
+// function argument or a list element costs 8 bytes and needs no object of its own.
+//
+//   tag      bits 4..32           bits 32..64
+//   IMM      which immediate      -
+//   INT      a 60-bit signed integer in bits 4..64
+//   BIG      -                    index of a 64-bit integer
+//   FLT      -                    index of the float's bits
+//   STR      -                    index of [offset][length | context << 32]
+//   PATH     -                    same object as STR, context 0
+//   ATTRS    length               index of [env | keys << 32][value]..
+//   LIST     length               index of the first element
+//   LAM      lambda node          environment
+//   PRIM     primop id            -
+//   PAPP     arguments held       index of [primop id][argument]..
+//   REF      -                    index of the cell that owns the value
+//   SUSP     expression node      environment
+//   APP      entry number         index of a lazy application descriptor
+//   HOLE     0, 1 or an error     a cell that is being evaluated, is not set yet, or
+//                                 failed: then this is the index of its error, plus one
+//
+// A cell is one word of the heap: an environment slot, a list element or an attribute
+// value. Copying a cell that is not evaluated yet copies a REF to it, so every value is
+// computed once. A set, a list or a function stays in the cell it was made in, and the copies
+// are REFs. Nothing is freed: an evaluation keeps its heap until the `Vm` is dropped.
+//
+// The names and positions of an attribute set live in a separate key array
+// (`symbol << 32 | position`, sorted), which all sets built by one expression share.
+// An environment is [parent environment][slot]..; a set doubles as the environment of
+// its own `rec` bindings.
+
+pub const T_IMM: u64 = 0
+pub const T_INT: u64 = 1
+pub const T_BIG: u64 = 2
+pub const T_FLT: u64 = 3
+pub const T_STR: u64 = 4
+pub const T_PATH: u64 = 5
+/// Of a set, a list or a function (the tags from here to `REF`), `==` and printing can tell
+/// whether it is the same one or a copy. See `Vm.owner`.
+pub const T_ATTRS: u64 = 6
+pub const T_LIST: u64 = 7
+pub const T_LAM: u64 = 8
+pub const T_PRIM: u64 = 9
+pub const T_PAPP: u64 = 10
+/// Every tag from here on is not a value yet.
+pub const T_REF: u64 = 11
+pub const T_SUSP: u64 = 12
+pub const T_APP: u64 = 13
+pub const T_HOLE: u64 = 14
+
+pub const NULL: u64 = 0
+pub const FALSE: u64 = 16
+pub const TRUE: u64 = 32
+/// Is being evaluated.
+pub const HOLE: u64 = 14
+/// Is not set yet.
+pub const UNSET: u64 = 30
+pub const EMPTY_LIST: u64 = 7
+
+pub const MID_MAX: u64 = 0xfff_ffff
+pub const LOW32: u64 = 0xffff_ffff
+
+@inline(always)
+pub fn tag(w: u64) -> u64 { w & 15 }
+
+@inline(always)
+pub fn mid(w: u64) -> u64 { (w >> 4) & MID_MAX }
+
+@inline(always)
+pub fn idx(w: u64) -> u64 { w >> 32 }
+
+@inline(always)
+pub fn pack(t: u64, m: u64, i: u64) -> u64 { t | (m << 4) | (i << 32) }
+
+@inline(always)
+pub fn is_lazy(w: u64) -> bool { (w & 15) >= T_REF }
+
+@inline(always)
+pub fn from_bool(b: bool) -> u64 { if b { TRUE } else { FALSE } }
+
+/// The number of attributes of a set.
+@inline(always)
+pub fn attrs_len(w: u64) -> u64 { mid(w) }
+
+@derive(Copy)
+priv struct Sym {
+    off: u64
+    len: u32
+    hash: u32
+    /// The first eight bytes, big-endian: settles most comparisons of two names.
+    rank: u64
+    /// The name as a string value, made on first use.
+    word: u64
+}
+
+pub const EMPTY_ATTRS: u64 = 0x1_0000_0006
+
+/// The bytes of a string.
+@inline(always)
+pub fn bytes_of(s: [u8]) -> [u8] from { s } { s }
+
+@overflow(wrap)
+priv fn hash_bytes(b: [u8]) -> u64 {
+    let n = b.len()
+    let h: u64 = n * 0x9e37_79b9_7f4a_7c15
+    let i: u64 = 0
+    while i + 8 <= n {
+        h = (h ^ std.bytes.load_u64_le(b, i)) * 0xff51_afd7_ed55_8ccd
+        h = h ^ (h >> 32)
+        i += 8
+    }
+    let tail: u64 = 0
+    while i < n {
+        tail = (tail << 8) | b[i].to_u64()
+        i += 1
+    }
+    h = (h ^ tail) * 0xc4ce_b9fe_1a85_ec53
+    h ^ (h >> 29)
+}
+
+/// The symbol for `s`, or 0 when no such name was seen yet.
+priv fn Vm.find_sym(vm: Vm, s: [u8], h: u64) -> u32 {
+    let mask = vm.sym_tab.len() - 1
+    let short = h.to_u32()
+    let i = h & mask
+    while true {
+        let id = vm.sym_tab[i]
+        if id == 0 { return 0 }
+        let e = vm.syms[id.to_u64()]
+        if e.hash == short && e.len.to_u64() == s.len()
+            && std.bytes.eq(vm.bytes.view_of()[e.off..e.off + e.len.to_u64()], s) {
+            return id
+        }
+        i = (i + 1) & mask
+    }
+    0
+}
+
+priv fn Vm.add_sym(mut vm: Vm, off: u64, len: u64, h: u64) -> u32 {
+    let id = vm.syms.len().to_u32()
+    let rank: u64 = 0
+    for i in 0..8 { rank = (rank << 8) | (if i < len { vm.bytes[off + i].to_u64() } else { 0 }) }
+    vm.syms.push(Sym { off: off, len: len.to_u32(), hash: h.to_u32(), rank: rank, word: 0 })
+    vm.bound.push(0)
+    if vm.syms.len() * 2 > vm.sym_tab.len() {
+        let size = vm.sym_tab.len() * 4
+        vm.sym_tab = Vec.filled<u32>(size, 0u32)
+        for k in 1..vm.syms.len() {
+            let full = hash_bytes(vm.name(k.to_u32()))
+            vm.place_sym(full, k.to_u32())
+        }
+    } else {
+        vm.place_sym(h, id)
+    }
+    id
+}
+
+priv fn Vm.place_sym(mut vm: Vm, h: u64, id: u32) {
+    let mask = vm.sym_tab.len() - 1
+    let i = h & mask
+    while vm.sym_tab[i] != 0 { i = (i + 1) & mask }
+    vm.sym_tab[i] = id
+}
+
+/// The symbol for the name `s`.
+pub fn Vm.intern(mut vm: Vm, s: [u8]) -> u32 {
+    let h = hash_bytes(s)
+    let id = vm.find_sym(s, h)
+    if id != 0 { return id }
+    let off = vm.bytes.len()
+    vm.bytes.push_bytes(s)
+    vm.add_sym(off, s.len(), h)
+}
+
+/// The symbol for a name that is already in `Vm.bytes`.
+pub fn Vm.intern_at(mut vm: Vm, off: u64, len: u64) -> u32 {
+    let h = hash_bytes(vm.bytes.view_of()[off..off + len])
+    let id = vm.find_sym(vm.bytes.view_of()[off..off + len], h)
+    if id != 0 { return id }
+    vm.add_sym(off, len, h)
+}
+
+/// The text of a symbol.
+pub fn Vm.name(vm: Vm, sym: u32) -> [u8] from { vm } {
+    let e = vm.syms[sym.to_u64()]
+    vm.bytes.view_of()[e.off..e.off + e.len.to_u64()]
+}
+
+/// The text of a symbol.
+pub fn Vm.name_str(vm: Vm, sym: u32) -> str { std.text.from_utf8_lossy(vm.name(sym)) }
+
+/// A name for a message: quoted unless it is an identifier.
+priv fn shown_name(vm: Vm, sym: u32) -> str {
+    let out: Vec<u8> = []
+    push_attr_name(mut out, vm.name(sym))
+    std.text.from_utf8_lossy(out)
+}
+
+/// A symbol as a string value.
+pub fn Vm.name_word(mut vm: Vm, sym: u32) -> u64 {
+    let i = sym.to_u64()
+    let w = vm.syms[i].word
+    if w != 0 { return w }
+    let off = vm.syms[i].off
+    let len = vm.syms[i].len.to_u64()
+    let made = vm.str_at(off, len, 0)
+    vm.syms[i].word = made
+    made
+}
+
+pub fn Vm.int(mut vm: Vm, x: i64) -> u64 {
+    let w = x.to_u64() << 4
+    if (w.to_i64() >> 4) == x { return w | T_INT }
+    let i = vm.words.len()
+    vm.words.push(x.to_u64())
+    pack(T_BIG, 0, i)
+}
+
+@inline(always)
+pub fn is_int(w: u64) -> bool { tag(w) == T_INT || tag(w) == T_BIG }
+
+@inline(always)
+pub fn Vm.as_int(vm: Vm, w: u64) -> i64 {
+    if tag(w) == T_INT { w.to_i64() >> 4 } else { vm.words[idx(w)].to_i64() }
+}
+
+pub fn Vm.float(mut vm: Vm, x: f64) -> u64 {
+    let i = vm.words.len()
+    vm.words.push(x.to_bits())
+    pack(T_FLT, 0, i)
+}
+
+@inline(always)
+pub fn Vm.as_float(vm: Vm, w: u64) -> f64 { std.f64.from_bits(vm.words[idx(w)]) }
+
+/// A string over text that is already in `Vm.bytes`.
+pub fn Vm.str_at(mut vm: Vm, off: u64, len: u64, ctx: u64) -> u64 {
+    let i = vm.words.len()
+    vm.words.push(off)
+    vm.words.push(len | (ctx << 32))
+    pack(T_STR, 0, i)
+}
+
+/// A string with a copy of `s`.
+pub fn Vm.str_of(mut vm: Vm, s: [u8], ctx: u64) -> u64 {
+    let off = vm.bytes.len()
+    vm.bytes.push_bytes(s)
+    vm.str_at(off, s.len(), ctx)
+}
+
+/// The path value with the text at `off`.
+pub fn Vm.path_at(mut vm: Vm, off: u64, len: u64) -> u64 {
+    let w = vm.str_at(off, len, 0)
+    pack(T_PATH, 0, idx(w))
+}
+
+pub fn Vm.path_of(mut vm: Vm, s: [u8]) -> u64 {
+    let w = vm.str_of(s, 0)
+    pack(T_PATH, 0, idx(w))
+}
+
+@inline(always)
+pub fn Vm.text_off(vm: Vm, w: u64) -> u64 { vm.words[idx(w)] }
+
+@inline(always)
+pub fn Vm.text_len(vm: Vm, w: u64) -> u64 { vm.words[idx(w) + 1] & LOW32 }
+
+/// The context of a string, or 0: the index of [count][element symbol]..
+@inline(always)
+pub fn Vm.context(vm: Vm, w: u64) -> u64 { vm.words[idx(w) + 1] >> 32 }
+
+/// The bytes of a string or a path.
+pub fn Vm.text(vm: Vm, w: u64) -> [u8] from { vm } {
+    let i = idx(w)
+    let off = vm.words[i]
+    vm.bytes.view_of()[off..off + (vm.words[i + 1] & LOW32)]
+}
+
+pub fn Vm.text_str(vm: Vm, w: u64) -> str { std.text.from_utf8_lossy(vm.text(w)) }
+
+/// Appends a copy of `Vm.bytes[off..off + len]` to `Vm.bytes`.
+pub fn Vm.dup_bytes(mut vm: Vm, off: u64, len: u64) {
+    if len == 0 { return }
+    let at = vm.bytes.len()
+    vm.bytes.resize_u8(at + len, 0)
+    vm.bytes.copy_within(at, off, len)
+}
+
+/// `n` cells that are not set yet.
+pub fn Vm.alloc(mut vm: Vm, n: u64) -> u64 {
+    let i = vm.words.len()
+    for _ in 0..n { vm.words.push(UNSET) }
+    i
+}
+
+/// What a second holder of a cell keeps: its value, or a reference to the cell.
+@inline(always)
+pub fn Vm.share(vm: Vm, cell: u64) -> u64 {
+    let w = vm.words[cell]
+    if tag(w) < T_ATTRS || tag(w) == T_REF { w } else { pack(T_REF, 0, cell) }
+}
+
+/// The cell in which the value of `cell` was made. Functions are equal if they have the
+/// same one, sets and lists are then equal without a look at what is in them.
+pub fn Vm.owner(vm: Vm, cell: u64) -> u64 {
+    let c = cell
+    while tag(vm.words[c]) == T_REF { c = idx(vm.words[c]) }
+    c
+}
+
+@inline(always)
+pub fn list(start: u64, len: u64) -> u64 { pack(T_LIST, len, start) }
+
+/// The set over the values at `obj + 1` with the key array of `obj`.
+@inline(always)
+pub fn attrs(obj: u64, len: u64) -> u64 { pack(T_ATTRS, len, obj) }
+
+/// The first key of a set.
+@inline(always)
+pub fn Vm.keys(vm: Vm, w: u64) -> u64 { vm.words[idx(w)] >> 32 }
+
+/// The name of attribute `i` of a set.
+@inline(always)
+pub fn Vm.key_sym(vm: Vm, w: u64, i: u64) -> u32 { (vm.words[vm.keys(w) + i] >> 32).to_u32() }
+
+/// The position of the attribute in the cell `cell` of a set, 0 if it has none.
+@inline(always)
+pub fn Vm.attr_pos(vm: Vm, w: u64, cell: u64) -> u32 { vm.words[vm.keys(w) + (cell - idx(w) - 1)].to_u32() }
+
+/// Names in the order of their bytes.
+pub fn Vm.cmp_names(vm: Vm, a: u32, b: u32) -> std.Ordering {
+    let x = vm.syms[a.to_u64()].rank
+    let y = vm.syms[b.to_u64()].rank
+    if x != y { return x.cmp(y) }
+    std.bytes.cmp(vm.name(a), vm.name(b))
+}
+
+/// The attributes of a set, as indices, in the order of their names.
+pub fn Vm.name_order(vm: Vm, w: u64) -> Vec<u64> {
+    let n = attrs_len(w)
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
+    for i in 0..n { pairs.push((vm.syms[vm.key_sym(w, i).to_u64()].rank, i)) }
+    pairs.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { vm.cmp_names(vm.key_sym(w, a.1), vm.key_sym(w, b.1)) } }
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for p in pairs { out.push(p.1) }
+    out
+}
+
+/// The cell of attribute `sym`, or 0.
+pub fn Vm.find(vm: Vm, w: u64, sym: u32) -> u64 {
+    let obj = idx(w)
+    let i = vm.find_key(vm.words[obj] >> 32, attrs_len(w), sym)
+    if i == NOT_FOUND { 0 } else { obj + 1 + i }
+}
+
+pub const NOT_FOUND: u64 = u64.MAX
+
+/// The entry of `sym` in a sorted key array, or `NOT_FOUND`.
+priv fn Vm.find_key(vm: Vm, keys: u64, n: u64, sym: u32) -> u64 {
+    let want = sym.to_u64()
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let m = (lo + hi) >> 1
+        if (vm.words[keys + m] >> 32) < want { lo = m + 1 } else { hi = m }
+    }
+    if lo < n && (vm.words[keys + lo] >> 32) == want { lo } else { NOT_FOUND }
+}
+
+/// A set from `(symbol << 32 | position, value)` pairs in any order. Of several entries
+/// with one name the first wins.
+pub fn Vm.make_attrs(mut vm: Vm, mut entries: Vec<(u64, u64)>) -> u64 {
+    if entries.is_empty() { return EMPTY_ATTRS }
+    entries.sort_by { a, b => (a.0 >> 32).cmp(b.0 >> 32) }
+    let keys = vm.words.len()
+    let n: u64 = 0
+    let last: u64 = 0
+    for e in entries {
+        if e.0 >> 32 != last {
+            vm.words.push(e.0)
+            last = e.0 >> 32
+            n += 1
+        }
+    }
+    let obj = vm.words.len()
+    vm.words.push(keys << 32)
+    last = 0
+    for e in entries {
+        if e.0 >> 32 != last {
+            vm.words.push(e.1)
+            last = e.0 >> 32
+        }
+    }
+    attrs(obj, n)
+}

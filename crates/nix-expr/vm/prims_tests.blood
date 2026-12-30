@@ -1,0 +1,128 @@
+namespace nix_expr.vm
+
+// Tests for `vm/prims.blood`. The expected results come from Nix 2.35.6.
+
+test "vm prims: types" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"map builtins.typeOf [ 1 1.0 "a" /a null true [ ] { } (x: x) builtins.add (builtins.add 1) ]"#,
+                r#"[ "int" "float" "string" "path" "null" "bool" "list" "set" "lambda" "lambda" "lambda" ]"#,
+            ),
+            ("builtins.isNull null", "true"),
+            (r#"builtins.isAttrs { }"#, "true"),
+            (r#"builtins.isPath "/a""#, "false"),
+            ("builtins.isFloat 1", "false"),
+            ("builtins.isInt 1", "true"),
+            ("builtins.isBool null", "false"),
+            (r#"builtins.isString "a""#, "true"),
+            ("builtins.isList [ ]", "true"),
+        ]) == ""
+    }
+}
+
+test "vm prims: errors that can be caught" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            ("builtins.tryEval 1", r#"{ success = true; value = 1; }"#),
+            (r#"builtins.tryEval (throw "a")"#, r#"{ success = false; value = false; }"#),
+            ("builtins.tryEval (assert false; 1)", r#"{ success = false; value = false; }"#),
+            (r#"builtins.tryEval (abort "a")"#, "error: evaluation aborted with the following error message: 'a'"),
+            (r#"builtins.tryEval (1 + "a")"#, "error: cannot add a string to an integer"),
+            (r#"(builtins.tryEval { a = throw "a"; }).success"#, "true"),
+            ("builtins.tryEval (let x = x; in x)", "error: infinite recursion encountered"),
+            ("builtins.tryEval <nothing>", r#"{ success = false; value = false; }"#),
+            (
+                r#"let x = throw "a"; in [ (builtins.tryEval x).success (builtins.tryEval x).success ]"#,
+                "[ false false ]",
+            ),
+        ]) == ""
+    }
+}
+
+test "vm prims: evaluation on purpose" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            ("builtins.seq 1 2", "2"),
+            (r#"builtins.seq (throw "a") 2"#, "error: a"),
+            (r#"builtins.seq { a = throw "a"; } 2"#, "2"),
+            (r#"builtins.deepSeq { a = throw "a"; } 2"#, "error: a"),
+            (
+                r#"builtins.deepSeq { b = throw "b"; a = throw "a"; name = throw "name"; value = throw "value"; } 1"#,
+                "error: name",
+            ),
+            (r#"builtins.deepSeq (let s = { x = s; }; in s) 3"#, "3"),
+            (
+                r#"builtins.trace "a" 1"#,
+                r#"trace: a
+1"#,
+            ),
+            (
+                r#"builtins.trace { a = 1; } 1"#,
+                r#"trace: { a = 1; }
+1"#,
+            ),
+            (r#"builtins.traceVerbose "a" 1"#, "1"),
+            (
+                r#"builtins.warn "a" 1"#,
+                r#"evaluation warning: a
+1"#,
+            ),
+            ("builtins.warn 1 1", "error: expected a string but found an integer: 1"),
+            (r#"builtins.addErrorContext "a" (throw "b")"#, "error: b"),
+        ]) == ""
+    }
+}
+
+test "vm prims: names and versions" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"builtins.compareVersions "1.2" "1.10""#, "-1"),
+            (r#"builtins.compareVersions "1.0pre1" "1.0""#, "-1"),
+            (r#"builtins.compareVersions "a" "1""#, "-1"),
+            (r#"builtins.compareVersions "1.0" "1.0""#, "0"),
+            (r#"builtins.splitVersion "1.2pre3-4""#, r#"[ "1" "2" "pre" "3" "4" ]"#),
+            (r#"builtins.parseDrvName "hello-2.12.1""#, r#"{ name = "hello"; version = "2.12.1"; }"#),
+            (r#"builtins.parseDrvName "a-b""#, r#"{ name = "a-b"; version = ""; }"#),
+            (r#"builtins.parseDrvName "a-1b-2""#, r#"{ name = "a"; version = "1b-2"; }"#),
+            ("builtins.langVersion", "6"),
+            ("builtins.nixVersion", r#""2.35.6""#),
+            ("builtins.storeDir", r#""/nix/store""#),
+        ]) == ""
+    }
+}
+
+test "vm prims: arguments of the wrong type" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            ("builtins.length 1", "error: expected a list but found an integer: 1"),
+            ("builtins.head [ ]", "error: 'builtins.head' called on an empty list"),
+            ("builtins.tail [ ]", "error: 'builtins.tail' called on an empty list"),
+            ("builtins.stringLength 1", "error: cannot coerce an integer to a string: 1"),
+            ("builtins.attrNames [ ]", "error: expected a set but found a list: [ ]"),
+            (r#"builtins.hashString "md5"  1"#, "error: expected a string but found an integer: 1"),
+            (
+                r#"builtins.hashString "x" "a""#,
+                "error: unknown hash algorithm 'x', expect 'blake3', 'md5', 'sha1', 'sha256', or 'sha512'",
+            ),
+            (r#"builtins.add 1 "a""#, r#"error: expected an integer but found a string: "a""#),
+            ("builtins.elemAt [ 1 ] 1", "error: 'builtins.elemAt' called with index 1 on a list of size 1"),
+            ("builtins.genList 1 9223372036854775807", "error: expected a function but found an integer: 1"),
+            ("builtins.genList (x: x) (-1)", "error: cannot create list of size -1"),
+            ("builtins.elemAt [ 1 ] (-1)", "error: 'builtins.elemAt' called with index -1 on a list of size 1"),
+            (r#"builtins.substring (-1) 1 "a""#, "error: negative start position in 'substring'"),
+            ("builtins.map 1 [ 1 ]", "error: expected a function but found an integer: 1"),
+            ("builtins.filter (x: 1) [ 1 ]", "error: expected a Boolean but found an integer: 1"),
+            (r#"builtins.listToAttrs [ { } ]"#, "error: attribute 'name' missing"),
+            (r#"builtins.listToAttrs [ { name = "a"; } ]"#, "error: attribute 'value' missing"),
+            (r#"builtins.listToAttrs [ { name = 1; } ]"#, "error: expected a string but found an integer: 1"),
+            ("builtins.concatStringsSep 1 [ ]", "error: expected a string but found an integer: 1"),
+            (r#"builtins.genList (x: x) "a""#, r#"error: expected an integer but found a string: "a""#),
+            ("builtins.foldl' 1 2 3", "error: expected a function but found an integer: 1"),
+            ("builtins.sort (a: b: 1) [ 1 2 ]", "error: expected a Boolean but found an integer: 1"),
+            (r#"builtins.bitAnd 1 "a""#, r#"error: expected an integer but found a string: "a""#),
+            ("builtins.fromJSON 1", "error: expected a string but found an integer: 1"),
+            ("builtins.foo", "error: attribute 'foo' missing"),
+        ]) == ""
+    }
+}

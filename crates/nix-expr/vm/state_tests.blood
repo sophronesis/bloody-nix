@@ -1,0 +1,79 @@
+namespace nix_expr.vm
+
+// Tests for `vm/state.blood`. The expected results come from Nix 2.35.6.
+
+test "vm state: depth" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"let f = x: { type = "derivation"; outPath = f x; }; in f 1 == f 1"#,
+                "error: stack overflow; max-call-depth exceeded",
+            ),
+            (
+                r#"let f = x: { n = f x; }; in builtins.toJSON (f 1)"#,
+                "error: stack overflow; max-call-depth exceeded",
+            ),
+            (
+                r#"let f = x: { n = f x; }; in builtins.toXML (f 1)"#,
+                "error: stack overflow; max-call-depth exceeded",
+            ),
+            (
+                r#"let f = x: { n = f x; }; in builtins.deepSeq (f 1) 1"#,
+                "error: stack overflow; max-call-depth exceeded",
+            ),
+            ("let f = x: [ (f x) ]; in f 1 == f 1", "error: stack overflow; max-call-depth exceeded"),
+            (r#"let f = x: { outPath = f x; }; in "${f 1}""#, "error: stack overflow; max-call-depth exceeded"),
+            (r#"let f = { __functor = self: self; }; in f 1"#, "error: stack overflow; max-call-depth exceeded"),
+            (r#"let s = { a = s; }; in builtins.toJSON s"#, "error: stack overflow; max-call-depth exceeded"),
+            ("let l = [ l ]; in toString l", "error: stack overflow; max-call-depth exceeded"),
+            ("let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 1000", "1000"),
+            ("let f = n: 1 + f (n + 1); in f 0", "error: stack overflow; max-call-depth exceeded"),
+            ("let l = n: if n == 0 then [ ] else [ (l (n - 1)) ]; in builtins.deepSeq (l 1000) 1", "1"),
+        ]) == ""
+    }
+}
+
+test "vm state: an evaluation can go on after an error" {
+    provide { std.sys.SystemFs } {
+        let vm = new()
+        let failures = ["1 + \"a\"", "let f = x: 1 + f x; in f 1", "throw \"a\"", "builtins.map (x: x.a) 1", "("]
+        for text in failures {
+            let m = vm.mark()
+            let r: Result<u64, Fail> = try { .Ok(vm.eval_text(text, "/")?) } catch { e => .Err(e) }
+            assert r.is_err()
+            vm.reset(m)
+            let v = vm.eval_text("(x: x + 1) 41", "/")?
+            assert vm.as_int(v) == 42
+        }
+    }
+}
+
+test "vm state: the kinds of errors" {
+    provide { std.sys.SystemFs } {
+        let cases: [(str, Fail)] = [
+            ("throw \"a\"", .Throw),
+            ("assert false; 1", .Assert),
+            ("abort \"a\"", .Abort),
+            ("1 +", .Syntax),
+            ("a", .Undefined),
+            ("{ }.a", .Missing),
+            ("1 + \"a\"", .Type),
+            ("let x = x; in x", .Recursion),
+            ("9223372036854775807 + 1", .Overflow),
+            ("1 / 0", .DivZero),
+            ("({ a }: a) { }", .MissingArg),
+            ("({ }: 1) { a = 1; }", .UnexpectedArg),
+            ("builtins.elemAt [ ] 0", .Index),
+            ("builtins.head [ ]", .EmptyList),
+            ("let f = x: f x; in f 1", .Depth),
+            ("builtins.match \"(\" \"\"", .Regex),
+            ("builtins.toFile \"\" \"\"", .Other),
+        ]
+        for c in cases {
+            let vm = new()
+            let kind: Option<Fail> = .None
+            try { let _ = vm.eval_text(c.0, "/")? } catch { e => { kind = .Some(e) } }
+            assert kind == .Some(c.1)
+        }
+    }
+}

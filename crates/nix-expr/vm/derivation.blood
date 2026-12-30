@@ -1,0 +1,658 @@
+namespace nix_expr.vm
+
+// `derivationStrict`: from an attribute set to a store derivation and its paths.
+//
+// Every derivation is hashed three times, over its text (an "ATerm"):
+//   masked   without its output paths, inputs replaced by their hashes: gives the outputs' paths
+//   real     as it is in the store: gives the path of the `.drv` file
+//   input    with its output paths, inputs replaced by their hashes: what a user of this
+//            derivation puts in place of its path
+// So a path depends on everything the build depends on, but not on how a fixed output,
+// whose contents are known, is fetched.
+
+/// A store derivation that something can depend on.
+priv struct Drv {
+    path: u32
+    /// The hash users put in place of `path`, in base 16.
+    hash: str
+    /// The output is known by its contents.
+    fixed: bool
+    outputs: Vec<u32>
+    /// Inputs: `(derivation, output)` and other store paths, for the closure.
+    drvs: Vec<(u32, u32)>
+    srcs: Vec<u32>
+}
+
+/// A derivation while its attributes are read.
+priv struct Draft {
+    name: Vec<u8>
+    /// Strings: arguments, and the environment sorted by name.
+    args: Vec<u64>
+    env: Vec<(u32, u64)>
+    builder: u64
+    system: u64
+    /// The symbol `out`.
+    out: u32
+    outputs: Vec<u32>
+    /// `outputHash`, or 0.
+    hash: u64
+    algo: Option<nix_util.hash.HashAlgorithm>
+    recursive: bool
+    ctx: u64
+    drvs: Vec<(u32, u32)>
+    srcs: Vec<u32>
+}
+
+/// `builtins.derivationStrict`: `{ drvPath, <output> = <path>; .. }`.
+priv fn derivation_strict(mut vm: Vm, arg: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let set = want_attrs(mut vm, arg, pos)?
+    let cell = vm.find(set, vm.s.name)
+    if cell == 0 { fail no_attr(mut vm, set, vm.s.name, pos) }
+    let name = want_plain_string(mut vm, vm.share(cell), pos) catch { e =>
+        fail vm.while_(e, "while evaluating the derivation attribute 'name'", 0)
+    }
+    let text = vm.text_str(name)
+    derive(mut vm, set, name, pos) catch { e => fail vm.while_(e, "while evaluating derivation '$text'", 0) }
+}
+
+priv fn derive(mut vm: Vm, set: u64, name: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    if !is_store_name(vm.text(name)) {
+        let why = name_problem(vm.text(name))
+        fail vm.err(.Other, "invalid derivation name: $why. Please pass a different 'name'.", pos)
+    }
+    let empty = vm.empty_str
+    let out = vm.intern("out")
+    let d = Draft {
+        name: [], args: [], env: [], builder: empty, system: empty, out: out, outputs: [out],
+        hash: 0, algo: .None, recursive: false, ctx: 0, drvs: [], srcs: [],
+    }
+    d.name.push_bytes(vm.text(name))
+    let structured = bool_attr(mut vm, set, vm.s.structured_attrs, pos)?
+    let ignore_nulls = bool_attr(mut vm, set, vm.s.ignore_nulls, pos)?
+    let json: Vec<u8> = []
+    json.push('{')
+    for i in vm.name_order(set) {
+        let sym = vm.key_sym(set, i)
+        if sym == vm.s.ignore_nulls { continue }
+        read_attr(mut vm, mut d, mut json, sym, idx(set) + 1 + i, structured, ignore_nulls, pos) catch { e => {
+            let s = vm.name_str(sym)
+            fail vm.while_(e, "while evaluating attribute '$s'", vm.words[vm.keys(set) + i].to_u32())
+        } }
+    }
+    if structured {
+        json.push('}')
+        let w = vm.str_of(json, 0)
+        put_env(vm, mut d, vm.s.json, w)
+    }
+    split_context(mut vm, mut d, pos)?
+    if vm.text_len(d.builder) == 0 { fail vm.err(.Other, "required attribute 'builder' missing", pos) }
+    if vm.text_len(d.system) == 0 { fail vm.err(.Other, "required attribute 'system' missing", pos) }
+    if std.bytes.ends_with(d.name, b".drv") {
+        fail vm.err(.Other, "derivation names are allowed to end in '.drv' only if they produce a single derivation file", pos)
+    }
+    finish(mut vm, d, pos)?
+}
+
+priv fn bool_attr(mut vm: Vm, set: u64, sym: u32, pos: u32) -> bool needs { std.sys.Fs } fails { Fail } {
+    let cell = vm.find(set, sym)
+    if cell == 0 { return false }
+    want_bool(mut vm, vm.share(cell), pos)?
+}
+
+/// Attributes that `outputChecks` replaces for derivations with structured attributes.
+priv const OUTPUT_CHECKS: [str; 6] = [
+    "allowedReferences", "allowedRequisites", "disallowedReferences", "disallowedRequisites", "maxClosureSize", "maxSize",
+]
+
+/// Adds one attribute to the draft.
+priv fn read_attr(
+    mut vm: Vm, mut d: Draft, mut json: Vec<u8>, sym: u32, cell: u64, structured: bool, ignore_nulls: bool, pos: u32,
+) needs { std.sys.Fs } fails { Fail } {
+    if ignore_nulls && force(mut vm, cell)? == NULL { return }
+    if sym == vm.s.content_addressed || sym == vm.s.impure {
+        if want_bool(mut vm, vm.share(cell), pos)? {
+            let what = if sym == vm.s.impure { "impure-derivations" } else { "ca-derivations" }
+            fail vm.err(.Other, "experimental Nix feature '$what' is disabled", pos)
+        }
+        return
+    }
+    if sym == vm.s.args {
+        let l = want_list(mut vm, vm.share(cell), pos)?
+        for i in 0..mid(l) {
+            let x = force(mut vm, idx(l) + i)?
+            let s = coerce(mut vm, x, true, true, pos)?
+            d.ctx = merge_context(mut vm, d.ctx, vm.context(s))
+            d.args.push(s)
+        }
+        return
+    }
+    if structured {
+        if sym == vm.s.structured_attrs { return }
+        if json.len() > 1 { json.push(',') }
+        push_json_string(mut json, vm.name(sym)) catch { _ => fail bad_utf8(mut vm, vm.name(sym).to_vec(), JSON_ENV, pos) }
+        json.push(':')
+        to_json(mut vm, mut json, vm.share(cell), JSON_ENV, mut d.ctx, pos)?
+        if sym == vm.s.builder {
+            d.builder = want_string(mut vm, vm.share(cell), pos)?
+            d.ctx = merge_context(mut vm, d.ctx, vm.context(d.builder))
+        } else if sym == vm.s.system {
+            d.system = want_plain_string(mut vm, vm.share(cell), pos)?
+        } else if sym == vm.s.output_hash {
+            d.hash = want_plain_string(mut vm, vm.share(cell), pos)?
+        } else if sym == vm.s.output_hash_algo {
+            let s = want_plain_string(mut vm, vm.share(cell), pos)?
+            d.algo = hash_algo_opt(mut vm, vm.text_str(s), pos)?
+        } else if sym == vm.s.output_hash_mode {
+            let s = want_plain_string(mut vm, vm.share(cell), pos)?
+            read_hash_mode(mut vm, mut d, s, pos)?
+        } else if sym == vm.s.outputs {
+            let l = want_list(mut vm, vm.share(cell), pos)?
+            let names: Vec<u32> = []
+            for i in 0..mid(l) {
+                let s = want_plain_string(mut vm, vm.share(idx(l) + i), pos)?
+                names.push(intern_text(mut vm, s))
+            }
+            read_outputs(mut vm, mut d, names, pos)?
+        }
+        for check in OUTPUT_CHECKS {
+            if !std.bytes.eq(vm.name(sym), check) { continue }
+            let what = "In a derivation named '${std.text.from_utf8_lossy(d.name)}', 'structuredAttrs' disables the effect of"
+            log_line(mut vm, "warning: $what the derivation attribute '$check'; use 'outputChecks.<output>.$check' instead")
+        }
+        return
+    }
+    let v = force(mut vm, cell)?
+    let s = coerce(mut vm, v, true, true, pos)?
+    d.ctx = merge_context(mut vm, d.ctx, vm.context(s))
+    d.env.push((sym, s))
+    if sym == vm.s.builder {
+        d.builder = s
+    } else if sym == vm.s.system {
+        d.system = s
+    } else if sym == vm.s.output_hash {
+        d.hash = s
+    } else if sym == vm.s.output_hash_algo {
+        d.algo = hash_algo_opt(mut vm, vm.text_str(s), pos)?
+    } else if sym == vm.s.output_hash_mode {
+        read_hash_mode(mut vm, mut d, s, pos)?
+    } else if sym == vm.s.outputs {
+        let names: Vec<u32> = []
+        let at = vm.text_off(s)
+        let end = at + vm.text_len(s)
+        while at < end {
+            let from = at
+            while at < end && !is_space(vm.bytes[at]) { at += 1 }
+            if at > from { names.push(vm.intern_at(from, at - from)) }
+            at += 1
+        }
+        read_outputs(mut vm, mut d, names, pos)?
+    }
+}
+
+@inline(always)
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn read_hash_mode(mut vm: Vm, mut d: Draft, s: u64, pos: u32) fails { Fail } {
+    let mode = vm.text_str(s)
+    if mode == "recursive" || mode == "nar" {
+        d.recursive = true
+    } else if mode == "flat" {
+        d.recursive = false
+    } else if mode == "text" || mode == "git" {
+        let what = if mode == "git" { "git-hashing" } else { "dynamic-derivations" }
+        fail vm.err(.Other, "experimental Nix feature '$what' is disabled", pos)
+    } else {
+        fail vm.err(.Other, "invalid value '$mode' for 'outputHashMode' attribute", pos)
+    }
+}
+
+/// Sets the outputs, sorted by name.
+priv fn read_outputs(mut vm: Vm, mut d: Draft, names: Vec<u32>, pos: u32) fails { Fail } {
+    d.outputs.clear()
+    for sym in names {
+        for o in d.outputs {
+            if o == sym {
+                let s = vm.name_str(sym)
+                fail vm.err(.Other, "duplicate derivation output '$s'", pos)
+            }
+        }
+        if sym == vm.s.drv_path { fail vm.err(.Other, "invalid derivation output name 'drvPath'", pos) }
+        d.outputs.push(sym)
+    }
+    if d.outputs.is_empty() { fail vm.err(.Other, "derivation cannot have an empty set of outputs", pos) }
+    d.outputs.sort_by { a, b => vm.cmp_names(a, b) }
+}
+
+/// Sets a variable of the environment, which stays sorted.
+priv fn put_env(vm: Vm, mut d: Draft, sym: u32, value: u64) {
+    let lo: u64 = 0
+    let hi = d.env.len()
+    while lo < hi {
+        let m = (lo + hi) >> 1
+        if vm.cmp_names(d.env[m].0, sym) is .Less { lo = m + 1 } else { hi = m }
+    }
+    if lo < d.env.len() && d.env[lo].0 == sym {
+        d.env[lo] = (sym, value)
+    } else {
+        put_at(mut d.env, lo, (sym, value))
+    }
+}
+
+/// Turns the contexts of all strings into inputs.
+priv fn split_context(mut vm: Vm, mut d: Draft, pos: u32) needs { std.sys.Fs } fails { Fail } {
+    if d.ctx == 0 { return }
+    let deep: Vec<u32> = []
+    for i in 1..vm.words[d.ctx] + 1 {
+        let e = vm.words[d.ctx + i].to_u32()
+        let c = vm.name(e)[0]
+        if c == '!' {
+            d.drvs.push(output_of(mut vm, e))
+        } else if c == '=' {
+            deep.push(vm.unmarked(e))
+        } else {
+            d.srcs.push(e)
+        }
+    }
+    // Everything a derivation needs, for something that builds derivations itself.
+    let seen: std.Set<u32> = std.Set.new()
+    while true {
+        let path = deep.pop() catch { NotFound => break }
+        if !seen.insert(path) { continue }
+        let k = find_drv(mut vm, path, pos)?
+        d.srcs.push(path)
+        for o in vm.drvs[k].outputs { d.drvs.push((path, o)) }
+        for s in vm.drvs[k].srcs { d.srcs.push(s) }
+        for x in vm.drvs[k].drvs { deep.push(x.0) }
+    }
+    sort_names(vm, mut d.srcs)
+    d.drvs.sort_by { a, b => if a.0 != b.0 { vm.cmp_names(a.0, b.0) } else { vm.cmp_names(a.1, b.1) } }
+    let n: u64 = 0
+    for i in 0..d.drvs.len() {
+        let x = d.drvs[i]
+        if n > 0 && d.drvs[n - 1].0 == x.0 && d.drvs[n - 1].1 == x.1 { continue }
+        d.drvs[n] = x
+        n += 1
+    }
+    d.drvs.truncate(n)
+}
+
+/// Sorts symbols by their names and drops duplicates.
+priv fn sort_names(vm: Vm, mut xs: Vec<u32>) {
+    xs.sort_by { a, b => vm.cmp_names(a, b) }
+    let n: u64 = 0
+    for i in 0..xs.len() {
+        let x = xs[i]
+        if n > 0 && xs[n - 1] == x { continue }
+        xs[n] = x
+        n += 1
+    }
+    xs.truncate(n)
+}
+
+/// The derivation and the output of a context element `!out!/nix/store/x.drv`.
+priv fn output_of(mut vm: Vm, e: u32) -> (u32, u32) {
+    let s = vm.name(e)
+    let end = std.bytes.find_byte(s, 1, s.len(), '!')
+    let out: Vec<u8> = []
+    out.push_bytes(s[1..end])
+    let drv: Vec<u8> = []
+    drv.push_bytes(s[end + 1..s.len()])
+    (vm.intern(drv), vm.intern(out))
+}
+
+/// Computes the hashes and the resulting set.
+priv fn finish(mut vm: Vm, move d: Draft, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let fixed = d.hash != 0
+    let real: Vec<u8> = []
+    let hashed: Vec<u8> = []
+    push_inputs(vm, mut real, d.drvs)
+    push_hashed_inputs(mut vm, mut hashed, d.drvs, pos)?
+
+    // Output paths and the text of the output list.
+    let paths: Vec<u64> = []
+    let outs: Vec<u8> = []
+    let mine = ""
+    if fixed {
+        if d.outputs.len() != 1 || d.outputs[0] != d.out {
+            fail vm.err(.Other, "multiple outputs are not supported in fixed-output derivations", pos)
+        }
+        let h = parse_hash(mut vm, vm.text_str(d.hash), d.algo, pos)?
+        let algo = nix_util.hash.print_hash_algo(h.algo)
+        let path = fixed_path(vm, d.recursive, algo, h.bytes, d.name)
+        let mode = if d.recursive { "r:" } else { "" }
+        outs.push_bytes("[(\"out\",\"")
+        outs.push_bytes(path)
+        outs.push_bytes("\",\"$mode$algo\",\"")
+        outs.push_bytes(nix_util.base16.encode(h.bytes))
+        outs.push_bytes("\")]")
+        let text: Vec<u8> = []
+        text.push_bytes("fixed:out:$mode$algo:")
+        text.push_bytes(nix_util.base16.encode(h.bytes))
+        text.push(':')
+        text.push_bytes(path)
+        mine = nix_util.base16.encode(sha256(text))
+        paths.push(vm.str_of(path, 0))
+    } else {
+        let empty = vm.empty_str
+        for o in d.outputs { put_env(vm, mut d, o, empty) }
+        outs.push('[')
+        for i in 0..d.outputs.len() {
+            if i != 0 { outs.push(',') }
+            outs.push('(')
+            aterm_string(mut outs, vm.name(d.outputs[i]))
+            outs.push_bytes(",\"\",\"\",\"\")")
+        }
+        outs.push(']')
+        let masked = sha256(aterm(vm, d, outs, hashed))
+        outs.clear()
+        outs.push('[')
+        for i in 0..d.outputs.len() {
+            let o = vm.name(d.outputs[i])
+            let kind: Vec<u8> = []
+            kind.push_bytes("output:")
+            kind.push_bytes(o)
+            let name = d.name.clone()
+            if d.outputs[i] != d.out {
+                name.push('-')
+                name.push_bytes(o)
+            }
+            let path = store_path(vm, kind, masked, name)
+            if i != 0 { outs.push(',') }
+            outs.push('(')
+            aterm_string(mut outs, o)
+            outs.push_bytes(",\"")
+            outs.push_bytes(path)
+            outs.push_bytes("\",\"\",\"\")")
+            paths.push(vm.str_of(path, 0))
+        }
+        outs.push(']')
+    }
+    for i in 0..d.outputs.len() { put_env(vm, mut d, d.outputs[i], paths[i]) }
+    if !fixed { mine = nix_util.base16.encode(sha256(aterm(vm, d, outs, hashed))) }
+
+    // The path of the `.drv` file, which refers to all inputs.
+    let kind: Vec<u8> = []
+    kind.push_bytes("text")
+    let refs = d.srcs.clone()
+    for x in d.drvs { refs.push(x.0) }
+    sort_names(vm, mut refs)
+    for r in refs {
+        kind.push(':')
+        kind.push_bytes(vm.name(r))
+    }
+    let file = d.name.clone()
+    file.push_bytes(".drv")
+    let drv_path = store_path(vm, kind, sha256(aterm(vm, d, outs, real)), file)
+    let sym = vm.intern(drv_path)
+
+    let result: Vec<(u64, u64)> = []
+    let elem: Vec<u8> = []
+    elem.push('=')
+    elem.push_bytes(drv_path)
+    let ctx = vm.one_context(vm.intern(elem))
+    let w = vm.str_of(drv_path, ctx)
+    result.push((vm.s.drv_path.to_u64() << 32, w))
+    for i in 0..d.outputs.len() {
+        let e = output_context(mut vm, d.outputs[i], drv_path)
+        let c = vm.one_context(e)
+        let at = vm.text_off(paths[i])
+        let n = vm.text_len(paths[i])
+        let s = vm.str_at(at, n, c)
+        result.push((d.outputs[i].to_u64() << 32, s))
+    }
+    if vm.drv_index.lookup(sym) is .None {
+        let _ = vm.drv_index.insert(sym, vm.drvs.len())
+        vm.drvs.push(Drv {
+            path: sym, hash: mine, fixed: fixed, outputs: d.outputs.clone(), drvs: d.drvs.clone(), srcs: d.srcs.clone(),
+        })
+    }
+    vm.make_attrs(mut result)
+}
+
+/// The context element for an output of a derivation.
+priv fn output_context(mut vm: Vm, out: u32, drv: [u8]) -> u32 {
+    let e: Vec<u8> = []
+    e.push('!')
+    e.push_bytes(vm.name(out))
+    e.push('!')
+    e.push_bytes(drv)
+    vm.intern(e)
+}
+
+// ---- text ----
+
+priv fn aterm(vm: Vm, d: Draft, outs: Vec<u8>, inputs: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(4096)
+    out.push_bytes("Derive(")
+    out.push_bytes(outs)
+    out.push(',')
+    out.push_bytes(inputs)
+    out.push_bytes(",[")
+    for i in 0..d.srcs.len() {
+        if i != 0 { out.push(',') }
+        out.push('"')
+        out.push_bytes(vm.name(d.srcs[i]))
+        out.push('"')
+    }
+    out.push_bytes("],")
+    aterm_string(mut out, vm.text(d.system))
+    out.push(',')
+    aterm_string(mut out, vm.text(d.builder))
+    out.push_bytes(",[")
+    for i in 0..d.args.len() {
+        if i != 0 { out.push(',') }
+        aterm_string(mut out, vm.text(d.args[i]))
+    }
+    out.push_bytes("],[")
+    for i in 0..d.env.len() {
+        if i != 0 { out.push(',') }
+        out.push('(')
+        aterm_string(mut out, vm.name(d.env[i].0))
+        out.push(',')
+        aterm_string(mut out, vm.text(d.env[i].1))
+        out.push(')')
+    }
+    out.push_bytes("])")
+    out
+}
+
+priv fn aterm_string(mut out: Vec<u8>, s: [u8]) {
+    out.push('"')
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        if c != '"' && c != '\\' && c != '\n' && c != '\r' && c != '\t' { continue }
+        out.push_bytes(s[from..i])
+        from = i + 1
+        out.push('\\')
+        out.push(if c == '\n' { 'n' } else if c == '\r' { 'r' } else if c == '\t' { 't' } else { c })
+    }
+    out.push_bytes(s[from..s.len()])
+    out.push('"')
+}
+
+/// `[("/nix/store/x.drv",["dev","out"]),..]`; `drvs` is sorted.
+priv fn push_inputs(vm: Vm, mut out: Vec<u8>, drvs: Vec<(u32, u32)>) {
+    out.push('[')
+    for i in 0..drvs.len() {
+        let x = drvs[i]
+        if i == 0 || drvs[i - 1].0 != x.0 {
+            if i != 0 { out.push_bytes("]),") }
+            out.push_bytes("(\"")
+            out.push_bytes(vm.name(x.0))
+            out.push_bytes("\",[")
+        } else {
+            out.push(',')
+        }
+        aterm_string(mut out, vm.name(x.1))
+    }
+    if !drvs.is_empty() { out.push_bytes("])") }
+    out.push(']')
+}
+
+/// The same with every derivation replaced by its hash, sorted by hash.
+priv fn push_hashed_inputs(mut vm: Vm, mut out: Vec<u8>, drvs: Vec<(u32, u32)>, pos: u32) needs { std.sys.Fs } fails { Fail } {
+    let xs: Vec<(u64, u32)> = []
+    let out_name = vm.intern("out")
+    for x in drvs {
+        let k = find_drv(mut vm, x.0, pos)?
+        xs.push((k, if vm.drvs[k].fixed { out_name } else { x.1 }))
+    }
+    xs.sort_by { a, b =>
+        let c = std.bytes.cmp(vm.drvs[a.0].hash, vm.drvs[b.0].hash)
+        if c is .Equal { vm.cmp_names(a.1, b.1) } else { c }
+    }
+    out.push('[')
+    let open = false
+    for i in 0..xs.len() {
+        let x = xs[i]
+        let same = i > 0 && std.bytes.eq(vm.drvs[xs[i - 1].0].hash, vm.drvs[x.0].hash)
+        if same && xs[i - 1].1 == x.1 { continue }
+        if same {
+            out.push(',')
+        } else {
+            if open { out.push_bytes("]),") }
+            open = true
+            out.push_bytes("(\"")
+            out.push_bytes(vm.drvs[x.0].hash)
+            out.push_bytes("\",[")
+        }
+        aterm_string(mut out, vm.name(x.1))
+    }
+    if open { out.push_bytes("])") }
+    out.push(']')
+}
+
+// ---- derivations from the store ----
+
+/// The entry of a derivation in `Vm.drvs`. One that this evaluation did not make is read
+/// from the store.
+priv fn find_drv(mut vm: Vm, path: u32, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    if vm.drv_index.lookup(path) is .Some(k) { return k }
+    let file = vm.name_str(path)
+    may_read(mut vm, file, pos)?
+    let text = std.sys.Fs.read(file) catch { _ => fail vm.err(.Other, "path '$file' is not valid", pos) }
+    let at: u64 = 0
+    let d = parse_drv(mut vm, text, mut at) catch { _ => fail vm.err(.Other, "error parsing derivation '$file'", pos) }
+    let hashed: Vec<u8> = []
+    push_hashed_inputs(mut vm, mut hashed, d.inputs, pos)?
+    let s: Vec<u8> = []
+    if d.fixed {
+        s.push_bytes("fixed:out:")
+        s.push_bytes(d.algo)
+        s.push(':')
+        s.push_bytes(d.hash)
+        s.push(':')
+        s.push_bytes(d.out_path)
+    } else {
+        // The text with nothing but the inputs replaced.
+        s.push_bytes(text.view_of()[0..d.inputs_at])
+        s.push_bytes(hashed)
+        s.push_bytes(text.view_of()[d.inputs_end..text.len()])
+    }
+    let k = vm.drvs.len()
+    let _ = vm.drv_index.insert(path, k)
+    vm.drvs.push(Drv {
+        path: path, hash: nix_util.base16.encode(sha256(s)), fixed: d.fixed, outputs: d.outputs.clone(), drvs: d.inputs.clone(), srcs: d.srcs.clone(),
+    })
+    k
+}
+
+/// What `find_drv` needs of a `.drv` file.
+priv struct Parsed {
+    outputs: Vec<u32>
+    fixed: bool
+    out_path: Vec<u8>
+    algo: Vec<u8>
+    hash: Vec<u8>
+    inputs: Vec<(u32, u32)>
+    inputs_at: u64
+    inputs_end: u64
+    srcs: Vec<u32>
+}
+
+@derive(Copy, Eq, Show)
+priv enum BadDrv { Bad }
+
+priv fn drv_char(s: Vec<u8>, mut at: u64, c: u8) fails { BadDrv } {
+    if at >= s.len() || s[at] != c { fail .Bad }
+    at += 1
+}
+
+priv fn drv_string(s: Vec<u8>, mut at: u64) -> Vec<u8> fails { BadDrv } {
+    drv_char(s, mut at, '"')?
+    let out: Vec<u8> = []
+    while true {
+        if at >= s.len() { fail .Bad }
+        let c = s[at]
+        at += 1
+        if c == '"' { break }
+        if c == '\\' {
+            if at >= s.len() { fail .Bad }
+            let e = s[at]
+            at += 1
+            out.push(if e == 'n' { '\n' } else if e == 'r' { '\r' } else if e == 't' { '\t' } else { e })
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// Whether another element of a list follows; steps over the comma or the bracket.
+priv fn drv_more(s: Vec<u8>, mut at: u64, first: bool) -> bool fails { BadDrv } {
+    if at < s.len() && s[at] == ']' {
+        at += 1
+        return false
+    }
+    if !first { drv_char(s, mut at, ',')? }
+    true
+}
+
+priv fn parse_drv(mut vm: Vm, s: Vec<u8>, mut at: u64) -> Parsed fails { BadDrv } {
+    let p = Parsed {
+        outputs: [], fixed: false, out_path: [], algo: [], hash: [], inputs: [], inputs_at: 0, inputs_end: 0, srcs: [],
+    }
+    if !std.bytes.starts_with(s, b"Derive([") { fail .Bad }
+    at = 8
+    let first = true
+    while drv_more(s, mut at, first)? {
+        first = false
+        drv_char(s, mut at, '(')?
+        p.outputs.push(vm.intern(drv_string(s, mut at)?))
+        drv_char(s, mut at, ',')?
+        p.out_path = drv_string(s, mut at)?
+        drv_char(s, mut at, ',')?
+        p.algo = drv_string(s, mut at)?
+        drv_char(s, mut at, ',')?
+        p.hash = drv_string(s, mut at)?
+        drv_char(s, mut at, ')')?
+        if !p.hash.is_empty() { p.fixed = true }
+    }
+    drv_char(s, mut at, ',')?
+    p.inputs_at = at
+    drv_char(s, mut at, '[')?
+    first = true
+    while drv_more(s, mut at, first)? {
+        first = false
+        drv_char(s, mut at, '(')?
+        let drv = vm.intern(drv_string(s, mut at)?)
+        drv_char(s, mut at, ',')?
+        drv_char(s, mut at, '[')?
+        let inner = true
+        while drv_more(s, mut at, inner)? {
+            inner = false
+            p.inputs.push((drv, vm.intern(drv_string(s, mut at)?)))
+        }
+        drv_char(s, mut at, ')')?
+    }
+    p.inputs_end = at
+    drv_char(s, mut at, ',')?
+    drv_char(s, mut at, '[')?
+    first = true
+    while drv_more(s, mut at, first)? {
+        first = false
+        p.srcs.push(vm.intern(drv_string(s, mut at)?))
+    }
+    p
+}

@@ -1,0 +1,394 @@
+namespace nix_expr.vm
+
+// State of one evaluation.
+
+/// Why an evaluation stopped. The details are in `Vm.error`.
+/// `builtins.tryEval` catches `Throw` and `Assert` only.
+@derive(Copy, Eq, Show)
+pub enum Fail {
+    Throw
+    Assert
+    Abort
+    Syntax
+    Undefined
+    Missing
+    Type
+    Recursion
+    Overflow
+    DivZero
+    MissingArg
+    UnexpectedArg
+    Index
+    EmptyList
+    Depth
+    Regex
+    /// Anything else: files, stores, malformed input.
+    Other
+}
+
+/// One "while ..." line of an error.
+priv struct TraceLine {
+    text: str
+    pos: u32
+}
+
+@derive(Default)
+pub struct Error {
+    pub text: str
+    pub pos: u32
+    /// The name that an error is about, or the type that was expected.
+    pub name: str
+    /// The type that was found.
+    pub got: str
+    pub num: i64
+    /// "Did you mean ..?", or nothing.
+    priv hint: str
+    /// The `assert` that failed and its environment, while `text` is still to be made.
+    priv assertion: u32
+    priv env: u64
+    /// Innermost first.
+    priv trace: Vec<TraceLine>
+}
+
+pub struct Vm {
+    pub words: Vec<u64>
+    pub bytes: Vec<u8>
+
+    priv syms: Vec<Sym>
+    priv sym_tab: Vec<u32>
+
+    priv nodes: Vec<Node>
+    priv npos: Vec<u32>
+    priv ex: Vec<u32>
+    priv files: Vec<SrcFile>
+
+    /// The global scope by symbol: a `REF` to the value's cell in `builtins`, or `UNSET`.
+    priv base: Vec<u64>
+    /// Innermost binding of every symbol while a file is compiled: an index into `binds`.
+    priv bound: Vec<u32>
+    priv binds: Vec<Binding>
+
+    /// Values that a builtin or a string join is still collecting.
+    priv stack: Vec<u64>
+    /// The set `builtins`.
+    priv builtins: u64
+    /// The strings `""` and `" "`.
+    priv empty_str: u64
+    priv space: u64
+
+    /// Imported files by path: a cell with the value.
+    priv imported: std.Map<u32, u64>
+    /// Files and directories that are in the store already: the store path as a string.
+    priv copied: std.Map<u32, u64>
+    /// What `fetchurl` and `fetchTarball` would have downloaded: the store path and the URL.
+    priv downloads: Vec<(str, str)>
+    /// Directories by path, with a slash at the end: where they are without symbolic links.
+    priv real_dirs: std.Map<str, str>
+    /// Store derivations by path.
+    priv drv_index: std.Map<u32, u64>
+    priv drvs: Vec<Drv>
+    /// Regular expressions by their text.
+    priv regex_index: std.Map<u32, u64>
+    priv regexes: Vec<Regex>
+    priv re_run: ReRun
+
+    /// Whether files can be read. Without it everything outside the expression is refused.
+    pub files_allowed: bool
+    /// `NAME=value` entries for `builtins.getEnv`.
+    pub env: Vec<std.bytes.Bytes>
+    /// `builtins.currentTime`
+    pub now: i64
+    /// The home directory, for `~/` paths.
+    pub home: str
+    /// What messages call a source that is in no file.
+    pub text_name: str
+
+    /// The directory of the store. `Vm.set_store_dir` changes it.
+    priv store_dir: str
+    /// Files with flake registries that have not been read yet, the most important one first.
+    pub registries: Vec<str>
+    /// The one of them that is a URL.
+    priv missing_registry: str
+    /// What the registries say.
+    priv registry: Vec<RegistryEntry>
+    /// The arguments that `Vm.auto_call` can pass: a set.
+    priv auto_args: u64
+    pub lints: Lints
+    /// The experimental features that are on. The evaluator knows `pipe-operators`, `blake3-hashes`
+    /// and `verified-fetches`.
+    pub features: Vec<str>
+    /// Whether `builtins.traceVerbose` prints something, Nix's setting `trace-verbose`.
+    pub trace_verbose: bool
+    /// Whether `builtins.warn` is an error, Nix's setting `abort-on-warn`.
+    pub abort_on_warn: bool
+
+    pub limits: Limits
+    /// Nested calls.
+    pub depth: u64
+    /// Nested forces.
+    priv nest: u64
+
+    /// What the last failure was.
+    pub error: Error
+    /// Errors of values that failed: a cell keeps its error like it would keep a value.
+    priv failures: Vec<Error>
+    /// The place of `error` in `failures` plus one, or 0.
+    priv failure: u32
+    pub show_trace: bool
+
+    /// Output of `builtins.trace` and `builtins.warn`, for the caller to print.
+    pub log: Vec<u8>
+    /// Entries of the search path that were needed: where they are, if they exist.
+    priv searched: std.Map<str, Option<str>>
+
+    pub s: Names
+}
+
+/// How deep an evaluation may nest before it fails. Without a limit it would run out of
+/// stack, and the program would crash.
+@derive(Copy)
+pub struct Limits {
+    /// Function calls, Nix's `max-call-depth`.
+    pub calls: u64
+    /// Values that are forced while another one is.
+    pub forces: u64
+    /// Expressions in a source file.
+    pub source: u64
+}
+
+/// What fits into the usual 8 MiB of a main thread. A level of source is six calls in the
+/// parser, and the VM that runs the fuzz tests stops at 4,096.
+pub const SMALL_STACK: Limits = Limits { calls: 2_000, forces: 4_000, source: 600 }
+/// The limits of Nix, for a stack of at least 80 MB: a call that goes through a builtin
+/// takes up to 2.7 kB, a force 0.6 kB and a level of source 1.4 kB.
+pub const BIG_STACK: Limits = Limits { calls: 10_000, forces: 60_000, source: 10_000 }
+
+/// What happens at a construct that Nix can warn about.
+@derive(Copy, Eq)
+pub enum Lint { Ignore, Warn, Fatal }
+
+/// Nix's settings `lint-*`.
+@derive(Copy)
+pub struct Lints {
+    /// URLs without quotes.
+    pub urls: Lint
+    /// Relative paths without a `./`.
+    pub short_paths: Lint
+    /// Paths that start with `/` or `~/`.
+    pub absolute_paths: Lint
+}
+
+/// Symbols the evaluator needs by name. They are all in `FIRST_NAMES`: other names are made
+/// when they are needed, as in Nix.
+@derive(Default)
+pub struct Names {
+    pub or_: u32
+    pub body: u32
+    pub overrides: u32
+    pub functor: u32
+    pub to_string: u32
+    pub out_path: u32
+    pub drv_path: u32
+    pub type_: u32
+    pub name: u32
+    pub value: u32
+    pub find_file: u32
+    pub nix_path: u32
+    pub less_than: u32
+    pub sub: u32
+    pub mul: u32
+    pub div: u32
+    pub file: u32
+    pub line: u32
+    pub column: u32
+    pub path: u32
+    pub prefix: u32
+    pub right: u32
+    pub wrong: u32
+    pub key: u32
+    pub start_set: u32
+    pub operator: u32
+    pub filter: u32
+    pub outputs: u32
+    pub args: u32
+    pub builder: u32
+    pub system: u32
+    pub output_hash: u32
+    pub output_hash_algo: u32
+    pub output_hash_mode: u32
+    pub structured_attrs: u32
+    pub ignore_nulls: u32
+    pub content_addressed: u32
+    pub impure: u32
+    pub json: u32
+}
+
+@derive(Copy)
+priv struct Binding {
+    sym: u32
+    depth: u32
+    slot: u32
+    /// The binding this one hides, or 0.
+    prev: u32
+}
+
+pub fn new() -> Vm {
+    let vm = Vm {
+        words: Vec.with_capacity<u64>(1 << 16),
+        bytes: Vec.with_capacity<u8>(1 << 16),
+        syms: [],
+        sym_tab: Vec.filled<u32>(1 << 12, 0u32),
+        nodes: [],
+        npos: [],
+        ex: [],
+        files: [],
+        base: [],
+        bound: [],
+        binds: [],
+        stack: [],
+        builtins: 0,
+        empty_str: 0,
+        space: 0,
+        imported: std.Map.new(),
+        copied: std.Map.new(),
+        real_dirs: std.Map.new(),
+        drv_index: std.Map.new(),
+        drvs: [],
+        regex_index: std.Map.new(),
+        regexes: [],
+        re_run: ReRun.default(),
+        files_allowed: false,
+        env: [],
+        now: 0,
+        home: "/homeless-shelter",
+        text_name: "«string»",
+        store_dir: "/nix/store",
+        registries: [],
+        missing_registry: "", downloads: [],
+        registry: [],
+        auto_args: EMPTY_ATTRS,
+        lints: Lints { urls: .Ignore, short_paths: .Ignore, absolute_paths: .Ignore },
+        features: [],
+        trace_verbose: false,
+        abort_on_warn: false,
+        limits: SMALL_STACK,
+        depth: 0,
+        nest: 0,
+        error: Error.default(),
+        failures: [],
+        failure: 0,
+        show_trace: false,
+        log: [],
+        searched: std.Map.new(),
+        s: Names.default(),
+    }
+    // Index 0 means "none" for environments, objects, symbols and bindings alike.
+    vm.words.push(0)
+    // The empty set: `EMPTY_ATTRS` points here.
+    vm.words.push(0)
+    vm.bytes.push(0)
+    vm.syms.push(Sym { off: 0, len: 0, hash: 0, rank: 0, word: 0 })
+    vm.binds.push(Binding { sym: 0, depth: 0, slot: 0, prev: 0 })
+    vm.bound.push(0)
+    add_first_names(mut vm)
+    vm.files.push(SrcFile { start: 0, end: 1, path: 0, dir: 0, dir_len: 0, home: 0, home_len: 0, lines: [] })
+    vm.s = Names {
+        or_: vm.intern(b"or"),
+        body: vm.intern(b"body"),
+        overrides: vm.intern(b"__overrides"),
+        functor: vm.intern(b"__functor"),
+        to_string: vm.intern(b"__toString"),
+        out_path: vm.intern(b"outPath"),
+        drv_path: vm.intern(b"drvPath"),
+        type_: vm.intern(b"type"),
+        name: vm.intern(b"name"),
+        value: vm.intern(b"value"),
+        find_file: vm.intern(b"__findFile"),
+        nix_path: vm.intern(b"__nixPath"),
+        less_than: vm.intern(b"__lessThan"),
+        sub: vm.intern(b"__sub"),
+        mul: vm.intern(b"__mul"),
+        div: vm.intern(b"__div"),
+        file: vm.intern(b"file"),
+        line: vm.intern(b"line"),
+        column: vm.intern(b"column"),
+        path: vm.intern(b"path"),
+        prefix: vm.intern(b"prefix"),
+        right: vm.intern(b"right"),
+        wrong: vm.intern(b"wrong"),
+        key: vm.intern(b"key"),
+        start_set: vm.intern(b"startSet"),
+        operator: vm.intern(b"operator"),
+        filter: vm.intern(b"filter"),
+        outputs: vm.intern(b"outputs"),
+        args: vm.intern(b"args"),
+        builder: vm.intern(b"builder"),
+        system: vm.intern(b"system"),
+        output_hash: vm.intern(b"outputHash"),
+        output_hash_algo: vm.intern(b"outputHashAlgo"),
+        output_hash_mode: vm.intern(b"outputHashMode"),
+        structured_attrs: vm.intern(b"__structuredAttrs"),
+        ignore_nulls: vm.intern(b"__ignoreNulls"),
+        content_addressed: vm.intern(b"__contentAddressed"),
+        impure: vm.intern(b"__impure"),
+        json: vm.intern(b"__json"),
+    }
+    vm.empty_str = vm.str_of(b"", 0)
+    vm.space = vm.str_of(b" ", 0)
+    add_globals(mut vm)
+    vm
+}
+
+/// Records what went wrong; the caller fails with the result.
+@cold
+pub fn Vm.err(mut vm: Vm, kind: Fail, move text: str, pos: u32) -> Fail {
+    vm.error = Error { text: text, pos: pos, ..Error.default() }
+    vm.failure = 0
+    kind
+}
+
+/// The word of a cell whose evaluation failed with the current error.
+@cold
+priv fn failed_word(mut vm: Vm, kind: Fail) -> u64 {
+    if vm.failure == 0 {
+        vm.failures.push(vm.error.clone())
+        vm.failure = vm.failures.len().to_u32()
+    }
+    pack(T_HOLE, 2 + fail_index(kind), vm.failure.to_u64())
+}
+
+/// Fails like the cell with the word `w` did before.
+@cold
+priv fn fail_again(mut vm: Vm, w: u64) -> Fail {
+    vm.failure = idx(w).to_u32()
+    vm.error = vm.failures[idx(w) - 1].clone()
+    FAILS[mid(w) - 2]
+}
+
+priv const FAILS: [Fail; 17] = [
+    .Throw, .Assert, .Abort, .Syntax, .Undefined, .Missing, .Type, .Recursion, .Overflow, .DivZero,
+    .MissingArg, .UnexpectedArg, .Index, .EmptyList, .Depth, .Regex, .Other,
+]
+
+priv fn fail_index(kind: Fail) -> u64 {
+    for i in 0..FAILS.len() { if FAILS[i] == kind { return i } }
+    FAILS.len() - 1
+}
+
+/// A type error: `text` for people, and what was expected and found for `err_name` and
+/// `err_got`.
+@cold
+pub fn Vm.type_err(mut vm: Vm, move text: str, move wanted: str, move got: str, pos: u32) -> Fail {
+    let e = vm.err(.Type, text, pos)
+    vm.error.name = wanted
+    vm.error.got = got
+    e
+}
+
+/// Adds context to the current error.
+@cold
+pub fn Vm.while_(mut vm: Vm, kind: Fail, text: str, pos: u32) -> Fail {
+    if vm.error.trace.len() < 200 { vm.error.trace.push(TraceLine { text: text.clone(), pos: pos }) }
+    if vm.error.pos == 0 { vm.error.pos = pos }
+    kind
+}

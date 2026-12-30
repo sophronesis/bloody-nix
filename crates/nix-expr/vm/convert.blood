@@ -1,0 +1,719 @@
+namespace nix_expr.vm
+
+// JSON, TOML and XML to and from values.
+
+// ---- to JSON ----
+
+@derive(Copy)
+priv struct JsonMode {
+    /// Replace paths by their copies in the store.
+    copy: bool
+    /// Evaluate what is not evaluated yet, instead of failing.
+    strict: bool
+    /// It becomes `__json` of a derivation. Errors about broken text are shorter there.
+    for_env: bool
+}
+
+/// What `builtins.toJSON` does.
+priv const JSON: JsonMode = JsonMode { copy: true, strict: true, for_env: false }
+
+/// What a derivation with `__structuredAttrs` does.
+priv const JSON_ENV: JsonMode = JsonMode { copy: true, strict: true, for_env: true }
+
+/// Appends `w` as JSON to `out` and the contexts of its strings to `ctx`.
+priv fn to_json(mut vm: Vm, mut out: Vec<u8>, w: u64, mode: JsonMode, mut ctx: u64, pos: u32) needs { std.sys.Fs } fails { Fail } {
+    deeper_call(mut vm, pos)?
+    let v = if mode.strict { force_word(mut vm, w)? } else { behind_refs(vm, w) }
+    write_json(mut vm, mut out, v, mode, mut ctx, pos)?
+    vm.depth -= 1
+}
+
+@inline(always)
+priv fn write_json(mut vm: Vm, mut out: Vec<u8>, v: u64, mode: JsonMode, mut ctx: u64, pos: u32) needs { std.sys.Fs } fails { Fail } {
+    let t = tag(v)
+    if t == T_STR {
+        ctx = merge_context(mut vm, ctx, vm.context(v))
+        push_json_string(mut out, vm.text(v)) catch { _ => fail bad_utf8(mut vm, vm.text(v).to_vec(), mode, pos) }
+        return
+    }
+    if t == T_ATTRS {
+        let cell = vm.find(v, vm.s.to_string)
+        if cell != 0 {
+            let f = force(mut vm, cell)?
+            let x = apply(mut vm, f, v)?
+            // It has to be a string, and as in Nix a path is not copied here.
+            let s = coerce(mut vm, x, false, false, pos)?
+            ctx = merge_context(mut vm, ctx, vm.context(s))
+            push_json_string(mut out, vm.text(s)) catch { _ => fail bad_utf8(mut vm, vm.text(s).to_vec(), mode, pos) }
+            return
+        }
+        cell = vm.find(v, vm.s.out_path)
+        if cell != 0 {
+            to_json(mut vm, mut out, vm.share(cell), mode, mut ctx, pos)?
+            return
+        }
+        out.push('{')
+        let first = true
+        for i in vm.name_order(v) {
+            if !first { out.push(',') }
+            first = false
+            let sym = vm.key_sym(v, i)
+            push_json_string(mut out, vm.name(sym)) catch { _ => fail bad_utf8(mut vm, vm.name(sym).to_vec(), mode, pos) }
+            out.push(':')
+            let at = vm.words[vm.keys(v) + i].to_u32()
+            to_json(mut vm, mut out, vm.share(idx(v) + 1 + i), mode, mut ctx, at) catch { e =>
+                fail vm.while_(e, "while evaluating attribute '${shown_name(vm, sym)}'", at)
+            }
+        }
+        out.push('}')
+        return
+    }
+    if t == T_LIST {
+        out.push('[')
+        for i in 0..mid(v) {
+            if i != 0 { out.push(',') }
+            to_json(mut vm, mut out, vm.share(idx(v) + i), mode, mut ctx, pos) catch { e =>
+                fail vm.while_(e, "while evaluating list element at index $i", pos)
+            }
+        }
+        out.push(']')
+        return
+    }
+    if t == T_PATH {
+        if mode.copy {
+            let s = copy_to_store(mut vm, v, pos)?
+            ctx = merge_context(mut vm, ctx, vm.context(s))
+            push_json_string(mut out, vm.text(s)) catch { _ => fail bad_utf8(mut vm, vm.text(s).to_vec(), mode, pos) }
+        } else {
+            push_json_string(mut out, vm.text(v)) catch { _ => fail bad_utf8(mut vm, vm.text(v).to_vec(), mode, pos) }
+        }
+        return
+    }
+    if t == T_FLT { push_json_float(mut out, vm.as_float(v)); return }
+    if t == T_IMM || is_int(v) { push_scalar(vm, mut out, v); return }
+    let what = show_type(vm, v)
+    let at = if t == T_LAM { vm.npos[mid(v)] } else { pos }
+    fail vm.type_err("cannot convert $what to JSON", "a value that JSON has", what, at)
+}
+
+@cold
+priv fn bad_utf8(mut vm: Vm, s: [u8], mode: JsonMode, pos: u32) -> Fail {
+    let what = if mode.for_env { "" } else { "JSON serialization error: " }
+    vm.err(.Other, "$what[json.exception.type_error.316] ${utf8_problem(s)}", pos)
+}
+
+/// Appends `s` as a JSON string. Fails for text that is not UTF-8.
+priv fn push_json_string(mut out: Vec<u8>, s: [u8]) fails { std.Malformed } {
+    if std.bytes.find_non_ascii(s, 0, s.len()) != s.len() { std.bytes.validate_utf8(s)? }
+    push_json_text(mut out, s)
+}
+
+/// The same for a text that is known to be UTF-8.
+priv fn push_json_text(mut out: Vec<u8>, s: [u8]) {
+    out.push('"')
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        if c >= ' ' && c != '"' && c != '\\' { continue }
+        out.push_bytes(s[from..i])
+        from = i + 1
+        out.push('\\')
+        if c == '"' || c == '\\' {
+            out.push(c)
+        } else if c == '\n' {
+            out.push('n')
+        } else if c == '\r' {
+            out.push('r')
+        } else if c == '\t' {
+            out.push('t')
+        } else if c == 8 {
+            out.push('b')
+        } else if c == 12 {
+            out.push('f')
+        } else {
+            out.push_bytes("u00${nix_util.base16.encode([c])}")
+        }
+    }
+    out.push_bytes(s[from..s.len()])
+    out.push('"')
+}
+
+// ---- from JSON ----
+
+/// `builtins.fromJSON` of `Vm.bytes[off..off + len]`.
+priv fn from_json(mut vm: Vm, off: u64, len: u64, pos: u32) -> u64 fails { Fail } {
+    let at = off
+    let end = off + len
+    if len >= 3 && vm.bytes[at] == 0xef && vm.bytes[at + 1] == 0xbb && vm.bytes[at + 2] == 0xbf { at += 3 }
+    let v = json_value(mut vm, mut at, end, off, pos)?
+    json_space(vm, mut at, end)
+    if at != end { fail bad_json(mut vm, off, end, pos) }
+    v
+}
+
+/// The error for text that is not JSON.
+@cold
+priv fn bad_json(mut vm: Vm, start: u64, end: u64, pos: u32) -> Fail {
+    let e = vm.err(.Other, json_problem(vm.bytes.view_of()[start..end].to_vec()), pos)
+    vm.while_(e, "while decoding a JSON string", 0)
+}
+
+priv fn json_space(vm: Vm, mut at: u64, end: u64) {
+    while at < end {
+        let c = vm.bytes[at]
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { break }
+        at += 1
+    }
+}
+
+priv fn json_value(mut vm: Vm, mut at: u64, end: u64, start: u64, pos: u32) -> u64 fails { Fail } {
+    json_space(vm, mut at, end)
+    if at == end { fail bad_json(mut vm, start, end, pos) }
+    let c = vm.bytes[at]
+    if c == '"' {
+        let (o, n) = json_string(mut vm, mut at, end, start, pos)?
+        return vm.str_at(o, n, 0)
+    }
+    if c == '{' {
+        vm.nest += 1
+        if vm.nest > vm.limits.forces { fail vm.err(.Depth, "stack overflow (possible infinite recursion)", pos) }
+        at += 1
+        let entries: Vec<(u64, u64)> = []
+        json_space(vm, mut at, end)
+        if at < end && vm.bytes[at] == '}' {
+            at += 1
+        } else {
+            while true {
+                json_space(vm, mut at, end)
+                if at == end || vm.bytes[at] != '"' { fail bad_json(mut vm, start, end, pos) }
+                let (o, n) = json_string(mut vm, mut at, end, start, pos)?
+                let sym = vm.intern_at(o, n)
+                json_space(vm, mut at, end)
+                if at == end || vm.bytes[at] != ':' { fail bad_json(mut vm, start, end, pos) }
+                at += 1
+                let v = json_value(mut vm, mut at, end, start, pos)?
+                entries.push((sym.to_u64() << 32, v))
+                json_space(vm, mut at, end)
+                if at == end { fail bad_json(mut vm, start, end, pos) }
+                let d = vm.bytes[at]
+                at += 1
+                if d == '}' { break }
+                if d != ',' { fail bad_json(mut vm, start, end, pos) }
+            }
+        }
+        vm.nest -= 1
+        // Of two equal keys the last one counts.
+        entries.reverse()
+        return vm.make_attrs(mut entries)
+    }
+    if c == '[' {
+        vm.nest += 1
+        if vm.nest > vm.limits.forces { fail vm.err(.Depth, "stack overflow (possible infinite recursion)", pos) }
+        at += 1
+        let base = vm.stack.len()
+        json_space(vm, mut at, end)
+        if at < end && vm.bytes[at] == ']' {
+            at += 1
+        } else {
+            while true {
+                let v = json_value(mut vm, mut at, end, start, pos)?
+                vm.stack.push(v)
+                json_space(vm, mut at, end)
+                if at == end { fail bad_json(mut vm, start, end, pos) }
+                let d = vm.bytes[at]
+                at += 1
+                if d == ']' { break }
+                if d != ',' { fail bad_json(mut vm, start, end, pos) }
+            }
+        }
+        vm.nest -= 1
+        return vm.list_from(base)
+    }
+    if c == '-' || (c >= '0' && c <= '9') { return json_number(mut vm, mut at, end, start, pos)? }
+    for k in 0..3 {
+        let word = if k == 0 { "null" } else if k == 1 { "false" } else { "true" }
+        if end - at >= word.len() && std.bytes.eq(vm.bytes.view_of()[at..at + word.len()], word) {
+            at += word.len()
+            return if k == 0 { NULL } else if k == 1 { FALSE } else { TRUE }
+        }
+    }
+    fail bad_json(mut vm, start, end, pos)
+}
+
+/// The list of the values on `Vm.stack` from `base` on, which are taken off.
+pub fn Vm.list_from(mut vm: Vm, base: u64) -> u64 {
+    let n = vm.stack.len() - base
+    let at = vm.words.len()
+    for i in base..base + n { vm.words.push(vm.stack[i]) }
+    vm.stack.truncate(base)
+    if n == 0 { EMPTY_LIST } else { list(at, n) }
+}
+
+priv fn json_number(mut vm: Vm, mut at: u64, end: u64, start: u64, pos: u32) -> u64 fails { Fail } {
+    let from = at
+    let neg = vm.bytes[at] == '-'
+    if neg { at += 1 }
+    if at == end || vm.bytes[at] < '0' || vm.bytes[at] > '9' { fail bad_json(mut vm, start, end, pos) }
+    let whole = at
+    while at < end && vm.bytes[at] >= '0' && vm.bytes[at] <= '9' { at += 1 }
+    if vm.bytes[whole] == '0' && at > whole + 1 { fail bad_json(mut vm, start, end, pos) }
+    let is_float = false
+    if at < end && vm.bytes[at] == '.' {
+        is_float = true
+        at += 1
+        let digits = at
+        while at < end && vm.bytes[at] >= '0' && vm.bytes[at] <= '9' { at += 1 }
+        if at == digits { fail bad_json(mut vm, start, end, pos) }
+    }
+    if at < end && (vm.bytes[at] == 'e' || vm.bytes[at] == 'E') {
+        is_float = true
+        at += 1
+        if at < end && (vm.bytes[at] == '+' || vm.bytes[at] == '-') { at += 1 }
+        let digits = at
+        while at < end && vm.bytes[at] >= '0' && vm.bytes[at] <= '9' { at += 1 }
+        if at == digits { fail bad_json(mut vm, start, end, pos) }
+    }
+    if !is_float {
+        let x: u64 = 0
+        let fits = for i in whole..at {
+            let d = (vm.bytes[i] - '0').to_u64()
+            if x > (u64.MAX - d) / 10 { break false }
+            x = x * 10 + d
+        } else { true }
+        if fits && neg && x <= 0x8000_0000_0000_0000 {
+            return vm.int(if x == 0x8000_0000_0000_0000 { i64.MIN } else { -(x.to_i64()) })
+        }
+        if fits && !neg {
+            if x > 0x7fff_ffff_ffff_ffff { fail vm.err(.Other, "unsigned json number $x outside of Nix integer range", pos) }
+            return vm.int(x.to_i64())
+        }
+    }
+    let text = std.text.from_utf8_lossy(vm.bytes.view_of()[from..at])
+    let x = std.num.parse_f64(text) catch { _ => fail bad_json(mut vm, start, end, pos) }
+    if x.abs() > f64.MAX {
+        let e = vm.err(.Other, "[json.exception.out_of_range.406] number overflow parsing '$text'", pos)
+        fail vm.while_(e, "while decoding a JSON string", 0)
+    }
+    vm.float(x)
+}
+
+/// Four hexadecimal digits, or 0x10000.
+priv fn json_hex(vm: Vm, at: u64, end: u64) -> u32 {
+    if at + 4 > end { return 0x10000 }
+    let x: u32 = 0
+    for i in at..at + 4 {
+        let c = vm.bytes[i]
+        let d: u8 = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            return 0x10000
+        }
+        x = x * 16 + d.to_u32()
+    }
+    x
+}
+
+priv fn push_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push((0xc0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xe0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push((0xf0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// The text of a string literal as a range of `Vm.bytes`. Without escapes that is the
+/// source itself.
+priv fn json_string(mut vm: Vm, mut at: u64, end: u64, start: u64, pos: u32) -> (u64, u64) fails { Fail } {
+    at += 1
+    let from = at
+    let plain = true
+    let ascii = true
+    while true {
+        if at >= end { fail bad_json(mut vm, start, end, pos) }
+        let c = vm.bytes[at]
+        if c == '"' { break }
+        if c < ' ' { fail bad_json(mut vm, start, end, pos) }
+        if c == '\\' {
+            plain = false
+            at += 1
+        }
+        if c >= 0x80 { ascii = false }
+        at += 1
+    }
+    let stop = at
+    at += 1
+    if !ascii {
+        if !std.bytes.is_valid_utf8_range(vm.bytes, from, stop) { fail bad_json(mut vm, start, end, pos) }
+    }
+    if plain { return (from, stop - from) }
+    let out = vm.bytes.len()
+    let has_nul = false
+    let i = from
+    while i < stop {
+        let j = std.bytes.find_byte(vm.bytes, i, stop, '\\')
+        vm.dup_bytes(i, j - i)
+        if j == stop { break }
+        let c = vm.bytes[j + 1]
+        i = j + 2
+        if c == '"' || c == '\\' || c == '/' {
+            vm.bytes.push(c)
+        } else if c == 'n' {
+            vm.bytes.push('\n')
+        } else if c == 't' {
+            vm.bytes.push('\t')
+        } else if c == 'r' {
+            vm.bytes.push('\r')
+        } else if c == 'b' {
+            vm.bytes.push(8)
+        } else if c == 'f' {
+            vm.bytes.push(12)
+        } else if c == 'u' {
+            let x = json_hex(vm, i, stop)
+            i += 4
+            if x >= 0xd800 && x < 0xdc00 && i + 2 <= stop && vm.bytes[i] == '\\' && vm.bytes[i + 1] == 'u' {
+                let y = json_hex(vm, i + 2, stop)
+                if y >= 0xdc00 && y < 0xe000 {
+                    x = 0x10000 + ((x - 0xd800) << 10) + (y - 0xdc00)
+                    i += 6
+                }
+            }
+            if x == 0x10000 && i > stop || (x >= 0xd800 && x < 0xe000) {
+                fail bad_json(mut vm, start, end, pos)
+            }
+            if x == 0 { has_nul = true }
+            push_utf8(mut vm.bytes, x)
+        } else {
+            fail bad_json(mut vm, start, end, pos)
+        }
+    }
+    if has_nul { fail vm.err(.Other, nul_problem(vm.bytes.view_of()[out..vm.bytes.len()].to_vec()), pos) }
+    (out, vm.bytes.len() - out)
+}
+
+// ---- TOML ----
+
+/// Whether `s` has a number that is too large. The parser makes an infinity of it, the same as
+/// of `inf`, but Nix does not take it.
+priv fn toml_overflow(s: str) -> bool {
+    let b = bytes_of(s)
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '#' {
+            i = std.bytes.find_byte(b, i, n, '\n')
+        } else if c == '"' || c == '\'' {
+            i = toml_string_end(b, i)
+        } else if is_letter(c) || is_digit(c) {
+            let digits: Vec<u8> = []
+            while i < n && (is_letter(b[i]) || is_digit(b[i]) || b[i] == '_' || b[i] == '.' || b[i] == '+' || b[i] == '-') {
+                if b[i] != '_' { digits.push(b[i]) }
+                i += 1
+            }
+            if is_digit(c) {
+                let x = std.num.parse_f64(std.text.from_utf8_lossy(digits)) catch { std.Malformed { .. } => 0.0 }
+                if x > 1.7976931348623157e308 { return true }
+            }
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// The end of the string that starts at `at`, which can have one quote or three.
+priv fn toml_string_end(b: [u8], at: u64) -> u64 {
+    let q = b[at]
+    let n = b.len()
+    let is_long = at + 2 < n && b[at + 1] == q && b[at + 2] == q
+    let i = if is_long { at + 3 } else { at + 1 }
+    while i < n {
+        if q == '"' && b[i] == '\\' { i += 2; continue }
+        if b[i] == q {
+            if !is_long { return i + 1 }
+            if i + 2 < n && b[i + 1] == q && b[i + 2] == q { return i + 3 }
+        }
+        i += 1
+    }
+    n
+}
+
+/// A date or a time as Nix writes it: with a `T` between the two, zeros after the fraction of a
+/// second until it has three, six or nine digits, and a `Z` if it is UTC.
+priv fn toml_date(raw: str) -> Vec<u8> {
+    let b = bytes_of(raw)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == 't' || c == ' ' {
+            out.push('T')
+        } else if c == 'z' || (i > 11 && (std.bytes.eq(b[i - 1..b.len()], b"+00:00") || std.bytes.eq(b[i - 1..b.len()], b"-00:00"))) {
+            out.push('Z')
+            return out
+        } else if c == '.' {
+            let digits: Vec<u8> = []
+            while i < b.len() && is_digit(b[i]) {
+                if digits.len() < 9 { digits.push(b[i]) }
+                i += 1
+            }
+            while digits.len() % 3 != 0 { digits.push('0') }
+            while digits.len() != 0 && std.bytes.ends_with(digits, b"000") { digits.truncate(digits.len() - 3) }
+            if !digits.is_empty() { out.push('.') }
+            out.push_bytes(digits)
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// `text` is where `v` comes from.
+priv fn from_toml(mut vm: Vm, v: toml.Value, text: str, pos: u32) -> u64 fails { Fail } {
+    match v {
+        .Str { v: s } => {
+            toml_no_nul(mut vm, s, pos)?
+            vm.str_of(s, 0)
+        }
+        .Int { v: n } => vm.int(n)
+        .Float { v: x } => {
+            if x.abs() > 1.7976931348623157e308 && toml_overflow(text) {
+                fail vm.err(.Other, "while parsing TOML: a floating-point number is too large", pos)
+            }
+            vm.float(x)
+        }
+        .Bool { v: b } => from_bool(b)
+        .DateTime { raw, .. } => {
+            if !vm.has_feature("parse-toml-timestamps") {
+                fail vm.err(.Other, "while parsing TOML: Dates and times are not supported", pos)
+            }
+            let kind = vm.str_of(b"timestamp", 0)
+            let value = vm.str_of(toml_date(raw), 0)
+            let made: Vec<(u64, u64)> = [(vm.intern("_type").to_u64() << 32, kind), (vm.s.value.to_u64() << 32, value)]
+            vm.make_attrs(mut made)
+        }
+        .Array { items } => {
+            let base = vm.stack.len()
+            for i in 0..items.len() {
+                let x = from_toml(mut vm, items[i], text, pos)?
+                vm.stack.push(x)
+            }
+            vm.list_from(base)
+        }
+        .Table { entries } => {
+            let made: Vec<(u64, u64)> = []
+            for i in 0..entries.len() {
+                toml_no_nul(mut vm, entries[i].key, pos)?
+                let sym = vm.intern(entries[i].key)
+                let x = from_toml(mut vm, entries[i].value, text, pos)?
+                made.push((sym.to_u64() << 32, x))
+            }
+            vm.make_attrs(mut made)
+        }
+    }
+}
+
+priv fn toml_no_nul(mut vm: Vm, s: str, pos: u32) fails { Fail } {
+    if std.bytes.find_byte(s, 0, s.len(), 0) != s.len() {
+        fail vm.err(.Other, "while parsing TOML: error: ${nul_problem(s)}", pos)
+    }
+}
+
+// ---- XML ----
+
+/// How a value becomes XML.
+@derive(Copy)
+pub struct XmlMode {
+    /// Evaluate what is not evaluated yet, or write `<unevaluated />` for it.
+    pub strict: bool
+    /// Say where attributes and functions stand in the source.
+    pub location: bool
+}
+
+/// A value as an XML document: `printValueAsXML`. Adds the contexts of its strings to `ctx`.
+priv fn xml_document(mut vm: Vm, w: u64, mode: XmlMode, mut ctx: u64, pos: u32) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    let out: Vec<u8> = []
+    let seen: std.Set<u32> = std.Set.new()
+    out.push_bytes("<?xml version='1.0' encoding='utf-8'?>\n<expr>\n")
+    to_xml(mut vm, mut out, w, mode, 1, mut ctx, mut seen, pos)?
+    out.push_bytes("</expr>\n")
+    out
+}
+
+/// The element of one value.
+priv fn to_xml(
+    mut vm: Vm, mut out: Vec<u8>, w: u64, mode: XmlMode, depth: u64, mut ctx: u64, mut seen: std.Set<u32>, pos: u32,
+) needs { std.sys.Fs } fails { Fail } {
+    deeper_call(mut vm, pos)?
+    let v = if mode.strict { force_word(mut vm, w)? } else { behind_refs(vm, w) }
+    let t = tag(v)
+    xml_indent(mut out, depth)
+    if t == T_STR {
+        ctx = merge_context(mut vm, ctx, vm.context(v))
+        xml_value(mut out, "string", vm.text(v))
+    } else if t == T_PATH {
+        let s: Vec<u8> = []
+        push_path(mut s, vm.text(v))
+        xml_value(mut out, "path", s)
+    } else if v == NULL {
+        out.push_bytes("<null />\n")
+    } else if t == T_IMM {
+        xml_value(mut out, "bool", if v == TRUE { "true" } else { "false" })
+    } else if is_int(v) || t == T_FLT {
+        let s: Vec<u8> = []
+        push_scalar(vm, mut s, v)
+        xml_value(mut out, if t == T_FLT { "float" } else { "int" }, s)
+    } else if t == T_LIST {
+        out.push_bytes("<list>\n")
+        for i in 0..mid(v) { to_xml(mut vm, mut out, vm.share(idx(v) + i), mode, depth + 1, mut ctx, mut seen, pos)? }
+        xml_indent(mut out, depth)
+        out.push_bytes("</list>\n")
+    } else if t == T_ATTRS {
+        let is_drv = is_derivation(mut vm, v)?
+        if is_drv && !xml_derivation(mut vm, mut out, v, mode, mut seen)? {
+            xml_indent(mut out, depth + 1)
+            out.push_bytes("<repeated />\n")
+        } else {
+            if !is_drv { out.push_bytes("<attrs>\n") }
+            for i in vm.name_order(v) {
+                xml_indent(mut out, depth + 1)
+                out.push_bytes("<attr")
+                let at = vm.words[vm.keys(v) + i].to_u32()
+                if mode.location { xml_position(mut vm, mut out, at, vm.key_sym(v, i)) } else { xml_name(vm, mut out, vm.key_sym(v, i)) }
+                out.push_bytes(">\n")
+                to_xml(mut vm, mut out, vm.share(idx(v) + 1 + i), mode, depth + 2, mut ctx, mut seen, at)?
+                xml_indent(mut out, depth + 1)
+                out.push_bytes("</attr>\n")
+            }
+        }
+        xml_indent(mut out, depth)
+        out.push_bytes(if is_drv { "</derivation>\n" } else { "</attrs>\n" })
+    } else if t == T_LAM {
+        out.push_bytes("<function")
+        if mode.location { xml_position(mut vm, mut out, vm.npos[mid(v)], 0) }
+        out.push_bytes(">\n")
+        xml_pattern(vm, mut out, vm.nodes[mid(v)], depth + 1)
+        xml_indent(mut out, depth)
+        out.push_bytes("</function>\n")
+    } else {
+        out.push_bytes("<unevaluated />\n")
+    }
+    vm.depth -= 1
+}
+
+/// The start of a derivation's element. False if the derivation was written before.
+priv fn xml_derivation(mut vm: Vm, mut out: Vec<u8>, v: u64, mode: XmlMode, mut seen: std.Set<u32>) -> bool needs { std.sys.Fs } fails { Fail } {
+    let is_new = false
+    out.push_bytes("<derivation")
+    for k in 0..2 {
+        let sym = if k == 0 { vm.s.drv_path } else { vm.s.out_path }
+        let cell = vm.find(v, sym)
+        if cell == 0 { continue }
+        let x = if mode.strict { force(mut vm, cell)? } else { behind_refs(vm, vm.words[cell]) }
+        if tag(x) != T_STR { continue }
+        out.push(' ')
+        out.push_bytes(vm.name(sym))
+        out.push_bytes("=\"")
+        xml_escape(mut out, vm.text(x))
+        out.push('"')
+        if k == 0 && vm.text_len(x) != 0 { is_new = seen.insert(intern_text(mut vm, x)) }
+    }
+    out.push_bytes(">\n")
+    is_new
+}
+
+/// The argument of a function.
+priv fn xml_pattern(vm: Vm, mut out: Vec<u8>, n: Node, depth: u64) {
+    xml_indent(mut out, depth)
+    if n.op == .Lambda {
+        out.push_bytes("<varpat")
+        xml_name(vm, mut out, n.a)
+        out.push_bytes(" />\n")
+        return
+    }
+    out.push_bytes("<attrspat")
+    if vm.ex[n.a + 1] == 1 { out.push_bytes(" ellipsis=\"1\"") }
+    if vm.ex[n.a + 2] != 0 { xml_name(vm, mut out, vm.ex[n.a + 2]) }
+    out.push_bytes(">\n")
+    let names: Vec<u32> = []
+    for i in 0..vm.ex[n.a] { names.push(vm.ex[n.a + 3 + i * 3]) }
+    names.sort_by { a, b => vm.cmp_names(a, b) }
+    for s in names {
+        xml_indent(mut out, depth + 1)
+        out.push_bytes("<attr")
+        xml_name(vm, mut out, s)
+        out.push_bytes(" />\n")
+    }
+    xml_indent(mut out, depth)
+    out.push_bytes("</attrspat>\n")
+}
+
+priv fn xml_name(vm: Vm, mut out: Vec<u8>, sym: u32) {
+    out.push_bytes(" name=\"")
+    xml_escape(mut out, vm.name(sym))
+    out.push('"')
+}
+
+/// The attributes for a position, and one for the name `sym` if it is not 0, in the order
+/// of their names.
+priv fn xml_position(mut vm: Vm, mut out: Vec<u8>, pos: u32, sym: u32) {
+    let f = vm.file_of(pos)
+    if f == 0 {
+        if sym != 0 { xml_name(vm, mut out, sym) }
+        return
+    }
+    let (line, col) = vm.line_col(pos)
+    out.push_bytes(" column=\"$col\" line=\"$line\"")
+    if sym != 0 { xml_name(vm, mut out, sym) }
+    let path = vm.files[f].path
+    if path != 0 {
+        out.push_bytes(" path=\"")
+        xml_escape(mut out, vm.text(path))
+        out.push('"')
+    }
+}
+
+priv fn xml_indent(mut out: Vec<u8>, depth: u64) { for _ in 0..depth { out.push_bytes("  ") } }
+
+/// `<name value="text" />`
+priv fn xml_value(mut out: Vec<u8>, name: str, text: [u8]) {
+    out.push('<')
+    out.push_bytes(name)
+    out.push_bytes(" value=\"")
+    xml_escape(mut out, text)
+    out.push_bytes("\" />\n")
+}
+
+priv fn xml_escape(mut out: Vec<u8>, s: [u8]) {
+    for c in s {
+        if c == '"' {
+            out.push_bytes("&quot;")
+        } else if c == '<' {
+            out.push_bytes("&lt;")
+        } else if c == '>' {
+            out.push_bytes("&gt;")
+        } else if c == '&' {
+            out.push_bytes("&amp;")
+        } else if c == '\n' {
+            // Otherwise a parser of attributes turns it into a space.
+            out.push_bytes("&#xA;")
+        } else {
+            out.push(c)
+        }
+    }
+}

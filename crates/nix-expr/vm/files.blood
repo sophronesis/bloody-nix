@@ -1,0 +1,397 @@
+namespace nix_expr.vm
+
+// Builtins that read files, and those that compute what something would be called in the
+// store.
+
+/// `import path`, or `scopedImport scope path` when `scope` is not 0.
+priv fn import_file(mut vm: Vm, a: u64, scope: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let p = real_path(mut vm, a, pos)?
+    let key = intern_text(mut vm, p)
+    if scope == 0 && vm.imported.lookup(key) is .Some(cell) { return force(mut vm, cell)? }
+    let file = import_target(mut vm, vm.text_str(p), pos)?
+    let sym = vm.intern(file)
+    if scope == 0 && vm.imported.lookup(sym) is .Some(cell) {
+        vm.imported.insert(key, cell)
+        return force(mut vm, cell)?
+    }
+    if file.ends_with(".drv") && is_store_path(vm, file) {
+        fail vm.err(.Other, "importing the store derivation '$file' is not supported", pos)
+    }
+    let data = read_contents(mut vm, file, pos)?
+    let path = vm.path_of(file)
+    let home = vm.home.clone()
+    let root = compile(mut vm, data, path, parent_dir(file), home, scope)?
+    if scope != 0 { return eval(mut vm, root, idx(scope))? }
+    let cell = vm.words.len()
+    vm.words.push(pack(T_SUSP, root.to_u64(), 0))
+    vm.imported.insert(key, cell)
+    vm.imported.insert(sym, cell)
+    force(mut vm, cell)?
+}
+
+/// The file that `import path` reads. A link is followed, so that relative paths in the
+/// file start at its real place, and a directory stands for its `default.nix`.
+priv fn import_target(mut vm: Vm, path: str, pos: u32) -> str needs { std.sys.Fs } fails { Fail } {
+    let p = path.clone()
+    for _ in 0..1023 {
+        if p == "/" { return "/default.nix" }
+        let links: u64 = 0
+        let real = without_links(mut vm, p, false, std.text.from_utf8_lossy(parent_dir(p)), mut links, pos)?
+        let st = status(mut vm, real, pos)?
+        if st.kind == .Dir { return "$p/default.nix" }
+        if st.kind != .Symlink { return p }
+        let to = std.sys.Fs.read_link(real) catch { e => fail io_failed(mut vm, "reading symbolic link", e, pos) }
+        p = canon_path(mut vm, std.text.from_utf8_lossy(parent_dir(p)), to)
+    }
+    fail vm.err(.Other, "too many symbolic links encountered while traversing the path '$p'", pos)
+}
+
+/// `baseNameOf`: one slash at the end does not count.
+priv fn base_name_of(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, a)?
+    let s = coerce(mut vm, v, false, false, pos)?
+    let off = vm.text_off(s)
+    let end = vm.text_len(s)
+    if end > 1 && vm.bytes[off + end - 1] == '/' { end -= 1 }
+    let from = end
+    while from > 0 && vm.bytes[off + from - 1] != '/' { from -= 1 }
+    if from == 0 && end == vm.text_len(s) && tag(s) == T_STR { return s }
+    vm.str_at(off + from, end - from, vm.context(s))
+}
+
+/// `dirOf`
+priv fn dir_of(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, a)?
+    let s = if tag(v) == T_PATH { v } else { coerce(mut vm, v, false, false, pos)? }
+    let off = vm.text_off(s)
+    let cut = vm.text_len(s)
+    while cut > 0 && vm.bytes[off + cut - 1] != '/' { cut -= 1 }
+    if tag(v) == T_PATH {
+        if vm.text_len(s) == 1 || std.bytes.eq(vm.text(s), CORE_DIR) { return v }
+        return vm.path_at(off, if cut > 1 { cut - 1 } else { 1 })
+    }
+    let ctx = vm.context(s)
+    if cut == 0 { return vm.str_of(b".", ctx) }
+    vm.str_at(off, if cut > 1 { cut - 1 } else { 1 }, ctx)
+}
+
+/// `pathExists`
+priv fn path_exists(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, a)?
+    let as_dir = false
+    if tag(v) == T_STR { as_dir = std.bytes.ends_with(vm.text(v), b"/") || std.bytes.ends_with(vm.text(v), b"/.") }
+    let p = real_path(mut vm, v, pos)?
+    // A link counts even if it leads nowhere.
+    let real = resolved(mut vm, vm.text_str(p), as_dir, pos)?
+    let .Some(st) = look_at(mut vm, real, pos)? else { return FALSE }
+    from_bool(!as_dir || st.kind == .Dir)
+}
+
+/// `readFile`
+priv fn read_file(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let p = real_path(mut vm, a, pos)?
+    let path = vm.text_str(p)
+    let data = read_contents(mut vm, path, pos)?
+    if std.bytes.find_byte(data, 0, data.len(), 0) != data.len() {
+        fail vm.err(.Other, "the contents of the file '$path' cannot be represented as a Nix string", pos)
+    }
+    warn_of_references(mut vm, path, data, pos)?
+    vm.str_of(data, 0)
+}
+
+/// Says so if a text in the store could have a reference to another store path. Nix adds those to
+/// its context, but only the database of the store knows them.
+priv fn warn_of_references(mut vm: Vm, path: str, data: [u8], pos: u32) needs { std.sys.Fs } fails { Fail } {
+    let dir = "${vm.store_dir}/"
+    let at = std.bytes.find(data, 0, data.len(), dir)
+    while at < data.len() {
+        let end = at + dir.len()
+        while end < data.len() && is_store_name_char(data[end]) { end += 1 }
+        if is_store_path(vm, data[at..end]) && is_there(std.text.from_utf8_lossy(data[at..end])) {
+            let real = resolved(mut vm, path, true, pos)?
+            let what = std.text.from_utf8_lossy(data[at..end])
+            if real.starts_with(dir) {
+                log_line(mut vm, "warning: '$real' mentions '$what', which is missing in the context of the text if it is a reference")
+            }
+            return
+        }
+        at = std.bytes.find(data, end, data.len(), dir)
+    }
+}
+
+/// `readFileType`, which follows no links, not even on the way to the file.
+priv fn read_file_type(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let p = real_path(mut vm, a, pos)?
+    let path = vm.text_str(p)
+    let b = bytes_of(path)
+    let i = std.bytes.find_byte(b, 1, b.len(), '/')
+    while i < b.len() {
+        let dir = path[0..i].clone()
+        let .Some(st) = look_at(mut vm, dir, pos)? else { break }
+        if st.kind == .Symlink {
+            let parent = std.text.from_utf8_lossy(parent_dir(path))
+            fail vm.err(.Other, "path '$parent' (or its ancestor) is a symlink", pos)
+        }
+        i = std.bytes.find_byte(b, i + 1, b.len(), '/')
+    }
+    let st = status(mut vm, path, pos)?
+    let sym = vm.intern(file_type(st.kind))
+    vm.name_word(sym)
+}
+
+/// `readDir`: the type of every entry of a directory.
+priv fn read_dir(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let p = real_path(mut vm, a, pos)?
+    let real = resolved(mut vm, vm.text_str(p), true, pos)?
+    let entries = entries_of(mut vm, real, pos)?
+    let out: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(entries.len())
+    for e in entries {
+        let sym = vm.intern(e.name)
+        let kind = vm.intern(file_type(e.kind))
+        let w = vm.name_word(kind)
+        out.push((sym.to_u64() << 32, w))
+    }
+    vm.make_attrs(mut out)
+}
+
+/// `findFile entries name`, which is also what `<name>` means.
+priv fn find_file(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let l = want_list(mut vm, a, pos)?
+    let entries: Vec<(u64, u64)> = []
+    for i in idx(l)..idx(l) + mid(l) {
+        let e = want_attrs(mut vm, vm.share(i), pos)?
+        let cell = vm.find(e, vm.s.prefix)
+        let prefix = if cell == 0 { vm.empty_str } else { want_plain_string(mut vm, vm.share(cell), pos)? }
+        cell = vm.find(e, vm.s.path)
+        if cell == 0 { fail no_attr(mut vm, e, vm.s.path, pos) }
+        let x = force(mut vm, cell)?
+        let at = coerce(mut vm, x, false, false, pos)?
+        let path = vm.text_str(at)
+        if not_in_store(vm, vm.context(at), path) is .Some(missing) {
+            // Nix leaves out the store directory here.
+            let why = why_not_in_store(vm, missing).replace("'${vm.store_dir}/", "'")
+            fail vm.err(.Other, "cannot find '$path', since $why", pos)
+        }
+        entries.push((prefix, at))
+    }
+    let name = want_plain_string(mut vm, b, pos)?
+    let want = vm.text(name).to_vec()
+    for e in entries {
+        // The prefix has to be the whole name or be followed by a slash.
+        let n = vm.text_len(e.0)
+        if !std.bytes.starts_with(want, vm.text(e.0)) { continue }
+        let rest = n
+        if n > 0 && n < want.len() {
+            if want[n] != '/' { continue }
+            rest += 1
+        }
+        let base = vm.text_str(e.1)
+        may_read(mut vm, base, pos)?
+        let .Some(dir) = search_dir(mut vm, base, pos)? else { continue }
+        let tail = canon_path(mut vm, "/", std.text.from_utf8_lossy(want.view_of()[rest..want.len()]))
+        let real = resolved(mut vm, "$dir$tail", true, pos)?
+        if look_at(mut vm, real, pos)?.is_some() { return vm.path_of(real) }
+    }
+    let text = std.text.from_utf8_lossy(want)
+    if text.starts_with("nix/") {
+        let file = canon_path(mut vm, "/", text[4..text.len()].clone())
+        return vm.path_of(if file == "/" { CORE_DIR } else { "$CORE_DIR$file" })
+    }
+    fail vm.err(
+        .Throw,
+        "file '$text' was not found in the Nix search path (add it using $$NIX_PATH or -I)",
+        pos,
+    )
+}
+
+/// Where an entry of the search path is, if it exists. If not, that is said once.
+priv fn search_dir(mut vm: Vm, entry: str, pos: u32) -> Option<str> needs { std.sys.Fs } fails { Fail } {
+    if vm.searched.lookup(entry) is .Some(known) { return known }
+    let found: Option<str> = .None
+    if entry.starts_with("flake:") {
+        found = .Some(flake_dir(mut vm, entry[6..entry.len()].clone(), pos)?)
+    } else {
+        if nix_expr.eval_settings.is_pseudo_url(entry) {
+            log_line(mut vm, "warning: Nix search path entry '$entry' cannot be downloaded, ignoring")
+        }
+        let dir = vm.absolute(if entry.is_empty() { "." } else { entry.clone() })?
+        let real = resolved(mut vm, dir, true, pos)?
+        if look_at(mut vm, real, pos)?.is_some() { found = .Some(dir) }
+    }
+    vm.searched.insert(entry.clone(), found.clone())
+    if found.is_none() { log_line(mut vm, "warning: Nix search path entry '$entry' does not exist, ignoring") }
+    found
+}
+
+/// `toFile name contents`
+priv fn to_file(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let n = want_plain_string(mut vm, a, pos)?
+    let name = vm.text(n).to_vec()
+    let s = want_string(mut vm, b, pos)?
+    let ctx = vm.context(s)
+    let refs: Vec<u32> = []
+    if ctx != 0 {
+        for i in 1..vm.words[ctx] + 1 {
+            let e = vm.words[ctx + i].to_u32()
+            if vm.name(e)[0] != '/' {
+                let file = std.text.from_utf8_lossy(name)
+                let what = std.text.replace(vm.name_str(e), "${vm.store_dir}/", "")
+                fail vm.err(
+                    .Other,
+                    "files created by builtins.toFile may not reference derivations, but $file references $what",
+                    pos,
+                )
+            }
+            refs.push(e)
+        }
+    }
+    sort_names(vm, mut refs)
+    let kind: Vec<u8> = []
+    kind.push_bytes("text")
+    for r in refs {
+        kind.push(':')
+        kind.push_bytes(vm.name(r))
+    }
+    let path = store_path(vm, kind, sha256(vm.text(s)), name)
+    new_store_str(mut vm, path, pos)?
+}
+
+/// `builtins.storePath`: a path that has to be in the store already.
+priv fn store_path_of(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let ctx: u64 = 0
+    let p = to_path(mut vm, a, mut ctx, pos)?
+    let path = vm.text_str(p)
+    if !is_store_path(vm, path) {
+        may_read(mut vm, path, pos)?
+        path = resolved(mut vm, path, true, pos)?
+    }
+    if store_path_problem(vm, path) is .Some(why) { fail vm.err(.Other, why, pos) }
+    let sym = vm.intern(bytes_of(path)[0..store_path_len(vm, path)])
+    ctx = vm.add_context(ctx, sym)
+    vm.str_of(path, ctx)
+}
+
+/// `builtins.path { path, name, filter, recursive, sha256 }`
+priv fn path_args(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let set = want_attrs(mut vm, a, pos)?
+    let path: u64 = 0
+    let name: Vec<u8> = []
+    let filter = NULL
+    let recursive = true
+    let hash: Option<nix_util.hash.Hash> = .None
+    let ctx: u64 = 0
+    let recursive_name = vm.intern("recursive")
+    let sha256 = vm.intern("sha256")
+    for i in 0..attrs_len(set) {
+        let sym = vm.key_sym(set, i)
+        let at = vm.words[vm.keys(set) + i].to_u32()
+        let x = vm.share(idx(set) + 1 + i)
+        if sym == vm.s.path {
+            path = to_path(mut vm, x, mut ctx, at)?
+        } else if sym == vm.s.name {
+            let s = want_plain_string(mut vm, x, at)?
+            name = vm.text(s).to_vec()
+        } else if sym == vm.s.filter {
+            filter = want_function(mut vm, x, at)?
+        } else if sym == recursive_name {
+            recursive = want_bool(mut vm, x, at)?
+        } else if sym == sha256 {
+            let s = want_plain_string(mut vm, x, at)?
+            hash = .Some(parse_hash(mut vm, vm.text_str(s), .Some(.SHA256), at)?)
+        } else {
+            let s = vm.name_str(sym)
+            fail vm.err(.Other, "unsupported argument '$s' to 'builtins.path'", at)
+        }
+    }
+    if path == 0 { fail vm.err(.Other, "missing required 'path' attribute in the first argument to 'builtins.path'", pos) }
+    if name.is_empty() { name = base_name(vm.text(path)).to_vec() }
+    can_be_copied(mut vm, path, ctx, pos)?
+    let .Some(h) = hash else { return add_path(mut vm, path, name, filter, recursive, pos)? }
+    // What is in the store under the right hash does not have to be anywhere else.
+    let wanted = fixed_path(vm, recursive, b"sha256", h.bytes, name)
+    let want = new_store_str(mut vm, wanted, pos)?
+    if is_there(vm.text_str(want)) { return want }
+    let got = add_path(mut vm, path, name, filter, recursive, pos)?
+    if !std.bytes.eq(vm.text(got), vm.text(want)) {
+        let from = vm.text_str(path)
+        fail vm.err(.Other, "store path mismatch in (possibly filtered) path added from '$from'", pos)
+    }
+    got
+}
+
+/// Fails if a path in the store is not there, before it is added under another name.
+priv fn can_be_copied(mut vm: Vm, path: u64, ctx: u64, pos: u32) needs { std.sys.Fs } fails { Fail } {
+    let text = vm.text_str(path)
+    if ctx == 0 || !text.starts_with("${vm.store_dir}/") { return }
+    let why = if not_in_store(vm, ctx, text) is .Some(e) {
+        why_not_in_store(vm, e)
+    } else {
+        store_path_problem(vm, text) ?? return
+    }
+    fail vm.while_(vm.err(.Other, why, pos), "while adding path '$text'", 0)
+}
+
+/// The store path of a file or directory under another name, without what `filter` drops.
+priv fn add_path(mut vm: Vm, path: u64, name: Vec<u8>, filter: u64, recursive: bool, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let text = vm.text_str(path)
+    may_read(mut vm, text, pos)?
+    let real = resolved(mut vm, text, true, pos)?
+    if recursive {
+        let hash = nar_hash(mut vm, real, filter, pos) catch { e => fail vm.while_(e, "while adding path '$text'", 0) }
+        let made = fixed_path(vm, true, b"sha256", hash, name)
+        return new_store_str(mut vm, made, pos)?
+    }
+    let data = read_contents(mut vm, real, pos)?
+    let made = fixed_path(vm, false, b"sha256", sha256(data), name)
+    new_store_str(mut vm, made, pos)?
+}
+
+/// `fetchurl` and `fetchTarball`. Nothing is downloaded, so the hash has to be given.
+priv fn fetch_file(mut vm: Vm, a: u64, unpack: bool, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let who = if unpack { "fetchTarball" } else { "fetchurl" }
+    let v = force_word(mut vm, a)?
+    let url = ""
+    let hash: Option<nix_util.hash.Hash> = .None
+    let name: Vec<u8> = []
+    if unpack { name.push_bytes("source") }
+    let advice = "Please pass an attribute set with 'url' and 'name' attributes to '$who', "
+    if tag(v) == T_ATTRS {
+        advice = "Please add a valid 'name' attribute to the argument for '$who',"
+        let has_url = false
+        let url_name = vm.intern("url")
+        let sha256 = vm.intern("sha256")
+        for i in 0..attrs_len(v) {
+            let sym = vm.key_sym(v, i)
+            let at = vm.words[vm.keys(v) + i].to_u32()
+            if sym != url_name && sym != sha256 && sym != vm.s.name {
+                let s = vm.name_str(sym)
+                fail vm.err(.Other, "unsupported argument '$s' to '$who'", at)
+            }
+            let s = want_plain_string(mut vm, vm.share(idx(v) + 1 + i), at)?
+            if sym == url_name {
+                url = vm.text_str(s)
+                has_url = true
+            } else if sym == sha256 {
+                hash = .Some(parse_hash(mut vm, vm.text_str(s), .Some(.SHA256), at)?)
+            } else {
+                name = vm.text(s).to_vec()
+                advice = "Please change the value for the 'name' attribute passed to '$who',"
+            }
+        }
+        if !has_url { fail vm.err(.Other, "'url' argument required", pos) }
+    } else {
+        let s = want_plain_string(mut vm, v, pos)?
+        url = vm.text_str(s)
+    }
+    if name.is_empty() { name = base_name(url).to_vec() }
+    if !is_store_name(name) {
+        let why = "${name_problem(name)}. $advice so that it can create a valid store path."
+        fail vm.err(.Other, "invalid store path name when fetching URL '$url': $why", pos)
+    }
+    let .Some(h) = hash else {
+        fail vm.err(.Other, "'$who' of '$url' needs a 'sha256' argument: downloads are not supported yet", pos)
+    }
+    let path = fixed_path(vm, unpack, b"sha256", h.bytes, name)
+    vm.downloads.push((std.text.from_utf8_lossy(path), url))
+    vm.store_str(path)
+}

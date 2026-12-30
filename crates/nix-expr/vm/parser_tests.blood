@@ -1,0 +1,187 @@
+namespace nix_expr.vm
+
+// Tests for `vm/parser.blood`. The expected results come from Nix 2.35.6.
+
+test "vm parser: operators bind as in Nix" {
+    provide { std.sys.SystemFs } {
+        assert wrong_parse([
+            (
+                r#"{ a, b, c, d, e, f }: 1 + 2 * 3 - 4 / 5"#,
+                r#"({ a, b, c, d, e, f }: (__sub (1 + (__mul 2 3)) (__div 4 5)))"#,
+            ),
+            (r#"{ a, b, c, d, e, f }: a -> b -> c"#, r#"({ a, b, c, d, e, f }: (a -> (b -> c)))"#),
+            (r#"{ a, b, c, d, e, f }: a || b && c == d"#, r#"({ a, b, c, d, e, f }: (a || (b && (c == d))))"#),
+            (
+                r#"{ a, b, c, d, e, f }: !a && -b < c"#,
+                r#"({ a, b, c, d, e, f }: ((! a) && (__lessThan (__sub 0 b) c)))"#,
+            ),
+            (r#"{ a, b, c, d, e, f }: a // b // c"#, r#"({ a, b, c, d, e, f }: (a // (b // c)))"#),
+            (r#"{ a, b, c, d, e, f }: a ++ b ++ c"#, r#"({ a, b, c, d, e, f }: (a ++ (b ++ c)))"#),
+            (r#"{ a, b, c, d, e, f }: a ? b.c && d"#, r#"({ a, b, c, d, e, f }: (((a) ? b.c) && d))"#),
+            (r#"{ a, b, c, d, e, f }: f a b.c or d e"#, r#"({ a, b, c, d, e, f }: (f a (b).c or (d) e))"#),
+            (r#"{ a, b, c, d, e, f }: -a.b * !c"#, r#"({ a, b, c, d, e, f }: (__mul (__sub 0 (a).b) (! c)))"#),
+            (r#"{ a, b, c, d, e, f }: (a == b) != false"#, r#"({ a, b, c, d, e, f }: ((a == b) != false))"#),
+            (r#"{ a, b, c, d, e, f }: x: y: x + y"#, r#"({ a, b, c, d, e, f }: (x: (y: (x + y))))"#),
+            (
+                r#"{ a, b, c, d, e, f }: if a then b else c + d"#,
+                r#"({ a, b, c, d, e, f }: (if a then b else (c + d)))"#,
+            ),
+            (r#"{ a, b, c, d, e, f }: a.b.c or d.e"#, r#"({ a, b, c, d, e, f }: (a).b.c or ((d).e))"#),
+            (r#"{ a, b, c, d, e, f }: with a; with b; c"#, r#"({ a, b, c, d, e, f }: (with a; (with b; c)))"#),
+            (r#"{ a, b, c, d, e, f }: assert a; b"#, r#"({ a, b, c, d, e, f }: assert a; b)"#),
+            (
+                r#"{ a, b, c, d, e, f }: a <= b || a >= b"#,
+                r#"({ a, b, c, d, e, f }: ((! (__lessThan b a)) || (! (__lessThan a b))))"#,
+            ),
+        ]) == ""
+    }
+}
+
+test "vm parser: sets" {
+    provide { std.sys.SystemFs } {
+        assert wrong_parse([
+            (
+                r#"{ a, b, c, d, e, f }: { a.b.c = 1; a.b.d = 2; }"#,
+                r#"({ a, b, c, d, e, f }: { a = { b = { c = 1; d = 2; }; }; })"#,
+            ),
+            (
+                r#"{ a, b, c, d, e, f }: rec { inherit a b; c = d; }"#,
+                r#"({ a, b, c, d, e, f }: rec { inherit a b; c = d; })"#,
+            ),
+            (
+                r#"{ a, b, c, d, e, f }: { inherit (a) b c; inherit d; }"#,
+                r#"({ a, b, c, d, e, f }: { inherit d; inherit (a) b c; })"#,
+            ),
+            (
+                r#"{ a, b, c, d, e, f }: { "a b" = 1; ${c} = 2; "${"d"}" = 3; }"#,
+                r#"({ a, b, c, d, e, f }: { "a b" = 1; "${c}" = 2; "${("d")}" = 3; })"#,
+            ),
+            (
+                r#"{ a, b, c, d, e, f }: let a = 1; b.c = 2; in a"#,
+                r#"({ a, b, c, d, e, f }: (let a = 1; b = { c = 2; }; in a))"#,
+            ),
+            (r#"{ a, b, c, d, e, f }: let { body = 1; }"#, r#"({ a, b, c, d, e, f }: (rec { body = 1; }).body)"#),
+            (
+                r#"{ a, b, c, d, e, f }: { a = { b = 1; }; a.c = 2; }"#,
+                r#"({ a, b, c, d, e, f }: { a = { b = 1; c = 2; }; })"#,
+            ),
+            (r#"{ a, b, c, d, e, f }: rec { }"#, r#"({ a, b, c, d, e, f }: rec { })"#),
+            (r#"{ a, b, c, d, e, f }: { or = 1; }.or"#, r#"({ a, b, c, d, e, f }: ({ or = 1; }).or)"#),
+            (
+                r#"{ a, b, c, d, e, f }: { __overrides = { }; a = 1; }"#,
+                r#"({ a, b, c, d, e, f }: { __overrides = { }; a = 1; })"#,
+            ),
+        ]) == ""
+    }
+}
+
+test "vm parser: functions" {
+    provide { std.sys.SystemFs } {
+        assert wrong_parse([
+            (r#"{ a, b, c, d, e, f }: { a, b ? 1, ... }: a"#, r#"({ a, b, c, d, e, f }: ({ a, b ? 1, ... }: a))"#),
+            (r#"{ a, b, c, d, e, f }: { }: 1"#, r#"({ a, b, c, d, e, f }: ({  }: 1))"#),
+            (r#"{ a, b, c, d, e, f }: { ... }: 1"#, r#"({ a, b, c, d, e, f }: ({ ... }: 1))"#),
+            (r#"{ a, b, c, d, e, f }: x @ { a }: a"#, r#"({ a, b, c, d, e, f }: ({ a } @ x: a))"#),
+            (r#"{ a, b, c, d, e, f }: { a } @ x: a"#, r#"({ a, b, c, d, e, f }: ({ a } @ x: a))"#),
+            (r#"{ a, b, c, d, e, f }: { a, }: a"#, r#"({ a, b, c, d, e, f }: ({ a }: a))"#),
+            (r#"{ a, b, c, d, e, f }: x: x"#, r#"({ a, b, c, d, e, f }: (x: x))"#),
+            (r#"{ a, b, c, d, e, f }: _: 1"#, r#"({ a, b, c, d, e, f }: (_: 1))"#),
+        ]) == ""
+    }
+}
+
+test "vm parser: which clash is reported" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"{ a.c = 1; a = 2; a.c = 3; }"#, "error: attribute 'a' already defined at «string»:1:3"),
+            (r#"{ a.c = 1; a.c = 2; a = 3; }"#, "error: attribute 'a.c' already defined at «string»:1:3"),
+            (
+                r#"{ a.x.y = 1; a = 3; a.x = 2; a.x.y = 4; }"#,
+                "error: attribute 'a' already defined at «string»:1:3",
+            ),
+            (
+                r#"{ a = { x = 1; y = 1; }; a = { y = 2; x = 2; }; }"#,
+                "error: attribute 'a.x' already defined at «string»:1:9",
+            ),
+            (
+                r#"{ a = { y = 1; x = 1; }; a = { x = 2; y = 2; }; }"#,
+                "error: attribute 'a.x' already defined at «string»:1:16",
+            ),
+            (
+                r#"{ a.x = 1; b.x = 1; b.x = 2; a.x = 2; }"#,
+                "error: attribute 'b.x' already defined at «string»:1:12",
+            ),
+            (
+                r#"{ a.x = 1; b = { x = 1; x = 2; }; a = 1; }"#,
+                "error: attribute 'x' already defined at «string»:1:18",
+            ),
+            (r#"{ a = 4; a.x.y = 1; a = { x.y = 3; }; }"#, "error: attribute 'a' already defined at «string»:1:3"),
+            (
+                r#"{ a = { inherit b; }; a = { b = 1; }; }"#,
+                "error: attribute 'a.b' already defined at «string»:1:17",
+            ),
+            (r#"{ a.x = 1; a = 2; a.x = 3; b = ; }"#, "error: attribute 'a' already defined at «string»:1:3"),
+            ("let a.c = 1; a = 2; a.c = 3; in a", "error: attribute 'a' already defined at «string»:1:5"),
+        ]) == ""
+    }
+}
+
+test "vm parser: what is refused" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"{ a = 1; a = 2; }"#, "error: attribute 'a' already defined at «string»:1:3"),
+            (r#"{ a.b = 1; a.b = 2; }"#, "error: attribute 'a.b' already defined at «string»:1:3"),
+            (r#"{ a.b = 1; a = 2; }"#, "error: attribute 'a' already defined at «string»:1:3"),
+            (r#"{ a, a }: a"#, "error: duplicate formal function argument 'a'"),
+            (r#"a @ { a }: a"#, "error: duplicate formal function argument 'a'"),
+            (r#"let ${"a"} = 1; in a"#, "1"),
+            (r#"let "${"a"}" = 1; in a"#, "error: dynamic attributes not allowed in let"),
+            (r#"{ inherit ${"a"}; }"#, "error: undefined variable 'a'"),
+            ("1 +", "error: syntax error, unexpected end of file"),
+            (r#"{ a = 1 }"#, "error: syntax error, unexpected '}', expecting ';'"),
+            ("[ 1 2", "error: syntax error, unexpected end of file"),
+            ("(1", "error: syntax error, unexpected end of file, expecting ')'"),
+            ("let a = 1; a", "error: syntax error, unexpected end of file, expecting '.' or '='"),
+            ("if 1 then 2", "error: syntax error, unexpected end of file, expecting 'else'"),
+            ("1 == 2 == 3", "error: syntax error, unexpected '=='"),
+            ("1 < 2 < 3", "error: syntax error, unexpected '<'"),
+            (r#"{ a ? 1, b }"#, "error: syntax error, unexpected end of file, expecting ':' or '@'"),
+            ("}", "error: syntax error, unexpected '}'"),
+            ("a.", r#"error: syntax error, unexpected end of file, expecting identifier or 'or' or '${' or '"'"#),
+            (r#"{ inherit (a) b c }"#, "error: syntax error, unexpected '}'"),
+            ("x: ", "error: syntax error, unexpected end of file"),
+            (r#"rec { a = 1; } b"#, "error: undefined variable 'b'"),
+            ("let in", "error: syntax error, unexpected end of file"),
+            ("", "error: syntax error, unexpected end of file"),
+        ]) == ""
+    }
+}
+
+test "vm parser: evaluated" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"{ a.b = 1; a.c = 2; }"#, r#"{ a = { b = 1; c = 2; }; }"#),
+            (r#"{ a = { b = 1; }; a.c = 2; }"#, r#"{ a = { b = 1; c = 2; }; }"#),
+            (r#"rec { a = b; b = 2; }"#, r#"{ a = 2; b = 2; }"#),
+            (r#"rec { a.x = b; b = 3; a.y = a.x; }"#, r#"{ a = { x = 3; y = 3; }; b = 3; }"#),
+            (r#"let { x = 1; body = x + 1; }"#, "2"),
+            (r#"{ ${null} = 1; b = 2; }"#, r#"{ b = 2; }"#),
+            (r#"{ ${"a" + "b"} = 1; }"#, r#"{ ab = 1; }"#),
+            (r#"{ or = 1; }.or"#, "1"),
+            (r#"(x: x.or or 5) { }"#, "5"),
+            (r#"{ a = 1; } . a"#, "1"),
+            ("-3 - -4", "1"),
+            ("- - 5", "5"),
+            ("!true == false", "true"),
+            ("1 - 2 - 3", "-4"),
+            (r#""a" + "b" == "ab" && true"#, "true"),
+            ("2 * 3 + 4 * 5", "26"),
+            (r#"{ a = 1; } // { b = 2; } // { a = 3; }"#, r#"{ a = 3; b = 2; }"#),
+            ("[ 1 ] ++ [ 2 ] ++ [ 3 ]", "[ 1 2 3 ]"),
+            (r#"false -> abort "x""#, "true"),
+            ("1 < 2 == true", "true"),
+            (r#"{ a.b = 5; } ? a.b"#, "true"),
+            (r#"{ a.b = 5; } ? a.c.d"#, "false"),
+        ]) == ""
+    }
+}

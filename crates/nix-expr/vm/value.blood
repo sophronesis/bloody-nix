@@ -1,0 +1,65 @@
+namespace nix_expr.vm
+
+// Whole values, copied out of the heap: what `nix_expr.thunk_eval` gives to its callers.
+
+/// `w` with everything in it evaluated. The attributes through which a derivation refers
+/// to itself are left out: `all`, `drvAttrs` and its outputs.
+pub fn Vm.value(mut vm: Vm, w: u64) -> nix_expr.value.Value needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, w)?
+    let t = tag(v)
+    if v == NULL { return .Null }
+    if t == T_IMM { return .Bool { value: v == TRUE } }
+    if is_int(v) { return .Int { value: vm.as_int(v) } }
+    if t == T_FLT { return .Float { raw: float_text(vm.as_float(v)) } }
+    if t == T_STR { return .Str { value: vm.text_str(v) } }
+    if t == T_PATH { return .Path { value: vm.text_str(v) } }
+    if t == T_LIST {
+        deeper_call(mut vm, 0)?
+        let items = Vec.with_capacity<nix_expr.value.Value>(mid(v))
+        for i in 0..mid(v) { items.push(vm.value(vm.share(idx(v) + i))?) }
+        vm.depth -= 1
+        return .List { items: items }
+    }
+    if t == T_ATTRS {
+        deeper_call(mut vm, 0)?
+        let hidden = self_references(mut vm, v)?
+        let entries = Vec.with_capacity<(str, nix_expr.value.Value)>(attrs_len(v))
+        for i in vm.name_order(v) {
+            let sym = vm.key_sym(v, i)
+            if hidden.contains(sym) { continue }
+            let x = vm.value(vm.share(idx(v) + 1 + i))?
+            entries.push((vm.name_str(sym), x))
+        }
+        vm.depth -= 1
+        return .Attrs { entries: entries }
+    }
+    if t == T_LAM {
+        return .Lambda {
+            param: .Ident { name: "_" }, body_src: "", captured_env: [], captured_with: [], self_name: .None,
+        }
+    }
+    let p = mid(v) & 0xffff
+    .PrimOp { name: prim_name(p), arity: prim_arity(p).to_u64(), args: [] }
+}
+
+priv fn self_references(mut vm: Vm, v: u64) -> Vec<u32> needs { std.sys.Fs } fails { Fail } {
+    if !is_derivation(mut vm, v)? { return [] }
+    let out = [vm.intern(b"all"), vm.intern(b"drvAttrs"), vm.intern(b"out")].to_vec()
+    let cell = vm.find(v, vm.intern(b"outputs"))
+    if cell == 0 { return out }
+    let l = force(mut vm, cell)?
+    if tag(l) != T_LIST { return out }
+    for i in idx(l)..idx(l) + mid(l) {
+        let s = force(mut vm, i)?
+        if tag(s) == T_STR { out.push(intern_text(mut vm, s)) }
+    }
+    out
+}
+
+/// A float with the digits it takes to get the same float back, a whole one without a point.
+priv fn float_text(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    if x.abs() >= 1.0e15 { return std.text.fmt_f64_sci(x, 0) }
+    if x == std.f64.floor(x) { return "${x.to_i64()}" }
+    "$x"
+}

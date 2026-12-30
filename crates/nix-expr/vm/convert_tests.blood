@@ -1,0 +1,106 @@
+namespace nix_expr.vm
+
+// Tests for `vm/convert.blood`. The expected results come from Nix 2.35.6.
+
+test "vm convert: toJSON" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"builtins.toJSON { b = 1; a = [ null true 1.5 "x" ]; }"#,
+                r#""{\"a\":[null,true,1.5,\"x\"],\"b\":1}""#,
+            ),
+            (r#"builtins.toJSON "a\"\\\n\t\r é \u""#, r#""\"a\\\"\\\\\\n\\t\\r é u\"""#),
+            ("builtins.toJSON 1.0", r#""1.0""#),
+            ("builtins.toJSON 0.1", r#""0.1""#),
+            ("builtins.toJSON 1.0e100", r#""1e+100""#),
+            ("builtins.toJSON (-0.0)", r#""0.0""#),
+            (r#"builtins.toJSON { outPath = "/x"; a = 1; }"#, r#""\"/x\"""#),
+            (r#"builtins.toJSON { __toString = _: "s"; }"#, r#""\"s\"""#),
+            ("builtins.toJSON (x: x)", "error: cannot convert a function to JSON"),
+            (r#"builtins.toJSON { a = [ (x: x) ]; }"#, "error: cannot convert a function to JSON"),
+            ("builtins.toJSON [ ]", r#""[]""#),
+            (r#"builtins.toJSON { }"#, r#""{}""#),
+            (r#"builtins.toJSON (throw "a")"#, "error: a"),
+            (r#"builtins.toJSON { a = throw "a"; }"#, "error: a"),
+            (r#"builtins.toJSON (builtins.fromJSON "\"\\u0001\\u001f\"")"#, r#""\"\\u0001\\u001f\"""#),
+        ]) == ""
+    }
+}
+
+test "vm convert: fromJSON" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"builtins.fromJSON "{\"a\": [1, -2, 3.5, 1e2, true, false, null, \"x\"]}""#,
+                r#"{ a = [ 1 -2 3.5 100 true false null "x" ]; }"#,
+            ),
+            (r#"builtins.fromJSON "\"\\u00e9\\ud83d\\ude00\\n\\/\"""#, r#""é😀\n/""#),
+            (r#"builtins.fromJSON " [ ] ""#, "[ ]"),
+            (r#"builtins.fromJSON "{\"a\":1,\"a\":2}""#, r#"{ a = 2; }"#),
+            (r#"builtins.fromJSON "-0""#, "0"),
+            (r#"builtins.fromJSON "-0.0""#, "-0"),
+            (r#"builtins.fromJSON "9223372036854775807""#, "9223372036854775807"),
+            (r#"builtins.fromJSON "-9223372036854775808""#, "-9223372036854775808"),
+            (
+                r#"builtins.fromJSON "9223372036854775808""#,
+                "error: unsigned json number 9223372036854775808 outside of Nix integer range",
+            ),
+            (r#"builtins.fromJSON "18446744073709551616""#, "1.84467e+19"),
+            (
+                r#"builtins.fromJSON "1E400""#,
+                "error: [json.exception.out_of_range.406] number overflow parsing '1E400'",
+            ),
+            (
+                r#"builtins.fromJSON "\"a\\u0000b\"""#,
+                "error: input string 'a␀b' cannot be represented as Nix string because it contains null bytes",
+            ),
+        ]) == ""
+    }
+}
+
+test "vm convert: fromTOML" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"builtins.fromTOML "a = 1\nb.c = [ 1, 2 ]\n[d]\ne = \"f\"\n[[g]]\nh = true\n[[g]]\nh = false\n""#,
+                r#"{ a = 1; b = { c = [ 1 2 ]; }; d = { e = "f"; }; g = [ { h = true; } { h = false; } ]; }"#,
+            ),
+            (
+                r#"builtins.fromTOML "a = 0x1F\nb = 0o17\nc = 0b11\nd = 1_000\ne = 1.5\nf = 1e3\n""#,
+                r#"{ a = 31; b = 15; c = 3; d = 1000; e = 1.5; f = 1000; }"#,
+            ),
+            (r#"builtins.fromTOML "a = '''x\ny'''\nb = 'c\\d'\n""#, r#"{ a = "x\ny"; b = "c\\d"; }"#),
+            (r#"(builtins.fromTOML "a = inf").a > 1.0e300"#, "true"),
+            (
+                r#"builtins.fromTOML "a = 2020-01-01""#,
+                "error: while parsing TOML: Dates and times are not supported",
+            ),
+            (r#"builtins.fromTOML """#, r#"{ }"#),
+            (r#"builtins.fromTOML "a = {b = 1, c = {d = 2}}""#, r#"{ a = { b = 1; c = { d = 2; }; }; }"#),
+        ]) == ""
+    }
+}
+
+test "vm convert: toXML" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"builtins.toXML { a = 1; b = [ true null "x<&>\"" ]; c = 1.5; d = /e; }"#,
+                r#""<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <attrs>\n    <attr name=\"a\">\n      <int value=\"1\" />\n    </attr>\n    <attr name=\"b\">\n      <list>\n        <bool value=\"true\" />\n        <null />\n        <string value=\"x&lt;&amp;&gt;&quot;\" />\n      </list>\n    </attr>\n    <attr name=\"c\">\n      <float value=\"1.5\" />\n    </attr>\n    <attr name=\"d\">\n      <path value=\"/e\" />\n    </attr>\n  </attrs>\n</expr>\n""#,
+            ),
+            (
+                "builtins.toXML (x: x)",
+                r#""<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <varpat name=\"x\" />\n  </function>\n</expr>\n""#,
+            ),
+            (
+                r#"builtins.toXML ({ a, b ? 1, ... } @ c: a)"#,
+                r#""<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <function>\n    <attrspat ellipsis=\"1\" name=\"c\">\n      <attr name=\"a\" />\n      <attr name=\"b\" />\n    </attrspat>\n  </function>\n</expr>\n""#,
+            ),
+            (
+                r#"builtins.toXML { type = "derivation"; drvPath = "/a.drv"; outPath = "/a"; x = 1; }"#,
+                r#""<?xml version='1.0' encoding='utf-8'?>\n<expr>\n  <derivation drvPath=\"/a.drv\" outPath=\"/a\">\n    <attr name=\"drvPath\">\n      <string value=\"/a.drv\" />\n    </attr>\n    <attr name=\"outPath\">\n      <string value=\"/a\" />\n    </attr>\n    <attr name=\"type\">\n      <string value=\"derivation\" />\n    </attr>\n    <attr name=\"x\">\n      <int value=\"1\" />\n    </attr>\n  </derivation>\n</expr>\n""#,
+            ),
+            (r#"builtins.toXML [ builtins.add (throw "a") ]"#, "error: a"),
+        ]) == ""
+    }
+}

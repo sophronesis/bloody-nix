@@ -1,0 +1,68 @@
+namespace nix_expr.vm
+
+// Hashes given as text, with Nix's words for those that are wrong.
+
+/// A hash for a store path (`newHashAllowEmpty`): the empty string stands for a hash of zeros.
+priv fn parse_hash(mut vm: Vm, s: str, algo: Option<nix_util.hash.HashAlgorithm>, pos: u32) -> nix_util.hash.Hash fails { Fail } {
+    if !s.is_empty() { return any_hash(mut vm, s, algo, pos)? }
+    let .Some(known) = algo else { fail vm.err(.Other, "empty hash requires explicit hash algorithm", pos) }
+    let h = nix_util.hash.zero(known)
+    log_line(mut vm, "warning: found empty hash, assuming '${h.to_str(.SRI, true)}'")
+    h
+}
+
+/// A hash in any notation. `algo` is what is known about it from elsewhere.
+priv fn any_hash(mut vm: Vm, s: str, algo: Option<nix_util.hash.HashAlgorithm>, pos: u32) -> nix_util.hash.Hash fails { Fail } {
+    if s.starts_with("blake3:") || s.starts_with("blake3-") { need_feature(mut vm, "blake3-hashes", pos)? }
+    nix_util.hash.parse_any(s, algo) catch { _ => fail vm.err(.Other, nix_util.hash.problem(s, algo), pos) }
+}
+
+/// The algorithm with that name.
+priv fn hash_algo(mut vm: Vm, name: str, pos: u32) -> nix_util.hash.HashAlgorithm fails { Fail } {
+    let .Some(algo) = hash_algo_opt(mut vm, name, pos)? else {
+        fail vm.err(.Other, nix_util.hash.unknown_algo(name), pos)
+    }
+    algo
+}
+
+/// The same for names that may be unknown.
+priv fn hash_algo_opt(mut vm: Vm, name: str, pos: u32) -> Option<nix_util.hash.HashAlgorithm> fails { Fail } {
+    if name == "blake3" { need_feature(mut vm, "blake3-hashes", pos)? }
+    nix_util.hash.parse_hash_algo_opt(name)
+}
+
+/// The hash of `data` in base 16.
+priv fn hex_hash(algo: nix_util.hash.HashAlgorithm, data: [u8]) -> Vec<u8> {
+    let h = nix_util.hash.hash_bytes(algo, data)
+    let out: Vec<u8> = []
+    out.push_bytes(nix_util.base16.encode(h.bytes))
+    out
+}
+
+/// `convertHash { hash, hashAlgo, toHashFormat }`
+priv fn convert_hash(mut vm: Vm, a: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let set = want_attrs(mut vm, a, pos)?
+    let hash_name = vm.intern("hash")
+    let from = vm.find(set, hash_name)
+    if from == 0 { fail no_attr(mut vm, set, hash_name, pos) }
+    let h = want_plain_string(mut vm, vm.share(from), pos)?
+    let text = vm.text_str(h)
+    let algo: Option<nix_util.hash.HashAlgorithm> = .None
+    let algo_name = vm.intern("hashAlgo")
+    let cell = vm.find(set, algo_name)
+    if cell != 0 {
+        let s = want_plain_string(mut vm, vm.share(cell), pos)?
+        algo = .Some(hash_algo(mut vm, vm.text_str(s), pos)?)
+    }
+    let format_name = vm.intern("toHashFormat")
+    let to = vm.find(set, format_name)
+    if to == 0 { fail no_attr(mut vm, set, format_name, pos) }
+    let s = want_plain_string(mut vm, vm.share(to), pos)?
+    let name = vm.text_str(s)
+    if name == "base32" { log_line(mut vm, "warning: \"base32\" is a deprecated alias for hash format \"nix32\".") }
+    let .Some(format) = nix_util.hash.parse_hash_format_opt(name) else {
+        fail vm.err(.Other, "unknown hash format '$name', expect 'base16', 'base32', 'base64', or 'sri'", pos)
+    }
+    let hash = any_hash(mut vm, text, algo, pos)?
+    vm.str_of(hash.to_str(format, format == .SRI), 0)
+}

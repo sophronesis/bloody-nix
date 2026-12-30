@@ -1,0 +1,54 @@
+namespace nix_expr.vm
+
+// Tests for `vm/strings.blood`. The expected results come from Nix 2.35.6.
+
+test "vm strings: parts of strings" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"builtins.substring 1 2 "abcd""#, r#""bc""#),
+            (r#"builtins.substring 1 (-1) "abcd""#, r#""bcd""#),
+            (r#"builtins.substring 9 1 "abcd""#, r#""""#),
+            (r#"builtins.substring 2 9 "abcd""#, r#""cd""#),
+            (r#"builtins.stringLength "aé""#, "3"),
+            (r#"builtins.stringLength """#, "0"),
+            (r#"builtins.concatStringsSep ", " [ "a" "b" "c" ]"#, r#""a, b, c""#),
+            (r#"builtins.concatStringsSep "," [ ]"#, r#""""#),
+            (r#"builtins.concatStringsSep "," [ 1 ]"#, "error: cannot coerce an integer to a string: 1"),
+            (
+                r#"builtins.concatStringsSep "," [ "a" [ "b" ] ]"#,
+                r#"error: cannot coerce a list to a string: [ "b" ]"#,
+            ),
+            (r#"builtins.replaceStrings [ "a" "b" ] [ "b" "a" ] "abc""#, r#""bac""#),
+            (r#"builtins.replaceStrings [ "" ] [ "-" ] "ab""#, r#""-a-b-""#),
+            (r#"builtins.replaceStrings [ "a" "" ] [ "x" "-" ] "ab""#, r#""x-b-""#),
+            (r#"builtins.replaceStrings [ "ab" "a" ] [ "1" "2" ] "aab""#, r#""21""#),
+            (
+                r#"builtins.replaceStrings [ "a" ] [ ] "a""#,
+                "error: 'from' and 'to' arguments passed to builtins.replaceStrings have different lengths",
+            ),
+            (r#"builtins.replaceStrings [ "a" "b" ] [ "x" (throw "b") ] "a""#, r#""x""#),
+            (r#"builtins.replaceStrings [ "a" ] [ 1 ] "a""#, "error: expected a string but found an integer: 1"),
+        ]) == ""
+    }
+}
+
+test "vm strings: names of files" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"baseNameOf "/a/b""#, r#""b""#),
+            (r#"baseNameOf "/a/b/""#, r#""b""#),
+            (r#"baseNameOf "/a/b//""#, r#""""#),
+            (r#"baseNameOf "a""#, r#""a""#),
+            (r#"baseNameOf """#, r#""""#),
+            ("baseNameOf /a/b", r#""b""#),
+            (r#"dirOf "/a/b""#, r#""/a""#),
+            (r#"dirOf "/a""#, r#""/""#),
+            (r#"dirOf "a""#, r#"".""#),
+            (r#"dirOf "a/b/""#, r#""a/b""#),
+            ("dirOf /a/b", "/a"),
+            ("builtins.typeOf (dirOf /a/b)", r#""path""#),
+            (r#"builtins.toPath "/a/../b""#, r#""/b""#),
+            (r#"builtins.toPath "a""#, "error: string 'a' doesn't represent an absolute path"),
+        ]) == ""
+    }
+}

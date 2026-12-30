@@ -1,0 +1,251 @@
+namespace nix_expr.vm
+
+// Store paths, string contexts, and what files hash to when they are added to the store.
+// Nothing is written: like `nix-instantiate --eval`, this only computes the paths.
+// The comments say `/nix/store`, but the store can be anywhere: `Vm.store_dir`.
+//
+// A context is a sorted list of symbols at [count][symbol].. Each names a store path with
+// Nix's prefixes: `/nix/store/x` for the path itself, `!out!/nix/store/x.drv` for an
+// output of a derivation, `=/nix/store/x.drv` for a derivation with all it needs.
+
+priv const NIX32: str = "0123456789abcdfghijklmnpqrsvwxyz"
+
+/// SHA-256, the hash of everything that has to do with store paths.
+priv fn sha256(s: [u8]) -> Vec<u8> { nix_util.hash.hash_bytes(.SHA256, s).bytes }
+
+/// `makeStorePath`: the path of the object `name` whose contents hash to `hash`.
+priv fn store_path(vm: Vm, kind: [u8], hash: [u8], name: [u8]) -> Vec<u8> {
+    let s: Vec<u8> = []
+    s.push_bytes(kind)
+    s.push_bytes(":sha256:")
+    s.push_bytes(nix_util.base16.encode(hash))
+    s.push(':')
+    s.push_bytes(vm.store_dir)
+    s.push(':')
+    s.push_bytes(name)
+    let short = nix_util.hash.compress_hash(nix_util.hash.hash_bytes(.SHA256, s), 20)
+    let out: Vec<u8> = []
+    out.push_bytes(vm.store_dir)
+    out.push('/')
+    out.push_bytes(nix_util.base_nix32.encode(short.bytes))
+    out.push('-')
+    out.push_bytes(name)
+    out
+}
+
+/// `makeFixedOutputPath` for contents known by their hash. `algo` is `sha256` and the
+/// like, `recursive` says that the hash is the one of a NAR.
+priv fn fixed_path(vm: Vm, recursive: bool, algo: [u8], hash: [u8], name: [u8]) -> Vec<u8> {
+    if recursive && std.bytes.eq(algo, b"sha256") { return store_path(vm, b"source", hash, name) }
+    let s: Vec<u8> = []
+    s.push_bytes("fixed:out:")
+    if recursive { s.push_bytes("r:") }
+    s.push_bytes(algo)
+    s.push(':')
+    s.push_bytes(nix_util.base16.encode(hash))
+    s.push(':')
+    store_path(vm, b"output:out", sha256(s), name)
+}
+
+/// Whether `name` can be the name of a store path.
+priv fn is_store_name(name: [u8]) -> bool {
+    if name.len() == 0 || name.len() > 211 { return false }
+    if name[0] == '.' {
+        // Not `.`, `..`, or either followed by a dash.
+        let rest: u64 = if name.len() > 1 && name[1] == '.' { 2 } else { 1 }
+        if name.len() == rest || name[rest] == '-' { return false }
+    }
+    for c in name { if !is_store_name_char(c) { return false } }
+    true
+}
+
+@inline(always)
+priv fn is_store_name_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c == '-' || c == '.' || c == '_' || c == '+' || c == '?' || c == '='
+}
+
+/// Whether `p` is `/nix/store/<hash>-<name>` and nothing below it.
+priv fn is_store_path(vm: Vm, p: [u8]) -> bool {
+    let n = store_path_len(vm, p)
+    n != 0 && n == p.len()
+}
+
+/// The length of the store path that `p` starts with, or 0.
+priv fn store_path_len(vm: Vm, p: [u8]) -> u64 {
+    let hash = vm.store_dir.len() + 1
+    let name = hash + 33
+    if p.len() <= name || !std.bytes.starts_with(p, vm.store_dir) { return 0 }
+    if p[hash - 1] != '/' || p[name - 1] != '-' { return 0 }
+    for i in hash..name - 1 { if std.bytes.find_byte(NIX32, 0, 32, p[i]) == 32 { return 0 } }
+    let end = std.bytes.find_byte(p, name, p.len(), '/')
+    if is_store_name(p[name..end]) { end } else { 0 }
+}
+
+// ---- contexts ----
+
+pub fn Vm.one_context(mut vm: Vm, sym: u32) -> u64 {
+    let at = vm.words.len()
+    vm.words.push(1)
+    vm.words.push(sym.to_u64())
+    at
+}
+
+/// The path of a context element that starts with `=`.
+pub fn Vm.unmarked(mut vm: Vm, sym: u32) -> u32 {
+    let at = vm.syms[sym].off + 1
+    let len = vm.syms[sym].len.to_u64() - 1
+    vm.intern_at(at, len)
+}
+
+/// The context with one more element.
+pub fn Vm.add_context(mut vm: Vm, ctx: u64, sym: u32) -> u64 {
+    let one = vm.one_context(sym)
+    merge_context(mut vm, ctx, one)
+}
+
+/// A string with the store path `p` as its text and as its context.
+pub fn Vm.store_str(mut vm: Vm, p: [u8]) -> u64 {
+    let sym = vm.intern(p)
+    let ctx = vm.one_context(sym)
+    vm.str_of(p, ctx)
+}
+
+/// A context element as in Nix's messages: `/nix/store/x.drv^out`.
+priv fn context_path(vm: Vm, sym: u32) -> str {
+    let e = vm.name(sym)
+    if e[0] == '=' { return std.text.from_utf8_lossy(e[1..e.len()]) }
+    if e[0] != '!' { return std.text.from_utf8_lossy(e) }
+    let end = std.bytes.find_byte(e, 1, e.len(), '!')
+    let out: Vec<u8> = []
+    out.push_bytes(e[end + 1..e.len()])
+    out.push('^')
+    out.push_bytes(e[1..end])
+    std.text.from_utf8_lossy(out)
+}
+
+// ---- NAR hashes ----
+
+/// The SHA-256 of the NAR of a file or directory. `filter` is null or a function of the
+/// path and the type that says what of a directory to keep.
+priv fn nar_hash(mut vm: Vm, path: str, filter: u64, pos: u32) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    let n = nix_util.serialise.writer()
+    n.write_str("nix-archive-1")
+    nar_node(mut vm, mut n, path, filter, pos)?
+    sha256(n.into_vec())
+}
+
+priv fn nar_node(mut vm: Vm, mut n: nix_util.serialise.WireWriter, path: str, filter: u64, pos: u32) needs { std.sys.Fs } fails { Fail } {
+    let st = status(mut vm, path, pos)?
+    n.write_str("(")
+    n.write_str("type")
+    match st.kind {
+        .File => {
+            n.write_str("regular")
+            if (st.mode & 64) != 0 {
+                n.write_str("executable")
+                n.write_str("")
+            }
+            n.write_str("contents")
+            n.write_bytes_framed(read_contents(mut vm, path, pos)?)
+        }
+        .Symlink => {
+            let to = std.sys.Fs.read_link(path) catch { e => fail io_failed(mut vm, "reading symbolic link", e, pos) }
+            n.write_str("symlink")
+            n.write_str("target")
+            n.write_str(to)
+        }
+        .Dir => {
+            n.write_str("directory")
+            let entries = entries_of(mut vm, path, pos)?
+            entries.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+            for e in entries {
+                let child = if path == "/" { "/${e.name}" } else { "$path/${e.name}" }
+                if filter != NULL {
+                    let a = vm.str_of(child, 0)
+                    let b = vm.str_of(file_type(e.kind), 0)
+                    let keep = apply2(mut vm, filter, a, b)?
+                    if keep == FALSE { continue }
+                    if keep != TRUE { fail expected(mut vm, "a Boolean", keep, pos) }
+                }
+                n.write_str("entry")
+                n.write_str("(")
+                n.write_str("name")
+                n.write_str(e.name)
+                n.write_str("node")
+                nar_node(mut vm, mut n, child, filter, pos)?
+                n.write_str(")")
+            }
+        }
+        .Other => fail vm.err(.Other, "file '$path' has an unsupported type", pos)
+    }
+    n.write_str(")")
+}
+
+priv fn file_type(k: std.sys.FileKind) -> [u8] {
+    match k {
+        .File => b"regular"
+        .Dir => b"directory"
+        .Symlink => b"symlink"
+        .Other => b"unknown"
+    }
+}
+
+/// The store path that a file or directory gets when it is used in a string:
+/// `copyPathToStore`.
+priv fn copy_to_store(mut vm: Vm, path: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let key = intern_text(mut vm, path)
+    if vm.copied.lookup(key) is .Some(w) { return w }
+    let text = vm.text_str(path)
+    if text.ends_with(".drv") { fail vm.err(.Other, "file names are not allowed to end in '.drv'", pos) }
+    may_read(mut vm, text, pos)?
+    let real = resolved(mut vm, text, false, pos)?
+    let hash = nar_hash(mut vm, real, NULL, pos)?
+    let made = store_path(vm, b"source", hash, base_name(text))
+    let out = new_store_str(mut vm, made, pos)?
+    let _ = vm.copied.insert(key, out)
+    out
+}
+
+/// The string for a store path that was made here. Its name can be one that is not allowed.
+priv fn new_store_str(mut vm: Vm, path: [u8], pos: u32) -> u64 fails { Fail } {
+    let base = path[vm.store_dir.len() + 1..path.len()]
+    let name = base[33..base.len()]
+    if !is_store_name(name) {
+        let base = std.text.from_utf8_lossy(base)
+        fail vm.err(.Other, "path '$base' is not a valid store path: ${name_problem(name)}", pos)
+    }
+    vm.store_str(path)
+}
+
+/// Why `path` is not a store path or something in one, if it is not: `toStorePath`.
+priv fn store_path_problem(vm: Vm, path: str) -> Option<str> {
+    if store_path_len(vm, path) != 0 { return .None }
+    if !path.starts_with("${vm.store_dir}/") { return .Some("path '$path' is not in the Nix store") }
+    let p = bytes_of(path)[vm.store_dir.len() + 1..path.len()]
+    let base = p[0..std.bytes.find_byte(p, 0, p.len(), '/')]
+    let s = std.text.from_utf8_lossy(base)
+    if base.len() < 33 { return .Some("'$s' is too short to be a valid store path") }
+    if base[32] != '-' { return .Some("'$s' can't name a store path because the hash part is not followed by a '-'") }
+    for i in 0..32 {
+        if std.bytes.find_byte(NIX32, 0, 32, base[i]) < 32 { continue }
+        let c = std.text.from_utf8_lossy(base[i..i + 1])
+        return .Some("store path '$s' contains illegal base-32 character '$c'")
+    }
+    .Some("path '$s' is not a valid store path: ${name_problem(base[33..base.len()])}")
+}
+
+/// Why `name` cannot be the name of a store path.
+priv fn name_problem(name: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(name)
+    if name.len() == 0 { return "name must not be empty" }
+    if name.len() > 211 { return "name '$s' must be no longer than 211 characters" }
+    if s == "." || s == ".." { return "name '$s' is not valid" }
+    if s.starts_with(".-") || s.starts_with("..-") {
+        let first = if s.starts_with("..") { ".." } else { "." }
+        return "name '$s' is not valid: first dash-separated component must not be '$first'"
+    }
+    let i: u64 = 0
+    while i + 1 < name.len() && is_store_name_char(name[i]) { i += 1 }
+    "name '$s' contains illegal character '${std.text.from_utf8_lossy(name[i..i + 1])}'"
+}

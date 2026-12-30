@@ -1,0 +1,71 @@
+namespace nix_expr.vm
+
+// Tests for `vm/paths.blood`.
+
+/// A directory with links of all kinds in it.
+priv fn write_links(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/a/b")?
+    std.sys.Fs.write("$dir/a/file", std.bytes.of_str("text"))?
+    std.sys.Fs.write("$dir/a/b/default.nix", std.bytes.of_str("{ here = ./.; file = ./../file; }"))?
+    std.sys.Fs.symlink("a", "$dir/to-a")?
+    std.sys.Fs.symlink("to-a/b/..", "$dir/up")?
+    std.sys.Fs.symlink("$dir/a/b", "$dir/a/absolute")?
+    std.sys.Fs.symlink("nowhere", "$dir/dangling")?
+    std.sys.Fs.symlink("loop", "$dir/loop")?
+    // More than the system follows, but not more than Nix does.
+    std.sys.Fs.symlink("a/file", "$dir/l0")?
+    for i in 1..60 { std.sys.Fs.symlink("l${i - 1}", "$dir/l$i")? }
+}
+
+/// The result of an expression in which `./.` is `dir`, with `dir` written as `DIR`.
+priv fn shown_in(dir: str, text: str) -> str needs { std.sys.Fs } {
+    let vm = new()
+    vm.files_allowed = true
+    let value = ""
+    let done: Result<(), Fail> = try {
+        let v = vm.eval_text(text, dir)?
+        vm.force_deep(v)?
+        value = std.text.from_utf8_lossy(vm.print(v))
+        .Ok(())
+    } catch { e => .Err(e) }
+    if done.is_err() { value = "error: ${vm.message()}" }
+    "${std.text.from_utf8_lossy(vm.log)}$value".replace(dir, "DIR")
+}
+
+priv fn wrong_in(dir: str, cases: [(str, str)]) -> str needs { std.sys.Fs } {
+    for c in cases {
+        let got = shown_in(dir, c.0)
+        if got != c.1 { return "${c.0}\n  gives $got\n  and not ${c.1}" }
+    }
+    ""
+}
+
+test "vm paths: links are followed as in Nix" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-vm-paths-")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        write_links(dir)?
+        assert wrong_in(dir, [
+            ("builtins.readFile ./up/file", "\"text\""),
+            ("builtins.readFile ./a/absolute/../absolute/../file", "\"text\""),
+            ("builtins.readFile ./l59", "\"text\""),
+            ("builtins.readFile ./loop", "error: infinite symlink recursion in path 'DIR/loop'"),
+            ("builtins.readFile ./loop/x", "error: infinite symlink recursion in path 'DIR/loop/x'"),
+            ("builtins.readFile ./dangling", "error: path 'DIR/nowhere' does not exist"),
+            ("builtins.readFile ./a", "error: file 'DIR/a' is not a regular file"),
+            ("builtins.readDir ./to-a", "{ absolute = \"symlink\"; b = \"directory\"; file = \"regular\"; }"),
+            ("builtins.readDir ./a/file", "error: 'DIR/a/file' is not a directory"),
+            ("builtins.pathExists ./dangling", "true"),
+            (r#"builtins.pathExists "${toString ./dangling}/""#, "false"),
+            ("builtins.pathExists ./dangling/x", "false"),
+            ("builtins.pathExists ./loop", "true"),
+            ("builtins.pathExists ./loop/x", "error: infinite symlink recursion in path 'DIR/loop/x'"),
+            (r#"builtins.pathExists "${toString ./a}/.""#, "true"),
+            (r#"builtins.pathExists "${toString ./a/file}/""#, "false"),
+            ("builtins.readFileType ./to-a", "\"symlink\""),
+            ("builtins.readFileType ./to-a/file", "error: path 'DIR/to-a' (or its ancestor) is a symlink"),
+            ("builtins.readFileType ./nowhere", "error: path 'DIR/nowhere' does not exist"),
+        ]) == ""
+    }
+}

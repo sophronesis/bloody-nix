@@ -1,0 +1,326 @@
+namespace nix_expr.vm
+
+// What is wrong with text that is not JSON, in the words of the JSON library that Nix uses
+// (nlohmann). `from_json` only finds out that there is something, and then the text is read
+// again here, token by token like the library does, because its messages depend on that.
+
+@derive(Copy, Eq)
+priv enum JsonToken { Word, Text, Number, OpenList, OpenSet, CloseList, CloseSet, Colon, Comma, Bad, End, AnyValue }
+
+priv fn token_name(t: JsonToken, word: u8) -> str {
+    match t {
+        .Word => if word == 't' { "true literal" } else if word == 'f' { "false literal" } else { "null literal" }
+        .Text => "string literal"
+        .Number => "number literal"
+        .OpenList => "'['"
+        .OpenSet => "'{'"
+        .CloseList => "']'"
+        .CloseSet => "'}'"
+        .Colon => "':'"
+        .Comma => "','"
+        .Bad => "<parse error>"
+        .End => "end of input"
+        .AnyValue => "'[', '{', or a literal"
+    }
+}
+
+priv struct JsonScan {
+    /// How many characters were read. The last one is `cur`, and `NO_CHAR` counts too.
+    at: u64
+    cur: u32
+    line: u64
+    column: u64
+    /// Where the text begins that a message quotes.
+    from: u64
+    /// The first character of the last word.
+    word: u8
+    error: str
+}
+
+priv const NO_CHAR: u32 = 256
+
+priv fn next_char(s: [u8], mut j: JsonScan) -> u32 {
+    j.cur = if j.at < s.len() { s[j.at].to_u32() } else { NO_CHAR }
+    j.at += 1
+    j.column += 1
+    if j.cur == '\n' {
+        j.line += 1
+        j.column = 0
+    }
+    j.cur
+}
+
+/// Makes the last character the next one again.
+priv fn put_back(mut j: JsonScan) {
+    j.at -= 1
+    if j.column == 0 { j.line -= 1 } else { j.column -= 1 }
+}
+
+priv fn bad_token(mut j: JsonScan, error: str) -> JsonToken {
+    j.error = error.clone()
+    .Bad
+}
+
+priv fn json_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn next_token(s: [u8], mut j: JsonScan) -> JsonToken {
+    let c = next_char(s, mut j)
+    while c == ' ' || c == '\t' || c == '\n' || c == '\r' { c = next_char(s, mut j) }
+    if c == '[' { return .OpenList }
+    if c == ']' { return .CloseList }
+    if c == '{' { return .OpenSet }
+    if c == '}' { return .CloseSet }
+    if c == ':' { return .Colon }
+    if c == ',' { return .Comma }
+    if c == NO_CHAR { return .End }
+    if c == 't' || c == 'f' || c == 'n' {
+        j.word = c.to_u8()
+        for x in bytes_of(if c == 't' { "rue" } else if c == 'f' { "alse" } else { "ull" }) {
+            if next_char(s, mut j) != x.to_u32() { return bad_token(mut j, "invalid literal") }
+        }
+        return .Word
+    }
+    if c == '"' { return scan_text(s, mut j) }
+    if c == '-' || json_digit(c) { return scan_number(s, mut j) }
+    bad_token(mut j, "invalid literal")
+}
+
+priv fn scan_number(s: [u8], mut j: JsonScan) -> JsonToken {
+    j.from = j.at - 1
+    if j.cur == '-' && !json_digit(next_char(s, mut j)) {
+        return bad_token(mut j, "invalid number; expected digit after '-'")
+    }
+    let zero = j.cur == '0'
+    let c = next_char(s, mut j)
+    if !zero { while json_digit(c) { c = next_char(s, mut j) } }
+    if c == '.' {
+        c = next_char(s, mut j)
+        if !json_digit(c) { return bad_token(mut j, "invalid number; expected digit after '.'") }
+        while json_digit(c) { c = next_char(s, mut j) }
+    }
+    if c == 'e' || c == 'E' {
+        c = next_char(s, mut j)
+        if c == '+' || c == '-' {
+            c = next_char(s, mut j)
+            if !json_digit(c) { return bad_token(mut j, "invalid number; expected digit after exponent sign") }
+        } else if !json_digit(c) {
+            return bad_token(mut j, "invalid number; expected '+', '-', or digit after exponent")
+        }
+        while json_digit(c) { c = next_char(s, mut j) }
+    }
+    put_back(mut j)
+    .Number
+}
+
+/// Names of the control characters.
+priv const CONTROLS: [str; 32] = [
+    "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR", "SO", "SI",
+    "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US",
+]
+
+/// `<U+000A>`
+priv fn code_point(c: u32) -> str {
+    "${hex_byte((c >> 8).to_u8())}${hex_byte((c & 255).to_u8())}"
+}
+
+priv fn scan_text(s: [u8], mut j: JsonScan) -> JsonToken {
+    j.from = j.at - 1
+    while true {
+        let c = next_char(s, mut j)
+        if c == NO_CHAR { return bad_token(mut j, "invalid string: missing closing quote") }
+        if c == '"' { return .Text }
+        if c < ' ' {
+            let code = code_point(c)
+            let short = if c == 8 { " or \\b" } else if c == '\t' { " or \\t" } else if c == '\n' { " or \\n" }
+                else if c == 12 { " or \\f" } else if c == '\r' { " or \\r" } else { "" }
+            let name = CONTROLS[c.to_u64()].clone()
+            return bad_token(
+                mut j, "invalid string: control character U+$code ($name) must be escaped to \\u$code$short",
+            )
+        }
+        if c == '\\' {
+            let e = next_char(s, mut j)
+            if e == 'u' {
+                let error = scan_escape(s, mut j)
+                if !error.is_empty() { return bad_token(mut j, error) }
+            } else if e == NO_CHAR || std.bytes.find_byte(b"\"\\/bfnrt", 0, 8, e.to_u8()) == 8 {
+                return bad_token(mut j, "invalid string: forbidden character after backslash")
+            }
+        } else if c >= 0x80 {
+            let (more, low, high) = utf8_rest(c)
+            let good = more > 0
+            for _ in 0..more {
+                if !good { break }
+                let x = next_char(s, mut j)
+                good = x >= low && x <= high
+                low = 0x80
+                high = 0xbf
+            }
+            if !good { return bad_token(mut j, "invalid string: ill-formed UTF-8 byte") }
+        }
+    }
+    .Bad
+}
+
+/// What has to follow the first byte of a character that is not ASCII: how many bytes, and
+/// the lowest and the highest value of the next one. No bytes if nothing starts with `c`.
+priv fn utf8_rest(c: u32) -> (u64, u32, u32) {
+    let more: u64 = if c >= 0xc2 && c <= 0xdf { 1 } else if c >= 0xe0 && c <= 0xef { 2 }
+        else if c >= 0xf0 && c <= 0xf4 { 3 } else { 0 }
+    let low: u32 = if c == 0xe0 { 0xa0 } else if c == 0xf0 { 0x90 } else { 0x80 }
+    let high: u32 = if c == 0xed { 0x9f } else if c == 0xf4 { 0x8f } else { 0xbf }
+    (more, low, high)
+}
+
+/// Four digits after `\u`, or `NO_CODE`.
+priv fn scan_digits(s: [u8], mut j: JsonScan) -> u32 {
+    let x: u32 = 0
+    for _ in 0..4 {
+        let c = next_char(s, mut j)
+        let d: u32 = if json_digit(c) {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            return NO_CODE
+        }
+        x = x * 16 + d
+    }
+    x
+}
+
+priv const NO_CODE: u32 = 0x10000
+
+/// The rest of an escape after `\u`. Returns what is wrong with it.
+priv fn scan_escape(s: [u8], mut j: JsonScan) -> str {
+    let digits = "invalid string: '\\u' must be followed by 4 hex digits"
+    let x = scan_digits(s, mut j)
+    if x == NO_CODE { return digits }
+    if x >= 0xdc00 && x < 0xe000 { return "invalid string: surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF" }
+    if x < 0xd800 || x >= 0xe000 { return "" }
+    let pair = "invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF"
+    if next_char(s, mut j) != '\\' || next_char(s, mut j) != 'u' { return pair }
+    let y = scan_digits(s, mut j)
+    if y == NO_CODE { return digits }
+    if y >= 0xdc00 && y < 0xe000 { "" } else { pair }
+}
+
+/// The message for a token that cannot be there, while reading `context`.
+priv fn json_error(s: [u8], j: JsonScan, found: JsonToken, wanted: JsonToken, context: str) -> str {
+    let out = "[json.exception.parse_error.101] parse error at line ${j.line + 1}, column ${j.column}: "
+    out.push("syntax error while parsing $context - ")
+    if found == .Bad {
+        out.push("${j.error}; last read: '")
+        let text: Vec<u8> = []
+        for c in s[j.from..std.num.min(j.at, s.len())] {
+            if c < ' ' { text.push_bytes("<U+${code_point(c.to_u32())}>") } else { text.push(c) }
+        }
+        out.push("${std.text.from_utf8_lossy(text)}'")
+    } else {
+        out.push("unexpected ${token_name(found, j.word)}")
+    }
+    if wanted != .Bad { out.push("; expected ${token_name(wanted, 0)}") }
+    out
+}
+
+/// What is wrong with `s`, or an empty text if it is JSON.
+priv fn json_problem(s: [u8]) -> str {
+    let j = JsonScan { at: 0, cur: NO_CHAR, line: 0, column: 0, from: 0, word: 0, error: "" }
+    if s.len() > 0 && s[0] == 0xef {
+        // A byte order mark.
+        let good = next_char(s, mut j) == 0xef && next_char(s, mut j) == 0xbb && next_char(s, mut j) == 0xbf
+        if !good {
+            j.error = "invalid BOM; must be 0xEF 0xBB 0xBF if given"
+            return json_error(s, j, .Bad, .Bad, "value")
+        }
+    }
+    // The open lists and sets, where `true` is a set.
+    let open: Vec<bool> = []
+    let t = next_token(s, mut j)
+    while true {
+        let done = true
+        if t == .OpenList {
+            t = next_token(s, mut j)
+            if t != .CloseList {
+                open.push(false)
+                continue
+            }
+        } else if t == .OpenSet {
+            t = next_token(s, mut j)
+            if t != .CloseSet {
+                open.push(true)
+                done = false
+            }
+        } else if t == .End && j.at == 1 {
+            let why = "attempting to parse an empty input; check that your input string or stream contains the expected JSON"
+            return "[json.exception.parse_error.101] parse error at line 1, column 1: $why"
+        } else if t == .Bad {
+            return json_error(s, j, t, .Bad, "value")
+        } else if t != .Word && t != .Text && t != .Number {
+            return json_error(s, j, t, .AnyValue, "value")
+        }
+        // Behind a value: close what ends here, up to the next value.
+        while done {
+            t = next_token(s, mut j)
+            if open.is_empty() {
+                return if t == .End { "" } else { json_error(s, j, t, .End, "value") }
+            }
+            let is_set = open[open.len() - 1]
+            if t == .Comma {
+                t = next_token(s, mut j)
+                done = false
+                if !is_set { break }
+            } else if t == (if is_set { .CloseSet } else { .CloseList }) {
+                open.truncate(open.len() - 1)
+            } else if is_set {
+                return json_error(s, j, t, .CloseSet, "object")
+            } else {
+                return json_error(s, j, t, .CloseList, "array")
+            }
+        }
+        if !open.is_empty() && open[open.len() - 1] {
+            // `t` is where a name of the set has to be.
+            if t != .Text { return json_error(s, j, t, .Text, "object key") }
+            t = next_token(s, mut j)
+            if t != .Colon { return json_error(s, j, t, .Colon, "object separator") }
+            t = next_token(s, mut j)
+        }
+    }
+    ""
+}
+
+/// Why `s`, which is not UTF-8, cannot be written as a JSON string.
+priv fn utf8_problem(s: [u8]) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] < 0x80 {
+            i += 1
+            continue
+        }
+        let (more, low, high) = utf8_rest(s[i].to_u32())
+        if more == 0 { return "invalid UTF-8 byte at index $i: 0x${hex_byte(s[i])}" }
+        i += 1
+        for _ in 0..more {
+            if i == s.len() { return "incomplete UTF-8 string; last byte: 0x${hex_byte(s[i - 1])}" }
+            if s[i].to_u32() < low || s[i].to_u32() > high { return "invalid UTF-8 byte at index $i: 0x${hex_byte(s[i])}" }
+            low = 0x80
+            high = 0xbf
+            i += 1
+        }
+    }
+    ""
+}
+
+priv fn hex_byte(c: u8) -> str {
+    let digits: Vec<u8> = []
+    digits.push_bytes(nix_util.base16.encode([c]))
+    std.text.ascii_upper_str(std.text.from_utf8_lossy(digits))
+}
+
+/// The message for text with a NUL byte, which Nix strings cannot have.
+priv fn nul_problem(s: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(s).replace("\0", "␀")
+    "input string '$text' cannot be represented as Nix string because it contains null bytes"
+}

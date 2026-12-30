@@ -1,0 +1,566 @@
+namespace nix_expr.vm
+
+// Hand-written lexer. It follows the token rules of Nix's `lexer.l`, including flex's
+// longest match between identifiers, paths, URIs and numbers. The parser asks for the
+// bodies of strings and paths piece by piece, because `${` can come in between.
+//
+// A source is `Vm.bytes[start..end]` with a NUL after it that is not part of it, so
+// looking one byte past a matched one is always in bounds and ends every scan.
+//
+// The scanning rules are ported from iets (https://github.com/zimbatm/iets,
+// LGPL-2.1-or-later).
+
+@derive(Copy, Eq)
+priv enum Tok {
+    Id
+    Int
+    Float
+    /// `./x`, `/x`, `x/y`. Ends with `/` when an interpolation follows.
+    Path
+    /// `~/x`
+    HomePath
+    /// `<x/y>`
+    SearchPath
+    Uri
+    If
+    Then
+    Else
+    Assert
+    With
+    Let
+    In
+    Rec
+    Inherit
+    Or
+    Ellipsis
+    EqEq
+    NotEq
+    LessEq
+    GreaterEq
+    AndAnd
+    OrOr
+    Arrow
+    Update
+    Concat
+    PipeFrom
+    PipeInto
+    DollarCurly
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    LParen
+    RParen
+    Dot
+    Semi
+    Comma
+    Colon
+    At
+    Question
+    Assign
+    Bang
+    Minus
+    Plus
+    Star
+    Slash
+    Less
+    Greater
+    /// `"`
+    Quote
+    /// `''` with the spaces and the newline that follow it.
+    IndOpen
+    Eof
+    Invalid
+}
+
+priv fn describe(t: Tok) -> str {
+    match t {
+        .Id => "identifier"
+        .Int => "integer"
+        .Float => "floating-point literal"
+        .Path => "path"
+        .HomePath => "'~/…' path"
+        .SearchPath => "'<…>' path"
+        .Uri => "URI"
+        .If => "'if'"
+        .Then => "'then'"
+        .Else => "'else'"
+        .Assert => "'assert'"
+        .With => "'with'"
+        .Let => "'let'"
+        .In => "'in'"
+        .Rec => "'rec'"
+        .Inherit => "'inherit'"
+        .Or => "'or'"
+        .Ellipsis => "'...'"
+        .EqEq => "'=='"
+        .NotEq => "'!='"
+        .LessEq => "'<='"
+        .GreaterEq => "'>='"
+        .AndAnd => "'&&'"
+        .OrOr => "'||'"
+        .Arrow => "'->'"
+        .Update => "'//'"
+        .Concat => "'++'"
+        .PipeFrom => "'<|'"
+        .PipeInto => "'|>'"
+        .DollarCurly => "'$${'"
+        .LBrace => "'{'"
+        .RBrace => "'}'"
+        .LBracket => "'['"
+        .RBracket => "']'"
+        .LParen => "'('"
+        .RParen => "')'"
+        .Dot => "'.'"
+        .Semi => "';'"
+        .Comma => "','"
+        .Colon => "':'"
+        .At => "'@'"
+        .Question => "'?'"
+        .Assign => "'='"
+        .Bang => "'!'"
+        .Minus => "'-'"
+        .Plus => "'+'"
+        .Star => "'*'"
+        .Slash => "'/'"
+        .Less => "'<'"
+        .Greater => "'>'"
+        .Quote => "'\"'"
+        .IndOpen => "start of an indented string"
+        .Eof => "end of file"
+        .Invalid => "invalid token"
+    }
+}
+
+/// One token: `Vm.bytes[at..end]`.
+@derive(Copy)
+priv struct Token {
+    kind: Tok
+    at: u32
+    end: u32
+}
+
+priv const ID_CHAR: u8 = 1
+priv const PATH_CHAR: u8 = 2
+priv const URI_CHAR: u8 = 4
+priv const SCHEME_CHAR: u8 = 8
+priv const DIGIT: u8 = 16
+/// Bytes that end a run of literal text in a `"` string.
+priv const STRING_STOP: u8 = 32
+
+priv const CLASS: [u8; 256] = char_classes()
+
+priv fn char_classes() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0..256 {
+        let c = i.to_u8()
+        let digit = c >= '0' && c <= '9'
+        let alnum = digit || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let m: u8 = 0
+        if digit { m |= DIGIT }
+        if alnum || c == '_' || c == '\'' || c == '-' { m |= ID_CHAR }
+        if alnum || c == '.' || c == '_' || c == '-' || c == '+' { m |= PATH_CHAR }
+        if alnum || c == '.' || c == '-' || c == '+' { m |= SCHEME_CHAR }
+        if alnum || c == '%' || c == '/' || c == '?' || c == ':' || c == '@' || c == '&' || c == '='
+            || c == '+' || c == '$' || c == ',' || c == '-' || c == '_' || c == '.' || c == '!'
+            || c == '~' || c == '*' || c == '\'' { m |= URI_CHAR }
+        if c == '"' || c == '\\' || c == '$' || c == '\r' || c == 0 { m |= STRING_STOP }
+        t[i] = m
+    }
+    t
+}
+
+@inline(always)
+priv fn has_class(c: u8, class: u8) -> bool { (CLASS[c.to_u64()] & class) != 0 }
+
+/// The end of the run of `class` bytes at `i`.
+@inline(always)
+priv fn skip_class(s: [u8], i: u64, class: u8) -> u64 {
+    let j = i
+    while has_class(s[j], class) { j += 1 }
+    j
+}
+
+/// The end of `PATH_CHAR* ('/' PATH_CHAR+)+ '/'?` at `p`, or 0.
+priv fn scan_path(s: [u8], p: u64) -> u64 {
+    let i = skip_class(s, p, PATH_CHAR)
+    let end: u64 = 0
+    while s[i] == '/' {
+        let j = skip_class(s, i + 1, PATH_CHAR)
+        if j == i + 1 { return if end == 0 { 0 } else { j } }
+        end = j
+        i = j
+    }
+    end
+}
+
+/// The end of a path at `p`, or of the part of it before a `${`, or 0.
+priv fn scan_path_token(s: [u8], p: u64) -> u64 {
+    let i = skip_class(s, p, PATH_CHAR)
+    if s[i] != '/' { return 0 }
+    let e = scan_path(s, p)
+    if e != 0 { return e }
+    if s[i + 1] == '$' && s[i + 2] == '{' { i + 1 } else { 0 }
+}
+
+priv fn scan_home_path(s: [u8], p: u64) -> u64 {
+    if s[p + 1] != '/' { return 0 }
+    let e = scan_path(s, p + 1)
+    if e != 0 { return e }
+    if s[p + 2] == '$' && s[p + 3] == '{' { p + 2 } else { 0 }
+}
+
+priv fn scan_search_path(s: [u8], p: u64) -> u64 {
+    let i = skip_class(s, p + 1, PATH_CHAR)
+    if i == p + 1 { return 0 }
+    while s[i] == '/' {
+        let j = skip_class(s, i + 1, PATH_CHAR)
+        if j == i + 1 { return 0 }
+        i = j
+    }
+    if s[i] == '>' { i + 1 } else { 0 }
+}
+
+priv fn scan_uri(s: [u8], p: u64) -> u64 {
+    let i = skip_class(s, p, SCHEME_CHAR)
+    if s[i] != ':' { return 0 }
+    let j = skip_class(s, i + 1, URI_CHAR)
+    if j == i + 1 { 0 } else { j }
+}
+
+/// `(([1-9][0-9]*\.[0-9]*)|(0?\.[0-9]+))([Ee][+-]?[0-9]+)?`
+priv fn scan_float(s: [u8], p: u64) -> u64 {
+    let i = p
+    if s[p] >= '1' && s[p] <= '9' {
+        i = skip_class(s, p, DIGIT)
+        if s[i] != '.' { return 0 }
+        i = skip_class(s, i + 1, DIGIT)
+    } else {
+        if s[p] == '0' { i += 1 }
+        if s[i] != '.' { return 0 }
+        let j = skip_class(s, i + 1, DIGIT)
+        if j == i + 1 { return 0 }
+        i = j
+    }
+    if s[i] == 'e' || s[i] == 'E' {
+        let j = i + 1
+        if s[j] == '+' || s[j] == '-' { j += 1 }
+        let k = skip_class(s, j, DIGIT)
+        if k > j { i = k }
+    }
+    i
+}
+
+priv fn keyword(t: [u8]) -> Tok {
+    match t.len() {
+        2 => {
+            if t.eq(b"if") { return .If }
+            if t.eq(b"in") { return .In }
+            if t.eq(b"or") { return .Or }
+        }
+        3 => {
+            if t.eq(b"let") { return .Let }
+            if t.eq(b"rec") { return .Rec }
+        }
+        4 => {
+            if t.eq(b"then") { return .Then }
+            if t.eq(b"else") { return .Else }
+            if t.eq(b"with") { return .With }
+        }
+        6 => { if t.eq(b"assert") { return .Assert } }
+        7 => { if t.eq(b"inherit") { return .Inherit } }
+        _ => {}
+    }
+    .Id
+}
+
+/// Is `t` a name that needs no quotes in an attribute set?
+pub fn is_identifier(t: [u8]) -> bool {
+    if t.len() == 0 || has_class(t[0], DIGIT) || t[0] == '-' || t[0] == '\'' { return false }
+    for c in t { if !has_class(c, ID_CHAR) { return false } }
+    let k = keyword(t)
+    k == .Id || k == .Or
+}
+
+/// The position after whitespace and comments.
+@inline(always)
+priv fn skip_space(s: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    while true {
+        let c = s[i]
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            i += 1
+        } else if c == '#' {
+            i = std.bytes.find_byte2(s, i, end, '\n', '\r')
+        } else if c == '/' && s[i + 1] == '*' {
+            let close = std.bytes.find(s, i + 2, end, b"*/")
+            if close == end { return i }
+            i = close + 2
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+/// The token at `at` in expression mode; the next one starts at its end.
+priv fn lex(s: [u8], from: u64, stop: u64) -> Token {
+    let at = skip_space(s, from, stop)
+    if at >= stop { return Token { kind: .Eof, at: stop.to_u32(), end: stop.to_u32() } }
+    let c = s[at]
+    // For Nix, a NUL byte is the end of the file too.
+    if c == 0 { return Token { kind: .Eof, at: at.to_u32() + 1, end: at.to_u32() } }
+    let kind: Tok = .Invalid
+    let end = at + 1
+    match c {
+        '{' => { kind = .LBrace }
+        '}' => { kind = .RBrace }
+        '[' => { kind = .LBracket }
+        ']' => { kind = .RBracket }
+        '(' => { kind = .LParen }
+        ')' => { kind = .RParen }
+        ';' => { kind = .Semi }
+        ',' => { kind = .Comma }
+        ':' => { kind = .Colon }
+        '@' => { kind = .At }
+        '?' => { kind = .Question }
+        '*' => { kind = .Star }
+        '"' => { kind = .Quote }
+        '=' => { if s[at + 1] == '=' { kind = .EqEq; end = at + 2 } else { kind = .Assign } }
+        '!' => { if s[at + 1] == '=' { kind = .NotEq; end = at + 2 } else { kind = .Bang } }
+        '>' => { if s[at + 1] == '=' { kind = .GreaterEq; end = at + 2 } else { kind = .Greater } }
+        '&' => { if s[at + 1] == '&' { kind = .AndAnd; end = at + 2 } }
+        '|' => {
+            if s[at + 1] == '|' { kind = .OrOr; end = at + 2 }
+            if s[at + 1] == '>' { kind = .PipeInto; end = at + 2 }
+        }
+        '$' => { if s[at + 1] == '{' { kind = .DollarCurly; end = at + 2 } }
+        '<' => {
+            let e = scan_search_path(s, at)
+            if e != 0 { kind = .SearchPath; end = e }
+            else if s[at + 1] == '=' { kind = .LessEq; end = at + 2 }
+            else if s[at + 1] == '|' { kind = .PipeFrom; end = at + 2 }
+            else { kind = .Less }
+        }
+        '/' | '-' | '+' => {
+            let e = scan_path_token(s, at)
+            if e != 0 { kind = .Path; end = e }
+            else if c == '/' {
+                if s[at + 1] == '/' { kind = .Update; end = at + 2 } else { kind = .Slash }
+            } else if c == '-' {
+                if s[at + 1] == '>' { kind = .Arrow; end = at + 2 } else { kind = .Minus }
+            } else if s[at + 1] == '+' { kind = .Concat; end = at + 2 } else { kind = .Plus }
+        }
+        '~' => {
+            let e = scan_home_path(s, at)
+            if e != 0 { kind = .HomePath; end = e }
+        }
+        '\'' => {
+            if s[at + 1] == '\'' {
+                kind = .IndOpen
+                end = at + 2
+                let i = end
+                while s[i] == ' ' { i += 1 }
+                if s[i] == '\n' { end = i + 1 }
+            }
+        }
+        '.' => {
+            kind = .Dot
+            if s[at + 1] == '.' && s[at + 2] == '.' { kind = .Ellipsis; end = at + 3 }
+            let f = scan_float(s, at)
+            if f > end { kind = .Float; end = f }
+            let e = scan_path_token(s, at)
+            if e > end { kind = .Path; end = e }
+        }
+        _ => {
+            if has_class(c, DIGIT) {
+                kind = .Int
+                end = skip_class(s, at, DIGIT)
+                let f = scan_float(s, at)
+                if f > end { kind = .Float; end = f }
+                let e = scan_path_token(s, at)
+                if e > end { kind = .Path; end = e }
+            } else if has_class(c, ID_CHAR) {
+                end = skip_class(s, at, ID_CHAR)
+                kind = .Id
+                let n = s[end]
+                if n == ':' || n == '.' || n == '+' || n == '/' {
+                    // A path needs a `/` and a URI a `:` right after the path characters.
+                    let id_end = end
+                    let after = s[skip_class(s, at, PATH_CHAR)]
+                    if after == '/' {
+                        let e = scan_path_token(s, at)
+                        if e > id_end { kind = .Path; end = e }
+                    } else if after == ':' && c != '_' {
+                        let e = scan_uri(s, at)
+                        if e > id_end { kind = .Uri; end = e }
+                    }
+                }
+                if kind == .Id { kind = keyword(s[at..end]) }
+            }
+        }
+    }
+    Token { kind: kind, at: at.to_u32(), end: end.to_u32() }
+}
+
+@inline(always)
+priv fn unescape(c: u8) -> u8 {
+    match c {
+        'n' => '\n'
+        'r' => '\r'
+        't' => '\t'
+        _ => c
+    }
+}
+
+/// A piece of literal text: `Vm.bytes[at..at + len]`, and whether `${` ended it.
+@derive(Copy)
+priv struct Piece {
+    at: u64
+    len: u64
+    interp: bool
+}
+
+@cold
+priv fn unterminated(mut vm: Vm, p: Parser, what: str) -> Fail {
+    vm.err(.Syntax, "syntax error, unexpected end of file, expecting $what", p.end.to_u32())
+}
+
+@cold
+priv fn nul_byte(mut vm: Vm, at: u64, len: u64, pos: u64) -> Fail {
+    let text = std.text.from_utf8_lossy(vm.bytes.view_of()[at..at + len]).replace("\0", "␀")
+    vm.err(
+        .Syntax,
+        "input string '$text' cannot be represented as Nix string because it contains null bytes",
+        pos.to_u32(),
+    )
+}
+
+/// The text of a `"` string from `p.pos` to the next `${` or to the closing quote. Text
+/// without escapes stays where it is, in the source.
+priv fn lex_string(mut vm: Vm, mut p: Parser) -> Piece fails { Fail } {
+    let start = p.pos
+    let i = start
+    while true {
+        while !has_class(vm.bytes[i], STRING_STOP) { i += 1 }
+        let c = vm.bytes[i]
+        if c == '"' {
+            p.pos = i + 1
+            return Piece { at: start, len: i - start, interp: false }
+        }
+        if c != '$' { break }
+        let n = vm.bytes[i + 1]
+        if n == '{' {
+            p.pos = i + 2
+            return Piece { at: start, len: i - start, interp: true }
+        }
+        i += 1
+        // `$$` is two characters of text, even before a brace.
+        if n == '$' { i += 1 }
+    }
+    let out = vm.bytes.len()
+    vm.dup_bytes(start, i - start)
+    let raw_nul = false
+    while true {
+        if i >= p.end || i + 1 == p.end && (vm.bytes[i] == '\\' || vm.bytes[i] == '$') {
+            // The text before the end is a token of its own, and Nix looks at it first.
+            if raw_nul { fail nul_byte(mut vm, out, vm.bytes.len() - out, start) }
+            fail unterminated(mut vm, p, "'\"'")
+        }
+        let c = vm.bytes[i]
+        let n = vm.bytes[i + 1]
+        if c == '"' {
+            p.pos = i + 1
+            if raw_nul { fail nul_byte(mut vm, out, vm.bytes.len() - out, start) }
+            return Piece { at: out, len: vm.bytes.len() - out, interp: false }
+        } else if c == '\\' {
+            vm.bytes.push(unescape(n))
+            i += 2
+        } else if c == '\r' {
+            vm.bytes.push('\n')
+            i += if n == '\n' { 2 } else { 1 }
+        } else if c == '$' && n == '{' {
+            p.pos = i + 2
+            if raw_nul { fail nul_byte(mut vm, out, vm.bytes.len() - out, start) }
+            return Piece { at: out, len: vm.bytes.len() - out, interp: true }
+        } else if c == '$' && n == '$' {
+            vm.bytes.push(c)
+            vm.bytes.push(c)
+            i += 2
+        } else {
+            if c == 0 { raw_nul = true }
+            vm.bytes.push(c)
+            i += 1
+        }
+    }
+    Piece { at: 0, len: 0, interp: false }
+}
+
+/// One token of an indented string. Only `Text` counts for the indentation.
+@derive(Copy, Eq)
+priv enum IndKind { Text, Escaped, Interp }
+
+@derive(Copy)
+priv struct IndPart {
+    kind: IndKind
+    /// Offset of the text, or the node of the interpolation.
+    at: u64
+    len: u64
+}
+
+/// Reads tokens of an indented string into `p.ind` up to `${` (true) or `''` (false).
+priv fn lex_indented(mut vm: Vm, mut p: Parser) -> bool fails { Fail } {
+    while true {
+        let i = p.pos
+        if i >= p.end {
+            fail unterminated(mut vm, p, "indented string or '$${' or end of an indented string")
+        }
+        let c = vm.bytes[i]
+        let n = vm.bytes[i + 1]
+        if c == '\'' && n == '\'' {
+            let e = vm.bytes[i + 2]
+            if e == '$' {
+                p.ind.push(IndPart { kind: .Escaped, at: i + 2, len: 1 })
+                p.pos = i + 3
+            } else if e == '\'' {
+                p.ind.push(IndPart { kind: .Escaped, at: i, len: 2 })
+                p.pos = i + 3
+            } else if e == '\\' && i + 3 < p.end {
+                let x = vm.bytes[i + 3]
+                let at = i + 3
+                if unescape(x) != x {
+                    at = vm.bytes.len()
+                    vm.bytes.push(unescape(x))
+                }
+                p.ind.push(IndPart { kind: .Escaped, at: at, len: 1 })
+                p.pos = i + 4
+            } else {
+                p.pos = i + 2
+                return false
+            }
+        } else if c == '$' && n == '{' {
+            p.pos = i + 2
+            return true
+        } else {
+            // `([^$']|\$[^{']|'[^'$])+`
+            let j = i
+            while true {
+                j = std.bytes.find_byte2(vm.bytes, j, p.end, '\'', '$')
+                if j + 1 >= p.end { break }
+                let k = vm.bytes[j + 1]
+                if k == '\'' { break }
+                if vm.bytes[j] == '$' { if k == '{' { break } } else if k == '$' { break }
+                j += 2
+            }
+            if j > i {
+                if std.bytes.find_byte(vm.bytes, i, j, 0) != j { fail nul_byte(mut vm, i, j - i, i) }
+                p.ind.push(IndPart { kind: .Text, at: i, len: j - i })
+                p.pos = j
+            } else {
+                p.ind.push(IndPart { kind: .Escaped, at: i, len: 1 })
+                p.pos = i + 1
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,148 @@
+namespace nix_expr.vm
+
+// Tests for `vm/flakeref.blood`. The expected results come from Nix 2.35.6.
+
+test "vm flakeref: parseFlakeRef" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"builtins.parseFlakeRef "github:NixOS/nixpkgs""#,
+                r#"{ owner = "NixOS"; repo = "nixpkgs"; type = "github"; }"#,
+            ),
+            (
+                r#"builtins.parseFlakeRef "github:NixOS/nixpkgs/nixos-24.05?dir=lib""#,
+                r#"{ dir = "lib"; owner = "NixOS"; ref = "nixos-24.05"; repo = "nixpkgs"; type = "github"; }"#,
+            ),
+            (
+                r#"builtins.parseFlakeRef "github:NixOS/nixpkgs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#,
+                r#"{ owner = "NixOS"; repo = "nixpkgs"; rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; type = "github"; }"#,
+            ),
+            (
+                r#"builtins.parseFlakeRef "github:a/b?host=example.org""#,
+                r#"{ host = "example.org"; owner = "a"; repo = "b"; type = "github"; }"#,
+            ),
+            (r#"builtins.parseFlakeRef "gitlab:a%2Fb/c""#, r#"{ owner = "a/b"; repo = "c"; type = "gitlab"; }"#),
+            (r#"builtins.parseFlakeRef "sourcehut:~a/b""#, r#"{ owner = "~a"; repo = "b"; type = "sourcehut"; }"#),
+            (r#"builtins.parseFlakeRef "nixpkgs""#, r#"{ id = "nixpkgs"; type = "indirect"; }"#),
+            (
+                r#"builtins.parseFlakeRef "nixpkgs/nixos-24.05""#,
+                r#"{ id = "nixpkgs"; ref = "nixos-24.05"; type = "indirect"; }"#,
+            ),
+            (r#"builtins.parseFlakeRef "flake:nixpkgs""#, r#"{ id = "nixpkgs"; type = "indirect"; }"#),
+            (r#"builtins.parseFlakeRef "path:/a/b""#, r#"{ path = "/a/b"; type = "path"; }"#),
+            (
+                r#"builtins.parseFlakeRef "path:/a?dir=c&lastModified=1""#,
+                r#"{ dir = "c"; lastModified = 1; path = "/a"; type = "path"; }"#,
+            ),
+            (
+                r#"builtins.parseFlakeRef "git+https://example.org/a.git?ref=main&rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb""#,
+                r#"{ ref = "main"; rev = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; type = "git"; url = "https://example.org/a.git"; }"#,
+            ),
+            (
+                r#"builtins.parseFlakeRef "git+ssh://git@example.org/a""#,
+                r#"{ type = "git"; url = "ssh://git@example.org/a"; }"#,
+            ),
+            (
+                r#"builtins.parseFlakeRef "https://example.org/a.tar.gz""#,
+                r#"{ type = "tarball"; url = "https://example.org/a.tar.gz"; }"#,
+            ),
+            (
+                r#"builtins.parseFlakeRef "tarball+https://example.org/a""#,
+                r#"{ type = "tarball"; url = "https://example.org/a"; }"#,
+            ),
+            (
+                r#"builtins.parseFlakeRef "file+https://example.org/a.txt""#,
+                r#"{ type = "file"; url = "https://example.org/a.txt"; }"#,
+            ),
+            (
+                r#"builtins.parseFlakeRef "https://example.org/a.txt""#,
+                r#"{ type = "tarball"; url = "https://example.org/a.txt"; }"#,
+            ),
+            (
+                r#"builtins.parseFlakeRef "hg+https://example.org/a""#,
+                r#"{ type = "hg"; url = "https://example.org/a"; }"#,
+            ),
+            (r#"builtins.parseFlakeRef "github:a""#, "error: flake reference 'github:a' is not an absolute path"),
+            (
+                r#"builtins.parseFlakeRef "github:a/b/c/d""#,
+                r#"{ owner = "a"; ref = "c/d"; repo = "b"; type = "github"; }"#,
+            ),
+            (
+                r#"builtins.parseFlakeRef "github:a/b?rev=x""#,
+                "error: hash 'x' has wrong length for hash algorithm 'sha1'",
+            ),
+            (r#"builtins.parseFlakeRef "path:a""#, r#"{ path = "a"; type = "path"; }"#),
+            (r#"builtins.parseFlakeRef "foo:bar""#, "error: input 'foo:bar' is unsupported"),
+            (r#"builtins.parseFlakeRef "git+foo://x""#, r#"{ type = "git"; url = "foo://x"; }"#),
+            (r#"builtins.parseFlakeRef "a b""#, "error: flake reference 'a b' is not an absolute path"),
+            (r#"builtins.parseFlakeRef """#, "error: flake reference '' is not an absolute path"),
+            (
+                r#"builtins.parseFlakeRef "github:a/b#c""#,
+                "error: unexpected fragment 'c' in flake reference 'github:a/b#c'",
+            ),
+            (r#"builtins.parseFlakeRef "/a/b""#, r#"{ path = "/a/b"; type = "path"; }"#),
+            (r#"builtins.parseFlakeRef "./a""#, "error: flake reference './a' is not an absolute path"),
+        ]) == ""
+    }
+}
+
+test "vm flakeref: flakeRefToString" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; }"#, r#""github:a/b""#),
+            (
+                r#"builtins.flakeRefToString { type = "github"; owner = "a"; repo = "b"; ref = "c"; dir = "d"; }"#,
+                r#""github:a/b/c?dir=d""#,
+            ),
+            (r#"builtins.flakeRefToString { type = "indirect"; id = "nixpkgs"; }"#, r#""flake:nixpkgs""#),
+            (
+                r#"builtins.flakeRefToString { type = "path"; path = "/a"; lastModified = 5; }"#,
+                r#""path:/a?lastModified=5""#,
+            ),
+            (
+                r#"builtins.flakeRefToString { type = "git"; url = "https://example.org/a"; submodules = true; }"#,
+                r#""git+https://example.org/a?submodules=1""#,
+            ),
+            (
+                r#"builtins.flakeRefToString { type = "tarball"; url = "https://example.org/a.tar.gz"; narHash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; }"#,
+                r#""https://example.org/a.tar.gz?narHash=sha256-47DEQpj8HBSa%2B/TImW%2B5JCeuQeRkm5NMpJWZG3hSuFU%3D""#,
+            ),
+            (
+                r#"builtins.flakeRefToString { type = "x"; }"#,
+                r#"error: cannot show unsupported input '{"type":"x"}'"#,
+            ),
+            (
+                r#"builtins.flakeRefToString { }"#,
+                "error: 'type' attribute to specify input scheme is required but not provided",
+            ),
+            (
+                r#"builtins.flakeRefToString { type = "github"; owner = "a"; }"#,
+                "error: input attribute 'repo' is missing",
+            ),
+            (
+                r#"builtins.flakeRefToString { type = "path"; path = [ ]; }"#,
+                "error: flake reference attribute sets may only contain integers, Booleans, and strings, but attribute 'path' is a list",
+            ),
+        ]) == ""
+    }
+}
+
+test "vm flakeref: fetchers refuse" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"builtins.fetchGit { }"#, "error: input attribute 'url' is missing"),
+            (r#"builtins.fetchTree { type = "x"; }"#, r#"error: cannot show unsupported input '{"type":"x"}'"#),
+            (
+                r#"builtins.fetchTree { type = "github"; owner = "a"; repo = "b"; foo = 1; }"#,
+                "error: input attribute 'foo' not supported by scheme 'github'",
+            ),
+            ("builtins.fetchTree 1", "error: cannot coerce an integer to a string: 1"),
+            (r#"builtins.fetchTarball { }"#, "error: 'url' argument required"),
+            (r#"builtins.fetchurl { url = "a"; foo = 1; }"#, "error: unsupported argument 'foo' to 'fetchurl'"),
+            (
+                r#"builtins.fetchGit { url = "https://example.org"; rev = "x"; }"#,
+                "error: hash 'x' has wrong length for hash algorithm 'sha1'",
+            ),
+        ]) == ""
+    }
+}

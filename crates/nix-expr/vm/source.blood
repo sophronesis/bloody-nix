@@ -1,0 +1,126 @@
+namespace nix_expr.vm
+
+// Sources and positions. A position is an offset into `Vm.bytes`; the file it belongs to
+// and its line are only looked up for messages and for `builtins.unsafeGetAttrPos`.
+
+/// Appends `text` as a source in the directory `dir` and returns its index. `path` is a
+/// path value or 0.
+priv fn add_source(mut vm: Vm, text: [u8], path: u64, dir: [u8], home: [u8]) -> u64 {
+    // The parser needs both directories in `Vm.bytes`, without a slash at the end.
+    let dir_at = vm.bytes.len()
+    vm.bytes.push_bytes(dir)
+    let home_at = vm.bytes.len()
+    vm.bytes.push_bytes(home)
+    let start = vm.bytes.len()
+    vm.bytes.push_bytes(text)
+    let end = vm.bytes.len()
+    vm.bytes.push(0)
+    vm.files.push(SrcFile {
+        start: start, end: end, path: path,
+        dir: dir_at, dir_len: if dir.len() == 1 { 0 } else { dir.len() },
+        home: home_at, home_len: home.len(),
+        lines: [],
+    })
+    vm.files.len() - 1
+}
+
+/// A parser for the source `f` that starts at `pos`.
+priv fn parser_at(vm: Vm, f: u64, pos: u64) -> Parser {
+    let p = new_parser()
+    p.dir = vm.files[f].dir
+    p.dir_len = vm.files[f].dir_len
+    p.home = vm.files[f].home
+    p.home_len = vm.files[f].home_len
+    p.end = vm.files[f].end
+    p.pos = pos
+    p
+}
+
+/// The source that holds `pos`, or 0.
+pub fn Vm.file_of(vm: Vm, pos: u32) -> u64 {
+    let p = pos.to_u64()
+    let lo: u64 = 0
+    let hi = vm.files.len()
+    while lo + 1 < hi {
+        let m = (lo + hi) >> 1
+        if vm.files[m].start <= p { lo = m } else { hi = m }
+    }
+    if p <= vm.files[lo].end { lo } else { 0 }
+}
+
+/// The end of what messages show of the source `f`: Nix keeps a source that is in no file as a C string.
+priv fn shown_end(vm: Vm, f: u64) -> u64 {
+    let end = vm.files[f].end
+    if vm.files[f].path == 0 { std.bytes.find_byte(vm.bytes, vm.files[f].start, end, 0) } else { end }
+}
+
+/// Line and column of `pos`, both from 1.
+pub fn Vm.line_col(mut vm: Vm, pos: u32) -> (u64, u64) {
+    let f = vm.file_of(pos)
+    if f == 0 { return (0, 0) }
+    let start = vm.files[f].start
+    if vm.files[f].lines.is_empty() {
+        let end = shown_end(vm, f)
+        let lines: Vec<u32> = [start.to_u32()]
+        let i = start
+        while i < end {
+            // `\n`, `\r\n` and a lone `\r` end a line.
+            i = std.bytes.find_byte2(vm.bytes, i, end, '\n', '\r')
+            if i < end {
+                if vm.bytes[i] == '\r' && vm.bytes[i + 1] == '\n' { i += 1 }
+                i += 1
+                lines.push(i.to_u32())
+            }
+        }
+        vm.files[f].lines = lines
+    }
+    let lo: u64 = 0
+    let hi = vm.files[f].lines.len()
+    while lo + 1 < hi {
+        let m = (lo + hi) >> 1
+        if vm.files[f].lines[m] <= pos { lo = m } else { hi = m }
+    }
+    (lo + 1, (pos - vm.files[f].lines[lo]).to_u64() + 1)
+}
+
+/// `path:line:column` as in Nix's messages.
+pub fn Vm.pos_text(mut vm: Vm, pos: u32) -> str {
+    let f = vm.file_of(pos)
+    if f == 0 { return "«none»" }
+    let (line, col) = vm.line_col(pos)
+    let path = vm.files[f].path
+    let name: Vec<u8> = []
+    if path == 0 {
+        name.push_bytes(vm.text_name)
+    } else {
+        // The first file is Nix's definition of `derivation`.
+        if f == 1 { name.push_bytes("«nix-internal»") }
+        push_path(mut name, vm.text(path))
+    }
+    "${std.text.from_utf8_lossy(name)}:$line:$col"
+}
+
+/// Appends the line of `pos` with the lines around it and a mark below, `printCodeLines`.
+pub fn Vm.push_snippet(mut vm: Vm, mut out: str, pos: u32) {
+    let f = vm.file_of(pos)
+    if f == 0 { return }
+    let (line, col) = vm.line_col(pos)
+    let count = vm.files[f].lines.len()
+    let end = shown_end(vm, f)
+    if end == vm.files[f].start { return }
+    for l in (if line > 1 { line - 1 } else { 1 })..line + 2 {
+        if l > count || vm.files[f].lines[l - 1].to_u64() > end { break }
+        let from = vm.files[f].lines[l - 1].to_u64()
+        let to = std.bytes.find_byte2(vm.bytes, from, end, '\n', '\r')
+        let text = std.text.from_utf8_lossy(vm.bytes.view_of()[from..to])
+        out.push("\n")
+        let number = "$l"
+        for _ in number.len()..6 { out.push(" ") }
+        out.push("$number| $text")
+        if l == line {
+            out.push("\n      |")
+            for _ in 0..col { out.push(" ") }
+            out.push("^")
+        }
+    }
+}

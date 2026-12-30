@@ -1,0 +1,98 @@
+namespace nix_expr.vm
+
+// Tests for `vm/json_problem.blood`. The expected results come from Nix 2.35.6.
+
+test "vm json_problem: messages" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (
+                r#"builtins.fromJSON "[01]""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing array - unexpected number literal; expected ']'",
+            ),
+            (
+                r#"builtins.fromJSON "nul""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - invalid literal; last read: 'nul'",
+            ),
+            (
+                r#"builtins.fromJSON "\"a\nb\"""#,
+                r#"error: [json.exception.parse_error.101] parse error at line 2, column 0: syntax error while parsing value - invalid string: control character U+000A (LF) must be escaped to \u000A or \n; last read: '"a<U+000A>'"#,
+            ),
+            (
+                r#"builtins.fromJSON "\"a\\xb\"""#,
+                r#"error: [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - invalid string: forbidden character after backslash; last read: '"a\x'"#,
+            ),
+            (
+                r#"builtins.fromJSON "\"a\\u12\"""#,
+                r#"error: [json.exception.parse_error.101] parse error at line 1, column 7: syntax error while parsing value - invalid string: '\u' must be followed by 4 hex digits; last read: '"a\u12"'"#,
+            ),
+            (
+                r#"builtins.fromJSON "\"a\\ud800\"""#,
+                r#"error: [json.exception.parse_error.101] parse error at line 1, column 9: syntax error while parsing value - invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF; last read: '"a\ud800"'"#,
+            ),
+            (
+                r#"builtins.fromJSON "\"a\\udc00\"""#,
+                r#"error: [json.exception.parse_error.101] parse error at line 1, column 8: syntax error while parsing value - invalid string: surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF; last read: '"a\udc00'"#,
+            ),
+            (
+                r#"builtins.fromJSON "\"abc""#,
+                r#"error: [json.exception.parse_error.101] parse error at line 1, column 5: syntax error while parsing value - invalid string: missing closing quote; last read: '"abc'"#,
+            ),
+            (
+                r#"builtins.fromJSON "{\"a\" 1}""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 6: syntax error while parsing object separator - unexpected number literal; expected ':'",
+            ),
+            (
+                r#"builtins.fromJSON "{\"a\": 1,}""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 9: syntax error while parsing object key - unexpected '}'; expected string literal",
+            ),
+            (
+                r#"builtins.fromJSON "{1: 2}""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing object key - unexpected number literal; expected string literal",
+            ),
+            (
+                r#"builtins.fromJSON "[1 2]""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing array - unexpected number literal; expected ']'",
+            ),
+            (
+                r#"builtins.fromJSON "[1,]""#,
+                r#"error: [json.exception.parse_error.101] parse error at line 1, column 4: syntax error while parsing value - unexpected ']'; expected '[', '{', or a literal"#,
+            ),
+            (
+                r#"builtins.fromJSON "1 2""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - unexpected number literal; expected end of input",
+            ),
+            (
+                r#"builtins.fromJSON "-""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing value - invalid number; expected digit after '-'; last read: '-'",
+            ),
+            (
+                r#"builtins.fromJSON "1.""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - invalid number; expected digit after '.'; last read: '1.'",
+            ),
+            (
+                r#"builtins.fromJSON "1e""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing value - invalid number; expected '+', '-', or digit after exponent; last read: '1e'",
+            ),
+            (
+                r#"builtins.fromJSON "@""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '@'",
+            ),
+            (
+                r#"builtins.fromJSON """#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 1: attempting to parse an empty input; check that your input string or stream contains the expected JSON",
+            ),
+            (
+                r#"builtins.fromJSON "[\n1,\n  2 3\n]""#,
+                "error: [json.exception.parse_error.101] parse error at line 3, column 0: syntax error while parsing array - unexpected number literal; expected ']'",
+            ),
+            (
+                r#"builtins.fromJSON "/* x */ 1""#,
+                "error: [json.exception.parse_error.101] parse error at line 1, column 1: syntax error while parsing value - invalid literal; last read: '/'",
+            ),
+            (
+                r#"builtins.fromJSON "{\"a\": tru}""#,
+                r#"error: [json.exception.parse_error.101] parse error at line 1, column 10: syntax error while parsing value - invalid literal; last read: '"a": tru}'"#,
+            ),
+        ]) == ""
+    }
+}

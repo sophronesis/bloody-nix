@@ -1,0 +1,103 @@
+namespace nix_expr.vm
+
+// Tests for `vm/store.blood`. The expected results come from Nix 2.35.6.
+
+test "vm store: paths of files written by the evaluation" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"builtins.toFile "a" "x""#, r#""/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a""#),
+            (r#"builtins.toFile "a" """#, r#""/nix/store/rjpa7kdyl9a1irk0c5q47h80g8sam5p8-a""#),
+            (
+                r#"builtins.toFile "a" "see ${builtins.toFile "b" "y"}""#,
+                r#""/nix/store/9jykpjfxnmk6xfq4s2rx1lf07my17sgi-a""#,
+            ),
+            (
+                r#"builtins.toFile "a b" "x""#,
+                "error: path 'dm85kbl5cy82j2dzvy1874s14y3salv3-a b' is not a valid store path: name 'a b' contains illegal character ' '",
+            ),
+            (
+                r#"builtins.toFile "" "x""#,
+                "error: path '9r1mh2rc3s3i33vpdw86kqqyvy9i1y4w-' is not a valid store path: name must not be empty",
+            ),
+            (
+                r#"builtins.toFile ".." "x""#,
+                "error: path 'hv29bhyiqgqrrvfwnrc9gg9g9cw83k4b-..' is not a valid store path: name '..' is not valid",
+            ),
+            (
+                r#"builtins.toFile "a" "${derivation { name = "x"; system = "s"; builder = "/b"; }}""#,
+                "error: files created by builtins.toFile may not reference derivations, but a references !out!cmb8q6cmqa3my5qg8bwjjxww4gf9hgxl-x.drv",
+            ),
+        ]) == ""
+    }
+}
+
+test "vm store: contexts" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"builtins.getContext "a""#, r#"{ }"#),
+            (
+                r#"builtins.getContext "${builtins.toFile "a" "x"}""#,
+                r#"{ "/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a" = { path = true; }; }"#,
+            ),
+            (
+                r#"builtins.getContext "${derivation { name = "x"; system = "s"; builder = "/b"; }}""#,
+                r#"{ "/nix/store/cmb8q6cmqa3my5qg8bwjjxww4gf9hgxl-x.drv" = { outputs = [ "out" ]; }; }"#,
+            ),
+            (
+                r#"builtins.getContext (derivation { name = "x"; system = "s"; builder = "/b"; }).drvPath"#,
+                r#"{ "/nix/store/cmb8q6cmqa3my5qg8bwjjxww4gf9hgxl-x.drv" = { allOutputs = true; }; }"#,
+            ),
+            (r#"builtins.hasContext "a""#, "false"),
+            (r#"builtins.hasContext "${derivation { name = "x"; system = "s"; builder = "/b"; }}""#, "true"),
+            (
+                r#"builtins.hasContext (builtins.unsafeDiscardStringContext "${derivation { name = "x"; system = "s"; builder = "/b"; }}")"#,
+                "false",
+            ),
+            (
+                r#"builtins.getContext (builtins.unsafeDiscardOutputDependency (derivation { name = "x"; system = "s"; builder = "/b"; }).drvPath)"#,
+                r#"{ "/nix/store/cmb8q6cmqa3my5qg8bwjjxww4gf9hgxl-x.drv" = { path = true; }; }"#,
+            ),
+            (
+                r#"builtins.getContext (builtins.addDrvOutputDependencies (builtins.unsafeDiscardOutputDependency (derivation { name = "x"; system = "s"; builder = "/b"; }).drvPath))"#,
+                r#"{ "/nix/store/cmb8q6cmqa3my5qg8bwjjxww4gf9hgxl-x.drv" = { allOutputs = true; }; }"#,
+            ),
+            (
+                r#"builtins.appendContext "a" { "/nix/store/00000000000000000000000000000000-x.drv" = { outputs = [ "out" ]; }; }"#,
+                r#""a""#,
+            ),
+            (
+                r#"builtins.appendContext "a" { x = { path = true; }; }"#,
+                "error: context key 'x' is not a store path",
+            ),
+            (
+                r#"builtins.getContext (builtins.appendContext "a" { "/nix/store/00000000000000000000000000000000-x" = { path = true; }; })"#,
+                r#"{ "/nix/store/00000000000000000000000000000000-x" = { path = true; }; }"#,
+            ),
+            (
+                r#"builtins.getContext (builtins.substring 0 1 "${builtins.toFile "a" "x"}")"#,
+                r#"{ "/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a" = { path = true; }; }"#,
+            ),
+            (
+                r#"builtins.hasContext (builtins.replaceStrings [ "a" ] [ "b" ] "${builtins.toFile "a" "x"}")"#,
+                "true",
+            ),
+            (
+                r#"builtins.getContext (builtins.concatStringsSep (builtins.toFile "s" "") [ "a" (builtins.toFile "a" "x") ])"#,
+                r#"{ "/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a" = { path = true; }; "/nix/store/l1rh99g2f2z55ikjvxa8nif7gd4ai8rj-s" = { path = true; }; }"#,
+            ),
+            (
+                r#"{ ${builtins.toFile "a" "x"} = 1; }"#,
+                "error: the string '/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a' is not allowed to refer to a store path (such as '/nix/store/12wigjpizrn8axaqxj288q1b751qmwya-a')",
+            ),
+        ]) == ""
+    }
+}
+
+test "vm store: placeholders" {
+    provide { std.sys.SystemFs } {
+        assert wrong([
+            (r#"builtins.placeholder "out""#, r#""/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9""#),
+            (r#"builtins.placeholder "dev""#, r#""/02qcpld1y6xhs5gz9bchpxaw0xdhmsp5dv88lh25r2ss44kh8dxz""#),
+        ]) == ""
+    }
+}

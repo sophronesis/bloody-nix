@@ -1,0 +1,347 @@
+namespace nix_expr.vm
+
+// Scope pass. It runs once over the nodes of a file and replaces every name by where its
+// value will be: a slot some environments up, a constant of the global scope, or a
+// lookup in the enclosing `with` sets. Names nobody defines are errors here, before
+// anything of the file is evaluated, as in Nix.
+//
+// Environments are heap objects: [parent | extra << 32][slot 0][slot 1]..
+//   let, rec set   the attribute set object itself (see `heap.blood`)
+//   function       the argument, or the `@` name and then the formals by symbol
+//   with           the set, with the distance to the next outer `with` as `extra`
+//
+// Descriptors of sets in `Vm.ex`:
+//   Attrs          [n][keys][value node]..
+//   AttrsX, Let    [n][keys][flags][sources][dynamic][value node]..[source node]..[name, value, position]..
+// A value node with `IN_SET` runs in the environment of the new set, the others where the
+// set is written (for a `rec` set both are the same).
+
+priv const REC: u32 = 1
+priv const OVERRIDES: u32 = 2
+priv const IN_SET: u32 = 0x8000_0000
+
+/// Parses and binds a source, and returns its root node. With `scope`, the attributes of
+/// that set are variables of the file, whose environment is then the set's object.
+priv fn compile(mut vm: Vm, text: [u8], path: u64, dir: [u8], home: [u8], scope: u64) -> u32 fails { Fail } {
+    let f = add_source(mut vm, text, path, dir, home)
+    let p = parser_at(vm, f, vm.files[f].start)
+    let root = parse_source(mut vm, mut p)?
+    bind_root(mut vm, p, root, scope)?
+    root
+}
+
+/// The scope pass for a whole source.
+priv fn bind_root(mut vm: Vm, p: Parser, root: u32, scope: u64) fails { Fail } {
+    let mark = vm.binds.len()
+    let depth: u32 = 0
+    if tag(scope) == T_ATTRS {
+        depth = 1
+        let keys = vm.keys(scope)
+        for i in 0..attrs_len(scope) { add_name(mut vm, (vm.words[keys + i] >> 32).to_u32(), 1, i.to_u32()) }
+    }
+    bind(mut vm, p, root, depth, 0) catch { e => {
+        drop_names(mut vm, mark)
+        fail e
+    } }
+    drop_names(mut vm, mark)
+}
+
+@inline(always)
+priv fn add_name(mut vm: Vm, sym: u32, depth: u32, slot: u32) {
+    vm.binds.push(Binding { sym: sym, depth: depth, slot: slot, prev: vm.bound[sym] })
+    vm.bound[sym] = (vm.binds.len() - 1).to_u32()
+}
+
+priv fn drop_names(mut vm: Vm, mark: u64) {
+    let i = vm.binds.len()
+    while i > mark {
+        i -= 1
+        let b = vm.binds[i]
+        vm.bound[b.sym] = b.prev
+    }
+    vm.binds.truncate(mark)
+}
+
+/// What the name `sym` means `depth` environments deep, with the nearest `with` at depth
+/// `scope` (0 for none).
+priv fn lookup(mut vm: Vm, sym: u32, depth: u32, scope: u32, pos: u32) -> Node fails { Fail } {
+    find_name(mut vm, vm.bound[sym], sym, depth, scope, pos)?
+}
+
+/// `lookup` from the binding `b` outwards.
+priv fn find_name(mut vm: Vm, b: u32, sym: u32, depth: u32, scope: u32, pos: u32) -> Node fails { Fail } {
+    if b != 0 {
+        let x = vm.binds[b]
+        return Node { op: .Var, a: depth - x.depth, b: x.slot, c: sym }
+    }
+    if sym < vm.base.len() {
+        let w = vm.base[sym]
+        if w != UNSET {
+            let v = vm.words[idx(w)]
+            if is_lazy(v) { return Node { op: .Cell, a: idx(w).to_u32(), b: 0, c: sym } }
+            let n = const_node(v)
+            if tag(v) >= T_ATTRS { n.c = idx(w).to_u32() }
+            return n
+        }
+    }
+    if scope != 0 { return Node { op: .WithVar, a: sym, b: depth - scope, c: 0 } }
+    fail undefined(mut vm, sym, pos)
+}
+
+@inline(always)
+priv fn const_node(w: u64) -> Node { Node { op: .Const, a: w.to_u32(), b: (w >> 32).to_u32(), c: 0 } }
+
+@inline(always)
+priv fn late_const(w: u64) -> Node { Node { op: .Const, a: w.to_u32(), b: (w >> 32).to_u32(), c: LATE } }
+
+@inline(always)
+priv fn node_word(n: Node) -> u64 { n.a.to_u64() | (n.b.to_u64() << 32) }
+
+priv fn bind(mut vm: Vm, p: Parser, node: u32, depth: u32, scope: u32) fails { Fail } {
+    let n = vm.nodes[node]
+    match n.op {
+        .Const | .Cell | .Var | .WithVar | .CurPos | .AttrsX => {}
+        .Name => {
+            let pos = vm.npos[node]
+            vm.nodes[node] = lookup(mut vm, n.a, depth, scope, pos)?
+        }
+        .Select1 => {
+            bind(mut vm, p, n.a, depth, scope)?
+            if n.c != NONE { bind(mut vm, p, n.c, depth, scope)? }
+            // `builtins.map` and the like are constants.
+            let target = vm.nodes[n.a]
+            let w = node_word(target)
+            if target.op == .Const && tag(w) == T_ATTRS {
+                let cell = vm.find(w, n.b)
+                if cell != 0 && !is_lazy(vm.words[cell]) { vm.nodes[node] = late_const(vm.words[cell]) }
+            }
+        }
+        .Select => {
+            bind(mut vm, p, n.a, depth, scope)?
+            if n.c != NONE { bind(mut vm, p, n.c, depth, scope)? }
+            bind_path(mut vm, p, n.b, depth, scope)?
+        }
+        .HasAttr => {
+            bind(mut vm, p, n.a, depth, scope)?
+            bind_path(mut vm, p, n.b, depth, scope)?
+        }
+        .List | .Join => {
+            for i in n.a..n.a + n.b { bind(mut vm, p, vm.ex[i], depth, scope)? }
+            if n.op == .Join && n.c == 1 { join_literals(mut vm, node) }
+        }
+        .Attrs => {
+            let made = bind_set(mut vm, p, n.a, depth, scope)?
+            vm.nodes[node] = made
+        }
+        .Let => {
+            let mark = vm.binds.len()
+            let at = bind_rec(mut vm, p, n.a, depth, scope)?
+            bind(mut vm, p, n.b, depth + 1, scope)?
+            drop_names(mut vm, mark)
+            vm.nodes[node].a = at
+        }
+        .With => {
+            bind(mut vm, p, n.a, depth, scope)?
+            bind(mut vm, p, n.b, depth + 1, depth + 1)?
+            vm.nodes[node].c = if scope == 0 { 0 } else { depth + 1 - scope }
+        }
+        .If => {
+            bind(mut vm, p, n.a, depth, scope)?
+            bind(mut vm, p, n.b, depth, scope)?
+            bind(mut vm, p, n.c, depth, scope)?
+        }
+        .Lambda => {
+            let mark = vm.binds.len()
+            add_name(mut vm, n.a, depth + 1, 0)
+            bind(mut vm, p, n.b, depth + 1, scope)?
+            drop_names(mut vm, mark)
+        }
+        .LambdaSet => {
+            let mark = vm.binds.len()
+            let count = vm.ex[n.a]
+            let at_name = vm.ex[n.a + 2]
+            let first: u32 = if at_name == 0 { 0 } else { 1 }
+            if at_name != 0 { add_name(mut vm, at_name, depth + 1, 0) }
+            for i in 0..count { add_name(mut vm, vm.ex[n.a + 3 + i * 3], depth + 1, first + i) }
+            for i in 0..count {
+                let default = vm.ex[n.a + 4 + i * 3]
+                if default != NONE { bind(mut vm, p, default, depth + 1, scope)? }
+            }
+            bind(mut vm, p, n.b, depth + 1, scope)?
+            drop_names(mut vm, mark)
+        }
+        .Call => {
+            bind(mut vm, p, n.a, depth, scope)?
+            for i in n.b..n.b + n.c { bind(mut vm, p, vm.ex[i], depth, scope)? }
+        }
+        .Not | .Neg => { bind(mut vm, p, n.a, depth, scope)? }
+        .Lt | .Sub | .Mul | .Div | .Assert | .Eq | .Neq | .And | .Or | .Impl | .Update | .Concat => {
+            bind(mut vm, p, n.a, depth, scope)?
+            bind(mut vm, p, n.b, depth, scope)?
+        }
+    }
+    // Arithmetic is a call of `__sub` and so on, which a program can define itself.
+    let own = match n.op {
+        .Lt => vm.s.less_than
+        .Sub | .Neg => vm.s.sub
+        .Mul => vm.s.mul
+        .Div => vm.s.div
+        _ => 0
+    }
+    if own != 0 && vm.bound[own] != 0 {
+        let pos = vm.npos[node]
+        let f = lookup(mut vm, own, depth, scope, pos)?
+        let fnode = add_node(mut vm, f.op, f.a, f.b, f.c, pos)
+        let left = n.a
+        let right = n.b
+        if n.op == .Neg {
+            left = add_const(mut vm, T_INT, pos)
+            right = n.a
+        }
+        let at = vm.ex.len().to_u32()
+        vm.ex.push(left)
+        vm.ex.push(right)
+        vm.nodes[node] = Node { op: .Call, a: fnode, b: at, c: 2 }
+    }
+}
+
+/// Is `node` a literal string?
+priv fn is_text(vm: Vm, node: u32) -> bool {
+    let n = vm.nodes[node]
+    n.op == .Const && tag(node_word(n)) == T_STR
+}
+
+/// Makes one literal of those that follow each other in a string.
+priv fn join_literals(mut vm: Vm, node: u32) {
+    let n = vm.nodes[node]
+    let end = n.a + n.b
+    let i = n.a
+    let out = n.a
+    while i < end {
+        let first = i
+        let at = vm.bytes.len()
+        while i < end && is_text(vm, vm.ex[i]) {
+            let w = node_word(vm.nodes[vm.ex[i]])
+            vm.dup_bytes(vm.text_off(w), vm.text_len(w))
+            i += 1
+        }
+        if i > first + 1 {
+            let w = vm.str_at(at, vm.bytes.len() - at, 0)
+            vm.ex[out] = add_const(mut vm, w, vm.npos[vm.ex[first]])
+        } else {
+            vm.bytes.truncate(at)
+            vm.ex[out] = vm.ex[first]
+            i = first + 1
+        }
+        out += 1
+    }
+    vm.nodes[node].b = out - n.a
+    if out == n.a + 1 && is_text(vm, vm.ex[n.a]) { vm.nodes[node] = late_const(node_word(vm.nodes[vm.ex[n.a]])) }
+}
+
+priv fn bind_path(mut vm: Vm, p: Parser, at: u32, depth: u32, scope: u32) fails { Fail } {
+    for i in at + 1..at + 1 + vm.ex[at] {
+        let e = vm.ex[i]
+        if (e & 1) == 1 { bind(mut vm, p, e >> 1, depth, scope)? }
+    }
+}
+
+/// The key array of a set: symbol and position of every attribute.
+priv fn make_keys(mut vm: Vm, p: Parser, set: SetParts) -> u32 {
+    let keys = vm.words.len()
+    for i in set.entries..set.entries + set.n {
+        let e = p.entries[i]
+        vm.words.push((e.sym.to_u64() << 32) | e.pos.to_u64())
+    }
+    keys.to_u32()
+}
+
+/// The node for `inherit (source) name`, to run in the environment of the set itself.
+priv fn select_source(mut vm: Vm, e: Entry, slot: u32) -> u32 {
+    let from = add_node(mut vm, .Var, 0, slot, 0, e.pos)
+    vm.nodes[e.node] = Node { op: .Select1, a: from, b: e.sym, c: NONE }
+    e.node | IN_SET
+}
+
+priv fn bind_set(mut vm: Vm, p: Parser, id: u32, depth: u32, scope: u32) -> Node fails { Fail } {
+    let set = p.sets[id]
+    if set.is_rec {
+        let mark = vm.binds.len()
+        let at = bind_rec(mut vm, p, id, depth, scope)?
+        drop_names(mut vm, mark)
+        return Node { op: .AttrsX, a: at, b: 0, c: 0 }
+    }
+    for i in set.sources..set.sources + set.n_src { bind(mut vm, p, p.sources[i], depth, scope)? }
+    if set.n == 0 && set.n_dyn == 0 { return late_const(EMPTY_ATTRS) }
+    let end = set.entries + set.n
+    for i in set.entries..end {
+        let e = p.entries[i]
+        if e.from == PLAIN || e.from == INHERITED { bind(mut vm, p, e.node, depth, scope)? }
+    }
+    if set.n_src == 0 && set.n_dyn == 0 {
+        let keys = make_keys(mut vm, p, set)
+        let at = vm.ex.len().to_u32()
+        vm.ex.push(set.n)
+        vm.ex.push(keys)
+        for i in set.entries..end { vm.ex.push(p.entries[i].node) }
+        return Node { op: .Attrs, a: at, b: 0, c: 0 }
+    }
+    for i in set.dyns..set.dyns + set.n_dyn {
+        bind(mut vm, p, p.dyns[i].name, depth, scope)?
+        bind(mut vm, p, p.dyns[i].node, depth, scope)?
+    }
+    let at = write_set(mut vm, p, set, 0)
+    Node { op: .AttrsX, a: at, b: 0, c: 0 }
+}
+
+/// Binds the parts of a `rec` set or a `let` and leaves its names in scope.
+priv fn bind_rec(mut vm: Vm, p: Parser, id: u32, depth: u32, scope: u32) -> u32 fails { Fail } {
+    let set = p.sets[id]
+    let end = set.entries + set.n
+    let flags = REC
+    for i in 0..set.n {
+        let sym = p.entries[set.entries + i].sym
+        if sym == vm.s.overrides { flags |= OVERRIDES }
+        add_name(mut vm, sym, depth + 1, i)
+    }
+    for i in set.sources..set.sources + set.n_src { bind(mut vm, p, p.sources[i], depth + 1, scope)? }
+    for i in set.entries..end {
+        let e = p.entries[i]
+        if e.from == PLAIN {
+            bind(mut vm, p, e.node, depth + 1, scope)?
+        } else if e.from == INHERITED {
+            // The name outside of the set, which is behind the one of the set itself.
+            let outer = vm.binds[vm.bound[e.sym]].prev
+            vm.nodes[e.node] = find_name(mut vm, outer, e.sym, depth + 1, scope, e.pos)?
+        }
+    }
+    for i in set.dyns..set.dyns + set.n_dyn {
+        bind(mut vm, p, p.dyns[i].name, depth + 1, scope)?
+        bind(mut vm, p, p.dyns[i].node, depth + 1, scope)?
+    }
+    write_set(mut vm, p, set, flags)
+}
+
+priv fn write_set(mut vm: Vm, p: Parser, set: SetParts, flags: u32) -> u32 {
+    let keys = make_keys(mut vm, p, set)
+    let at = vm.ex.len().to_u32()
+    vm.ex.push(set.n)
+    vm.ex.push(keys)
+    vm.ex.push(flags)
+    vm.ex.push(set.n_src)
+    vm.ex.push(set.n_dyn)
+    for i in 0..set.n { vm.ex.push(0) }
+    for i in 0..set.n {
+        let e = p.entries[set.entries + i]
+        let node = e.node
+        if e.from != PLAIN && e.from != INHERITED { node = select_source(mut vm, e, set.n + e.from) }
+        vm.ex[at + 5 + i] = node
+    }
+    for i in set.sources..set.sources + set.n_src { vm.ex.push(p.sources[i]) }
+    for i in set.dyns..set.dyns + set.n_dyn {
+        vm.ex.push(p.dyns[i].name)
+        vm.ex.push(p.dyns[i].node)
+        vm.ex.push(p.dyns[i].pos)
+    }
+    at
+}

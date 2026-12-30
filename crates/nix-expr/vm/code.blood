@@ -1,0 +1,89 @@
+namespace nix_expr.vm
+
+// Compiled form of Nix source: a flat array of 16-byte nodes plus `Vm.ex`, a side table
+// for everything of variable length. The parser writes nodes with names in them; the
+// scope pass (`scope.blood`) turns every name into an environment slot, a `with` lookup
+// or a constant before anything is evaluated.
+
+/// "No node" and "no symbol".
+pub const NONE: u32 = 0xffff_ffff
+/// Marks a constant that Nix has to evaluate first, such as `builtins.map`. Until then it is
+/// printed as `<CODE>`.
+pub const LATE: u32 = 0xffff_fffe
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    /// A value: the word is `a | b << 32`. `c` is the cell of a global function, or 0, or `LATE`.
+    Const
+    /// The value in the heap cell `a`: a lazy global.
+    Cell
+    /// Before the scope pass: symbol `a`.
+    Name
+    /// Slot `b` of the environment `a` levels up.
+    Var
+    /// Symbol `a`, looked up in the `with` environment `b` levels up.
+    WithVar
+    /// Attribute `b` of `a`, or `c` when it is missing.
+    Select1
+    /// `a` followed by the path at `ex[b]`: [length][element].., or `c` when something is missing.
+    Select
+    /// `a ? path`, path at `ex[b]`: [length][element]..
+    HasAttr
+    /// `ex[a..a + b]`
+    List
+    /// Before the scope pass: builder `a`. After: descriptor `ex[a]`, see `scope.blood`.
+    Attrs
+    /// Like `Attrs`, with a `rec`, `inherit (x)` or dynamic attributes.
+    AttrsX
+    /// Bindings `a` like `Attrs`, body `b`.
+    Let
+    /// Set `a`, body `b`, `c` levels up to the next enclosing `with`, or 0.
+    With
+    Assert
+    If
+    /// Argument symbol `a`, body `b`, name `c`.
+    Lambda
+    /// Formals descriptor `ex[a]`, body `b`, name `c`.
+    LambdaSet
+    /// Function `a`, arguments `ex[b..b + c]`.
+    Call
+    Not
+    Neg
+    Eq
+    Neq
+    And
+    Or
+    Impl
+    Update
+    Concat
+    Lt
+    Sub
+    Mul
+    Div
+    /// `ex[a..a + b]` joined; `c` is 1 for string interpolation and 0 for `+` and paths.
+    Join
+    CurPos
+}
+
+@derive(Copy)
+pub struct Node {
+    pub op: Op
+    pub a: u32
+    pub b: u32
+    pub c: u32
+}
+
+/// One parsed source: its text is `Vm.bytes[start..end]`, so a position is an offset.
+priv struct SrcFile {
+    start: u64
+    end: u64
+    /// The file's path, or 0 for a string.
+    path: u64
+    /// Its directory and the home directory, as ranges of `Vm.bytes`, for paths in it.
+    dir: u64
+    dir_len: u64
+    home: u64
+    home_len: u64
+    /// Offsets of the line starts, filled on first use.
+    lines: Vec<u32>
+}

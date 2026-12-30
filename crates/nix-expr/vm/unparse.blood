@@ -1,0 +1,218 @@
+namespace nix_expr.vm
+
+// Source text from parsed nodes, as Nix prints it: `Expr::show`. That is the output of
+// `nix-instantiate --parse`, and a failed assertion quotes its condition like this.
+//
+// It reads what the parser made, before the scope pass changes the nodes.
+
+/// Appends the expression `node`.
+priv fn show_expr(vm: Vm, p: Parser, mut out: Vec<u8>, node: u32) {
+    let n = vm.nodes[node]
+    match n.op {
+        .Const => show_literal(vm, mut out, node_word(n))
+        .Cell | .Var | .WithVar | .AttrsX => {}
+        .Name => push_attr_name(mut out, vm.name(n.a))
+        .CurPos => out.push_bytes("__curPos")
+        .Select1 | .Select => {
+            out.push('(')
+            show_expr(vm, p, mut out, n.a)
+            out.push_bytes(").")
+            if n.op == .Select1 { push_attr_name(mut out, vm.name(n.b)) } else { show_path(vm, p, mut out, n.b) }
+            if n.c != NONE {
+                out.push_bytes(" or (")
+                show_expr(vm, p, mut out, n.c)
+                out.push(')')
+            }
+        }
+        .HasAttr => {
+            out.push_bytes("((")
+            show_expr(vm, p, mut out, n.a)
+            out.push_bytes(") ? ")
+            show_path(vm, p, mut out, n.b)
+            out.push(')')
+        }
+        .List => {
+            out.push_bytes("[ ")
+            for i in n.a..n.a + n.b {
+                out.push('(')
+                show_expr(vm, p, mut out, vm.ex[i])
+                out.push_bytes(") ")
+            }
+            out.push(']')
+        }
+        .Attrs => {
+            if p.sets[n.a].is_rec { out.push_bytes("rec ") }
+            out.push_bytes("{ ")
+            show_bindings(vm, p, mut out, p.sets[n.a])
+            out.push('}')
+        }
+        .Let => {
+            out.push_bytes("(let ")
+            show_bindings(vm, p, mut out, p.sets[n.a])
+            show_parts(vm, p, mut out, "in ", n.b, ")")
+        }
+        .With => {
+            show_parts(vm, p, mut out, "(with ", n.a, "; ")
+            show_parts(vm, p, mut out, "", n.b, ")")
+        }
+        .Assert => {
+            show_parts(vm, p, mut out, "assert ", n.a, "; ")
+            show_expr(vm, p, mut out, n.b)
+        }
+        .If => {
+            show_parts(vm, p, mut out, "(if ", n.a, " then ")
+            show_parts(vm, p, mut out, "", n.b, " else ")
+            show_parts(vm, p, mut out, "", n.c, ")")
+        }
+        .Lambda => {
+            out.push('(')
+            push_attr_name(mut out, vm.name(n.a))
+            show_parts(vm, p, mut out, ": ", n.b, ")")
+        }
+        .LambdaSet => {
+            out.push('(')
+            show_formals(vm, p, mut out, n.a)
+            show_parts(vm, p, mut out, ": ", n.b, ")")
+        }
+        .Not => show_parts(vm, p, mut out, "(! ", n.a, ")")
+        .Eq => show_binary(vm, p, mut out, n, "==")
+        .Neq => show_binary(vm, p, mut out, n, "!=")
+        .And => show_binary(vm, p, mut out, n, "&&")
+        .Or => show_binary(vm, p, mut out, n, "||")
+        .Impl => show_binary(vm, p, mut out, n, "->")
+        .Update => show_binary(vm, p, mut out, n, "//")
+        .Concat => show_binary(vm, p, mut out, n, "++")
+        .Join => {
+            out.push('(')
+            for i in 0..n.b {
+                if i > 0 { out.push_bytes(" + ") }
+                show_expr(vm, p, mut out, vm.ex[n.a + i])
+            }
+            out.push(')')
+        }
+        .Call | .Neg | .Lt | .Sub | .Mul | .Div => {
+            out.push('(')
+            show_call(vm, p, mut out, node)
+            out.push(')')
+        }
+    }
+}
+
+priv fn show_parts(vm: Vm, p: Parser, mut out: Vec<u8>, before: str, node: u32, after: str) {
+    out.push_bytes(before)
+    show_expr(vm, p, mut out, node)
+    out.push_bytes(after)
+}
+
+priv fn show_binary(vm: Vm, p: Parser, mut out: Vec<u8>, n: Node, op: str) {
+    show_parts(vm, p, mut out, "(", n.a, " $op ")
+    show_parts(vm, p, mut out, "", n.b, ")")
+}
+
+priv fn show_literal(vm: Vm, mut out: Vec<u8>, w: u64) {
+    if tag(w) == T_STR {
+        push_quoted(mut out, vm.text(w))
+    } else if tag(w) == T_LIST {
+        out.push_bytes("[ ]")
+    } else if tag(w) == T_PATH {
+        out.push_bytes(vm.text(w))
+    } else {
+        push_scalar(vm, mut out, w)
+    }
+}
+
+/// A call without its parentheses. Nix adds arguments to a call that is there already, so
+/// `(f a) b` is `f a b`, and most operators are calls of a builtin.
+priv fn show_call(vm: Vm, p: Parser, mut out: Vec<u8>, node: u32) {
+    let n = vm.nodes[node]
+    let own = match n.op {
+        .Lt => "__lessThan "
+        .Sub => "__sub "
+        .Mul => "__mul "
+        .Div => "__div "
+        .Neg => "__sub 0 "
+        _ => ""
+    }
+    if !own.is_empty() {
+        out.push_bytes(own)
+        show_expr(vm, p, mut out, n.a)
+        if n.op != .Neg { show_parts(vm, p, mut out, " ", n.b, "") }
+        return
+    }
+    match vm.nodes[n.a].op {
+        .Call | .Neg | .Lt | .Sub | .Mul | .Div => show_call(vm, p, mut out, n.a)
+        _ => show_expr(vm, p, mut out, n.a)
+    }
+    for i in n.b..n.b + n.c { show_parts(vm, p, mut out, " ", vm.ex[i], "") }
+}
+
+/// `a.b."${c}"`
+priv fn show_path(vm: Vm, p: Parser, mut out: Vec<u8>, at: u32) {
+    for i in at + 1..at + 1 + vm.ex[at] {
+        if i > at + 1 { out.push('.') }
+        let e = vm.ex[i]
+        if (e & 1) == 0 {
+            push_attr_name(mut out, vm.name(e >> 1))
+        } else {
+            show_parts(vm, p, mut out, "\"$${", e >> 1, "}\"")
+        }
+    }
+}
+
+priv fn show_formals(vm: Vm, p: Parser, mut out: Vec<u8>, at: u32) {
+    let count = vm.ex[at]
+    let order: Vec<u32> = []
+    for i in 0..count { order.push(at + 3 + i * 3) }
+    order.sort_by { a, b => vm.cmp_names(vm.ex[a], vm.ex[b]) }
+    out.push_bytes("{ ")
+    let first = true
+    for i in order {
+        if !first { out.push_bytes(", ") }
+        first = false
+        push_attr_name(mut out, vm.name(vm.ex[i]))
+        if vm.ex[i + 1] != NONE { show_parts(vm, p, mut out, " ? ", vm.ex[i + 1], "") }
+    }
+    if vm.ex[at + 1] == 1 { out.push_bytes(if first { "..." } else { ", ..." }) }
+    out.push_bytes(" }")
+    if vm.ex[at + 2] != 0 {
+        out.push_bytes(" @ ")
+        push_attr_name(mut out, vm.name(vm.ex[at + 2]))
+    }
+}
+
+/// The bindings of a set: inherited names, inherited names by source, the others by name,
+/// and at last those with a computed name.
+priv fn show_bindings(vm: Vm, p: Parser, mut out: Vec<u8>, set: SetParts) {
+    let order: Vec<u32> = []
+    for i in 0..set.n { order.push(set.entries + i) }
+    order.sort_by { a, b => vm.cmp_names(p.entries[a].sym, p.entries[b].sym) }
+    show_inherited(vm, p, mut out, order, INHERITED, NONE)
+    for i in 0..set.n_src { show_inherited(vm, p, mut out, order, i, p.sources[set.sources + i]) }
+    for i in order {
+        let e = p.entries[i]
+        if e.from != PLAIN { continue }
+        push_attr_name(mut out, vm.name(e.sym))
+        show_parts(vm, p, mut out, " = ", e.node, "; ")
+    }
+    for i in set.dyns..set.dyns + set.n_dyn {
+        show_parts(vm, p, mut out, "\"$${", p.dyns[i].name, "}\" = ")
+        show_parts(vm, p, mut out, "", p.dyns[i].node, "; ")
+    }
+}
+
+/// `inherit a b; ` for the entries that come from `from`, with the node of their source.
+priv fn show_inherited(vm: Vm, p: Parser, mut out: Vec<u8>, order: Vec<u32>, from: u32, source: u32) {
+    let first = true
+    for i in order {
+        let e = p.entries[i]
+        if e.from != from { continue }
+        if first {
+            out.push_bytes("inherit")
+            if source != NONE { show_parts(vm, p, mut out, " (", source, ")") }
+            first = false
+        }
+        out.push(' ')
+        push_attr_name(mut out, vm.name(e.sym))
+    }
+    if !first { out.push_bytes("; ") }
+}

@@ -1,0 +1,978 @@
+namespace nix_expr.vm
+
+// The builtins: their table, the global scope, and one `match` that runs them. An
+// argument is a word that may not be evaluated yet and is in no cell, so each one is
+// forced at most once, or stored in a cell first.
+
+@derive(Copy, Eq, Show)
+priv enum P {
+    Abort
+    Add
+    AddDrvOutputDependencies
+    AddErrorContext
+    All
+    Any
+    AppendContext
+    AttrNames
+    AttrValues
+    BaseNameOf
+    BitAnd
+    BitOr
+    BitXor
+    Break
+    CatAttrs
+    Ceil
+    CompareVersions
+    ConcatLists
+    ConcatMap
+    ConcatStringsSep
+    ConvertHash
+    DeepSeq
+    DerivationStrict
+    DirOf
+    Div
+    Elem
+    ElemAt
+    FetchGit
+    FetchMercurial
+    FetchTarball
+    FetchTree
+    FetchUrl
+    Filter
+    FilterSource
+    FindFile
+    FlakeRefToString
+    Floor
+    FoldlStrict
+    FromJson
+    FromToml
+    FunctionArgs
+    GenList
+    GenericClosure
+    GetAttr
+    GetContext
+    GetEnv
+    GetFlake
+    GroupBy
+    HasAttr
+    HasContext
+    HashFile
+    HashString
+    Head
+    Import
+    IntersectAttrs
+    IsAttrs
+    IsBool
+    IsFloat
+    IsFunction
+    IsInt
+    IsList
+    IsNull
+    IsPath
+    IsString
+    Length
+    LessThan
+    ListToAttrs
+    Map
+    MapAttrs
+    Match
+    Mul
+    ParseDrvName
+    ParseFlakeRef
+    Partition
+    Path
+    PathExists
+    Placeholder
+    ReadDir
+    ReadFile
+    ReadFileType
+    RemoveAttrs
+    ReplaceStrings
+    ScopedImport
+    Seq
+    Sort
+    Split
+    SplitVersion
+    StorePath
+    StringLength
+    Sub
+    Substring
+    Tail
+    Throw
+    ToFile
+    ToJson
+    ToPath
+    ToString
+    ToXml
+    Trace
+    TraceVerbose
+    TryEval
+    TypeOf
+    UnsafeDiscardOutputDependency
+    UnsafeDiscardStringContext
+    UnsafeGetAttrPos
+    Warn
+    ZipAttrsWith
+}
+
+priv struct Prim {
+    name: str
+    arity: u32
+    /// In the global scope as it is; the others only as `__name`.
+    global: bool
+    op: P
+}
+
+priv const PRIMS: [Prim; 107] = [
+    Prim { name: "abort", arity: 1, global: true, op: .Abort },
+    Prim { name: "add", arity: 2, global: false, op: .Add },
+    Prim { name: "addDrvOutputDependencies", arity: 1, global: false, op: .AddDrvOutputDependencies },
+    Prim { name: "addErrorContext", arity: 2, global: false, op: .AddErrorContext },
+    Prim { name: "all", arity: 2, global: false, op: .All },
+    Prim { name: "any", arity: 2, global: false, op: .Any },
+    Prim { name: "appendContext", arity: 2, global: false, op: .AppendContext },
+    Prim { name: "attrNames", arity: 1, global: false, op: .AttrNames },
+    Prim { name: "attrValues", arity: 1, global: false, op: .AttrValues },
+    Prim { name: "baseNameOf", arity: 1, global: true, op: .BaseNameOf },
+    Prim { name: "bitAnd", arity: 2, global: false, op: .BitAnd },
+    Prim { name: "bitOr", arity: 2, global: false, op: .BitOr },
+    Prim { name: "bitXor", arity: 2, global: false, op: .BitXor },
+    Prim { name: "break", arity: 1, global: true, op: .Break },
+    Prim { name: "catAttrs", arity: 2, global: false, op: .CatAttrs },
+    Prim { name: "ceil", arity: 1, global: false, op: .Ceil },
+    Prim { name: "compareVersions", arity: 2, global: false, op: .CompareVersions },
+    Prim { name: "concatLists", arity: 1, global: false, op: .ConcatLists },
+    Prim { name: "concatMap", arity: 2, global: false, op: .ConcatMap },
+    Prim { name: "concatStringsSep", arity: 2, global: false, op: .ConcatStringsSep },
+    Prim { name: "convertHash", arity: 1, global: false, op: .ConvertHash },
+    Prim { name: "deepSeq", arity: 2, global: false, op: .DeepSeq },
+    Prim { name: "derivationStrict", arity: 1, global: true, op: .DerivationStrict },
+    Prim { name: "dirOf", arity: 1, global: true, op: .DirOf },
+    Prim { name: "div", arity: 2, global: false, op: .Div },
+    Prim { name: "elem", arity: 2, global: false, op: .Elem },
+    Prim { name: "elemAt", arity: 2, global: false, op: .ElemAt },
+    Prim { name: "fetchGit", arity: 1, global: true, op: .FetchGit },
+    Prim { name: "fetchMercurial", arity: 1, global: true, op: .FetchMercurial },
+    Prim { name: "fetchTarball", arity: 1, global: true, op: .FetchTarball },
+    Prim { name: "fetchTree", arity: 1, global: true, op: .FetchTree },
+    Prim { name: "fetchurl", arity: 1, global: false, op: .FetchUrl },
+    Prim { name: "filter", arity: 2, global: false, op: .Filter },
+    Prim { name: "filterSource", arity: 2, global: false, op: .FilterSource },
+    Prim { name: "findFile", arity: 2, global: false, op: .FindFile },
+    Prim { name: "flakeRefToString", arity: 1, global: false, op: .FlakeRefToString },
+    Prim { name: "floor", arity: 1, global: false, op: .Floor },
+    Prim { name: "foldl'", arity: 3, global: false, op: .FoldlStrict },
+    Prim { name: "fromJSON", arity: 1, global: false, op: .FromJson },
+    Prim { name: "fromTOML", arity: 1, global: true, op: .FromToml },
+    Prim { name: "functionArgs", arity: 1, global: false, op: .FunctionArgs },
+    Prim { name: "genList", arity: 2, global: false, op: .GenList },
+    Prim { name: "genericClosure", arity: 1, global: false, op: .GenericClosure },
+    Prim { name: "getAttr", arity: 2, global: false, op: .GetAttr },
+    Prim { name: "getContext", arity: 1, global: false, op: .GetContext },
+    Prim { name: "getEnv", arity: 1, global: false, op: .GetEnv },
+    Prim { name: "getFlake", arity: 1, global: false, op: .GetFlake },
+    Prim { name: "groupBy", arity: 2, global: false, op: .GroupBy },
+    Prim { name: "hasAttr", arity: 2, global: false, op: .HasAttr },
+    Prim { name: "hasContext", arity: 1, global: false, op: .HasContext },
+    Prim { name: "hashFile", arity: 2, global: false, op: .HashFile },
+    Prim { name: "hashString", arity: 2, global: false, op: .HashString },
+    Prim { name: "head", arity: 1, global: false, op: .Head },
+    Prim { name: "import", arity: 1, global: true, op: .Import },
+    Prim { name: "intersectAttrs", arity: 2, global: false, op: .IntersectAttrs },
+    Prim { name: "isAttrs", arity: 1, global: false, op: .IsAttrs },
+    Prim { name: "isBool", arity: 1, global: false, op: .IsBool },
+    Prim { name: "isFloat", arity: 1, global: false, op: .IsFloat },
+    Prim { name: "isFunction", arity: 1, global: false, op: .IsFunction },
+    Prim { name: "isInt", arity: 1, global: false, op: .IsInt },
+    Prim { name: "isList", arity: 1, global: false, op: .IsList },
+    Prim { name: "isNull", arity: 1, global: true, op: .IsNull },
+    Prim { name: "isPath", arity: 1, global: false, op: .IsPath },
+    Prim { name: "isString", arity: 1, global: false, op: .IsString },
+    Prim { name: "length", arity: 1, global: false, op: .Length },
+    Prim { name: "lessThan", arity: 2, global: false, op: .LessThan },
+    Prim { name: "listToAttrs", arity: 1, global: false, op: .ListToAttrs },
+    Prim { name: "map", arity: 2, global: true, op: .Map },
+    Prim { name: "mapAttrs", arity: 2, global: false, op: .MapAttrs },
+    Prim { name: "match", arity: 2, global: false, op: .Match },
+    Prim { name: "mul", arity: 2, global: false, op: .Mul },
+    Prim { name: "parseDrvName", arity: 1, global: false, op: .ParseDrvName },
+    Prim { name: "parseFlakeRef", arity: 1, global: false, op: .ParseFlakeRef },
+    Prim { name: "partition", arity: 2, global: false, op: .Partition },
+    Prim { name: "path", arity: 1, global: false, op: .Path },
+    Prim { name: "pathExists", arity: 1, global: false, op: .PathExists },
+    Prim { name: "placeholder", arity: 1, global: true, op: .Placeholder },
+    Prim { name: "readDir", arity: 1, global: false, op: .ReadDir },
+    Prim { name: "readFile", arity: 1, global: false, op: .ReadFile },
+    Prim { name: "readFileType", arity: 1, global: false, op: .ReadFileType },
+    Prim { name: "removeAttrs", arity: 2, global: true, op: .RemoveAttrs },
+    Prim { name: "replaceStrings", arity: 3, global: false, op: .ReplaceStrings },
+    Prim { name: "scopedImport", arity: 2, global: true, op: .ScopedImport },
+    Prim { name: "seq", arity: 2, global: false, op: .Seq },
+    Prim { name: "sort", arity: 2, global: false, op: .Sort },
+    Prim { name: "split", arity: 2, global: false, op: .Split },
+    Prim { name: "splitVersion", arity: 1, global: false, op: .SplitVersion },
+    Prim { name: "storePath", arity: 1, global: false, op: .StorePath },
+    Prim { name: "stringLength", arity: 1, global: false, op: .StringLength },
+    Prim { name: "sub", arity: 2, global: false, op: .Sub },
+    Prim { name: "substring", arity: 3, global: false, op: .Substring },
+    Prim { name: "tail", arity: 1, global: false, op: .Tail },
+    Prim { name: "throw", arity: 1, global: true, op: .Throw },
+    Prim { name: "toFile", arity: 2, global: false, op: .ToFile },
+    Prim { name: "toJSON", arity: 1, global: false, op: .ToJson },
+    Prim { name: "toPath", arity: 1, global: false, op: .ToPath },
+    Prim { name: "toString", arity: 1, global: true, op: .ToString },
+    Prim { name: "toXML", arity: 1, global: false, op: .ToXml },
+    Prim { name: "trace", arity: 2, global: false, op: .Trace },
+    Prim { name: "traceVerbose", arity: 2, global: false, op: .TraceVerbose },
+    Prim { name: "tryEval", arity: 1, global: false, op: .TryEval },
+    Prim { name: "typeOf", arity: 1, global: false, op: .TypeOf },
+    Prim { name: "unsafeDiscardOutputDependency", arity: 1, global: false, op: .UnsafeDiscardOutputDependency },
+    Prim { name: "unsafeDiscardStringContext", arity: 1, global: false, op: .UnsafeDiscardStringContext },
+    Prim { name: "unsafeGetAttrPos", arity: 2, global: false, op: .UnsafeGetAttrPos },
+    Prim { name: "warn", arity: 2, global: false, op: .Warn },
+    Prim { name: "zipAttrsWith", arity: 2, global: false, op: .ZipAttrsWith },
+]
+
+@inline(always)
+priv fn prim_arity(id: u64) -> u32 { PRIMS[id].arity }
+
+priv fn prim_name(id: u64) -> str { PRIMS[id].name.clone() }
+
+/// The version of Nix whose language this evaluator follows.
+pub const NIX_VERSION: str = "2.35.6"
+
+// ---- the global scope ----
+
+/// Makes `builtins.name` a global variable.
+priv fn set_global(mut vm: Vm, global: str, name: str) {
+    let i = vm.intern(global).to_u64()
+    let cell = vm.find(vm.builtins, vm.intern(name))
+    if vm.base.len() <= i { vm.base.append_move(Vec.filled<u64>(i + 1 - vm.base.len(), UNSET)) }
+    vm.base[i] = pack(T_REF, 0, cell)
+}
+
+/// Fills `builtins` and the global scope.
+priv fn add_globals(mut vm: Vm) {
+    let all: Vec<(u64, u64)> = []
+    for i in 0..PRIMS.len() { all.push((vm.intern(PRIMS[i].name).to_u64() << 32, pack(T_PRIM, i, 0))) }
+    all.push((vm.intern(b"true").to_u64() << 32, TRUE))
+    all.push((vm.intern(b"false").to_u64() << 32, FALSE))
+    all.push((vm.intern(b"null").to_u64() << 32, NULL))
+    let version = vm.str_of(NIX_VERSION, 0)
+    let store = vm.str_of(vm.store_dir.clone(), 0)
+    let system = vm.str_of(b"x86_64-linux", 0)
+    let language = vm.int(6)
+    let time = vm.int(0)
+    all.push((vm.intern(b"nixVersion").to_u64() << 32, version))
+    all.push((vm.intern(b"storeDir").to_u64() << 32, store))
+    all.push((vm.intern(b"currentSystem").to_u64() << 32, system))
+    all.push((vm.intern(b"langVersion").to_u64() << 32, language))
+    all.push((vm.intern(b"currentTime").to_u64() << 32, time))
+    all.push((vm.intern(b"nixPath").to_u64() << 32, EMPTY_LIST))
+    let derivation = vm.intern(b"derivation")
+    let itself = vm.intern(b"builtins")
+    all.push((derivation.to_u64() << 32, NULL))
+    all.push((itself.to_u64() << 32, NULL))
+    let set = vm.make_attrs(mut all)
+    vm.builtins = set
+    vm.words[vm.find(set, itself)] = set
+    for p in PRIMS { set_global(mut vm, if p.global { p.name.clone() } else { "__${p.name}" }, p.name) }
+    for name in ["true", "false", "null", "builtins"] { set_global(mut vm, name, name) }
+    for name in ["nixVersion", "storeDir", "currentSystem", "langVersion", "currentTime", "nixPath"] {
+        set_global(mut vm, "__$name", name)
+    }
+    let path = vm.path_of(b"/derivation-internal.nix")
+    let source: Vec<u8> = Vec.filled<u8>(DERIVATION_LINES, '\n')
+    source.push_bytes(DERIVATION_NIX)
+    let root = compile(mut vm, source, path, b"/", b"/", 0) ?? 0
+    let f = pack(T_LAM, root.to_u64(), 0)
+    vm.words[vm.find(set, derivation)] = f
+    set_global(mut vm, "derivation", "derivation")
+}
+
+/// Changes a constant of `builtins`, before anything is compiled.
+pub fn Vm.set_builtin(mut vm: Vm, name: str, w: u64) {
+    let sym = vm.intern(name)
+    let cell = vm.find(vm.builtins, sym)
+    if cell != 0 { vm.words[cell] = w }
+}
+
+/// Pushes `{ prefix, path }` for `prefix=path` or `path` on `Vm.stack`.
+priv fn push_search_entry(mut vm: Vm, b: [u8]) {
+    let eq = std.bytes.find_byte(b, 0, b.len(), '=')
+    let prefix = if eq < b.len() { vm.str_of(b[0..eq], 0) } else { vm.empty_str }
+    let path = vm.str_of(b[if eq < b.len() { eq + 1 } else { 0 }..b.len()], 0)
+    let e: Vec<(u64, u64)> = [(vm.s.prefix.to_u64() << 32, prefix), (vm.s.path.to_u64() << 32, path)]
+    let set = vm.make_attrs(mut e)
+    vm.stack.push(set)
+}
+
+/// Sets the search path, `builtins.nixPath`. An entry is a path or `prefix=path`.
+pub fn Vm.set_search_path(mut vm: Vm, entries: [str]) {
+    let base = vm.stack.len()
+    for e in entries { push_search_entry(mut vm, e) }
+    let l = vm.list_from(base)
+    vm.set_builtin("nixPath", l)
+}
+
+/// The same for text that is written like `$NIX_PATH`.
+pub fn Vm.set_nix_path(mut vm: Vm, text: str) {
+    // Nix makes a setting of it, where spaces separate entries, too.
+    let entries = nix_util.strings.concat_sep(" ", nix_expr.eval_settings.parse_nix_path(text))
+    vm.set_search_path(nix_util.strings.tokenize_ws(entries))
+}
+
+// ---- arguments ----
+
+priv fn want_attrs(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, w)?
+    if tag(v) != T_ATTRS { fail expected(mut vm, "a set", v, pos) }
+    v
+}
+
+priv fn want_list(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, w)?
+    if tag(v) != T_LIST { fail expected(mut vm, "a list", v, pos) }
+    v
+}
+
+priv fn want_string(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, w)?
+    if tag(v) != T_STR { fail expected(mut vm, "a string", v, pos) }
+    v
+}
+
+/// A string that does not refer to a store path.
+priv fn want_plain_string(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = want_string(mut vm, w, pos)?
+    no_context(mut vm, v, pos)?
+    v
+}
+
+priv fn want_bool(mut vm: Vm, w: u64, pos: u32) -> bool needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, w)?
+    if v != TRUE && v != FALSE { fail expected(mut vm, "a Boolean", v, pos) }
+    v == TRUE
+}
+
+priv fn want_int(mut vm: Vm, w: u64, pos: u32) -> i64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, w)?
+    if !is_int(v) { fail expected(mut vm, "an integer", v, pos) }
+    vm.as_int(v)
+}
+
+priv fn want_function(mut vm: Vm, w: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, w)?
+    let t = tag(v)
+    let callable = t == T_LAM || t == T_PRIM || t == T_PAPP || (t == T_ATTRS && vm.find(v, vm.s.functor) != 0)
+    if !callable { fail expected(mut vm, "a function", v, pos) }
+    v
+}
+
+/// The result of a function that has to be a Boolean.
+priv fn holds(mut vm: Vm, f: u64, x: u64, pos: u32) -> bool needs { std.sys.Fs } fails { Fail } {
+    let v = apply(mut vm, f, x)?
+    if v == TRUE { return true }
+    if v == FALSE { return false }
+    fail expected(mut vm, "a Boolean", v, pos)
+}
+
+// ---- running them ----
+
+@inline(never)
+priv fn call_prim(mut vm: Vm, id: u64, a: u64, b: u64, c: u64, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    match PRIMS[id].op {
+        // Types.
+        .TypeOf => {
+            let v = force_word(mut vm, a)?
+            let t = tag(v)
+            let name = if v == NULL {
+                "null"
+            } else if t == T_IMM {
+                "bool"
+            } else if is_int(v) {
+                "int"
+            } else if t == T_FLT {
+                "float"
+            } else if t == T_STR {
+                "string"
+            } else if t == T_PATH {
+                "path"
+            } else if t == T_LIST {
+                "list"
+            } else if t == T_ATTRS {
+                "set"
+            } else {
+                "lambda"
+            }
+            let sym = vm.intern(name)
+            vm.name_word(sym)
+        }
+        .IsNull => from_bool(force_word(mut vm, a)? == NULL)
+        .IsBool => {
+            let v = force_word(mut vm, a)?
+            from_bool(v == TRUE || v == FALSE)
+        }
+        .IsInt => from_bool(is_int(force_word(mut vm, a)?))
+        .IsFloat => from_bool(tag(force_word(mut vm, a)?) == T_FLT)
+        .IsString => from_bool(tag(force_word(mut vm, a)?) == T_STR)
+        .IsPath => from_bool(tag(force_word(mut vm, a)?) == T_PATH)
+        .IsList => from_bool(tag(force_word(mut vm, a)?) == T_LIST)
+        .IsAttrs => from_bool(tag(force_word(mut vm, a)?) == T_ATTRS)
+        .IsFunction => {
+            let t = tag(force_word(mut vm, a)?)
+            from_bool(t == T_LAM || t == T_PRIM || t == T_PAPP)
+        }
+
+        // Control.
+        .Seq => {
+            let _ = force_word(mut vm, a)?
+            force_word(mut vm, b)?
+        }
+        .DeepSeq => {
+            let v = force_word(mut vm, a)?
+            vm.force_deep(v)?
+            force_word(mut vm, b)?
+        }
+        .Break => force_word(mut vm, a)?
+        .TraceVerbose if !vm.trace_verbose => force_word(mut vm, b)?
+        .Trace | .TraceVerbose => {
+            let v = force_word(mut vm, a)?
+            let text = if tag(v) == T_STR { vm.text_str(v) } else { std.text.from_utf8_lossy(show_all(mut vm, v)) }
+            log_line(mut vm, "trace: $text")
+            force_word(mut vm, b)?
+        }
+        .Warn => {
+            let v = want_string(mut vm, a, pos)?
+            let text = vm.text_str(v)
+            log_line(mut vm, framed("evaluation warning: ", text))
+            if vm.abort_on_warn {
+                fail vm.err(.Other, "aborting to reveal stack trace of warning, as abort-on-warn is set", 0)
+            }
+            force_word(mut vm, b)?
+        }
+        .Throw => {
+            let v = force_word(mut vm, a)?
+            let s = coerce(mut vm, v, false, true, pos)?
+            let text = vm.text_str(s)
+            fail vm.err(.Throw, text, pos)
+        }
+        .Abort => {
+            let v = force_word(mut vm, a)?
+            let s = coerce(mut vm, v, false, true, pos)?
+            let text = vm.text_str(s)
+            let e = vm.err(.Abort, "evaluation aborted with the following error message: '$text'", pos)
+            vm.error.name = text
+            fail e
+        }
+        .TryEval => try_eval(mut vm, a)?
+        .AddErrorContext => force_word(mut vm, b) catch { e => fail add_error_context(mut vm, e, a) }
+
+        // Numbers.
+        .Add => {
+            let x = force_word(mut vm, a)?
+            let y = force_word(mut vm, b)?
+            let what = if tag(x) == T_FLT || tag(y) == T_FLT { "a float" } else { "an integer" }
+            if !is_int(x) && tag(x) != T_FLT { fail expected(mut vm, what, x, pos) }
+            if !is_int(y) && tag(y) != T_FLT { fail expected(mut vm, what, y, pos) }
+            add(mut vm, x, y, pos)?
+        }
+        .Sub => {
+            let x = force_word(mut vm, a)?
+            calc(mut vm, .Sub, x, force_word(mut vm, b)?, pos, pos)?
+        }
+        .Mul => {
+            let x = force_word(mut vm, a)?
+            calc(mut vm, .Mul, x, force_word(mut vm, b)?, pos, pos)?
+        }
+        .Div => {
+            let x = force_word(mut vm, a)?
+            calc(mut vm, .Div, x, force_word(mut vm, b)?, pos, pos)?
+        }
+        .LessThan => {
+            let x = force_word(mut vm, a)?
+            let y = force_word(mut vm, b)?
+            from_bool(less(mut vm, x, y, pos)?)
+        }
+        .BitAnd => {
+            let x = want_int(mut vm, a, pos)?
+            let y = want_int(mut vm, b, pos)?
+            vm.int(x & y)
+        }
+        .BitOr => {
+            let x = want_int(mut vm, a, pos)?
+            let y = want_int(mut vm, b, pos)?
+            vm.int(x | y)
+        }
+        .BitXor => {
+            let x = want_int(mut vm, a, pos)?
+            let y = want_int(mut vm, b, pos)?
+            vm.int(x ^ y)
+        }
+        .Ceil | .Floor => round(mut vm, a, PRIMS[id].op == .Ceil, pos)?
+
+        // Sets.
+        .AttrNames => {
+            let set = want_attrs(mut vm, a, pos)?
+            let base = vm.stack.len()
+            for i in vm.name_order(set) {
+                let w = vm.name_word(vm.key_sym(set, i))
+                vm.stack.push(w)
+            }
+            vm.list_from(base)
+        }
+        .AttrValues => {
+            let set = want_attrs(mut vm, a, pos)?
+            let base = vm.stack.len()
+            for i in vm.name_order(set) { vm.stack.push(vm.share(idx(set) + 1 + i)) }
+            vm.list_from(base)
+        }
+        .GetAttr => {
+            let name = want_plain_string(mut vm, a, pos)?
+            let sym = intern_text(mut vm, name)
+            let set = want_attrs(mut vm, b, pos)?
+            let cell = vm.find(set, sym)
+            if cell == 0 { fail no_attr(mut vm, set, sym, pos) }
+            force(mut vm, cell)?
+        }
+        .HasAttr => {
+            let name = want_plain_string(mut vm, a, pos)?
+            let sym = intern_text(mut vm, name)
+            let set = want_attrs(mut vm, b, pos)?
+            from_bool(vm.find(set, sym) != 0)
+        }
+        .UnsafeGetAttrPos => {
+            let name = want_plain_string(mut vm, a, pos)?
+            let sym = intern_text(mut vm, name)
+            let set = want_attrs(mut vm, b, pos)?
+            let cell = vm.find(set, sym)
+            if cell == 0 { NULL } else { pos_attrs(mut vm, vm.attr_pos(set, cell)) }
+        }
+        .RemoveAttrs => remove_attrs(mut vm, a, b, pos)?
+        .ListToAttrs => list_to_attrs(mut vm, a, pos)?
+        .IntersectAttrs => intersect_attrs(mut vm, a, b, pos)?
+        .CatAttrs => cat_attrs(mut vm, a, b, pos)?
+        .FunctionArgs => function_args(mut vm, a, pos)?
+        .MapAttrs => {
+            let set = want_attrs(mut vm, b, pos)?
+            let n = attrs_len(set)
+            if n == 0 { return set }
+            let d = vm.words.len()
+            vm.words.push(APP_MAP_ATTRS)
+            vm.words.push(a)
+            vm.words.push(set)
+            // The same names, but where the attributes come from is lost.
+            let keys = vm.words.len()
+            let from = vm.keys(set)
+            for i in 0..n { vm.words.push(vm.words[from + i] & ~LOW32) }
+            let obj = vm.words.len()
+            vm.words.push(keys << 32)
+            for i in 0..n { vm.words.push(pack(T_APP, i, d)) }
+            attrs(obj, n)
+        }
+        .ZipAttrsWith => zip_attrs_with(mut vm, a, b, pos)?
+
+        // Lists.
+        .Length => {
+            let l = want_list(mut vm, a, pos)?
+            vm.int(mid(l).to_i64())
+        }
+        .Head => {
+            let l = want_list(mut vm, a, pos)?
+            if mid(l) == 0 { fail vm.err(.EmptyList, "'builtins.head' called on an empty list", pos) }
+            force(mut vm, idx(l))?
+        }
+        .Tail => {
+            let l = want_list(mut vm, a, pos)?
+            if mid(l) == 0 { fail vm.err(.EmptyList, "'builtins.tail' called on an empty list", pos) }
+            if mid(l) == 1 { EMPTY_LIST } else { list(idx(l) + 1, mid(l) - 1) }
+        }
+        .ElemAt => {
+            let i = want_int(mut vm, b, pos)?
+            let l = want_list(mut vm, a, pos)?
+            let n = mid(l)
+            if i < 0 || i.to_u64() >= n {
+                let e = vm.err(.Index, "'builtins.elemAt' called with index $i on a list of size $n", pos)
+                vm.error.num = i
+                vm.error.got = "$n"
+                fail e
+            }
+            force(mut vm, idx(l) + i.to_u64())?
+        }
+        .Map => {
+            let l = want_list(mut vm, b, pos)?
+            let n = mid(l)
+            if n == 0 { return l }
+            let f = want_function(mut vm, a, pos)?
+            let d = vm.words.len()
+            vm.words.push(APP_MAP)
+            vm.words.push(f)
+            vm.words.push(l)
+            for i in 0..n { vm.words.push(pack(T_APP, i, d)) }
+            list(d + 3, n)
+        }
+        .GenList => {
+            let n = want_int(mut vm, b, pos)?
+            if n < 0 { fail vm.err(.Other, "cannot create list of size $n", pos) }
+            let f = want_function(mut vm, a, pos)?
+            if n.to_u64() > MID_MAX { fail vm.err(.Other, "out of memory", 0) }
+            if n == 0 { return EMPTY_LIST }
+            let d = vm.words.len()
+            vm.words.push(APP_GEN)
+            vm.words.push(f)
+            vm.words.push(0)
+            for i in 0..n.to_u64() { vm.words.push(pack(T_APP, i, d)) }
+            list(d + 3, n.to_u64())
+        }
+        .Filter => {
+            let l = want_list(mut vm, b, pos)?
+            if mid(l) == 0 { return l }
+            let f = want_function(mut vm, a, pos)?
+            let base = vm.stack.len()
+            for i in idx(l)..idx(l) + mid(l) {
+                if holds(mut vm, f, vm.share(i), pos)? { vm.stack.push(vm.share(i)) }
+            }
+            if vm.stack.len() - base == mid(l) {
+                vm.stack.truncate(base)
+                return l
+            }
+            vm.list_from(base)
+        }
+        .Any | .All => {
+            let any = PRIMS[id].op == .Any
+            let f = want_function(mut vm, a, pos)?
+            let l = want_list(mut vm, b, pos)?
+            for i in idx(l)..idx(l) + mid(l) {
+                if holds(mut vm, f, vm.share(i), pos)? == any { return from_bool(any) }
+            }
+            from_bool(!any)
+        }
+        .Elem => {
+            let l = want_list(mut vm, b, pos)?
+            if mid(l) == 0 { return FALSE }
+            let x = force_word(mut vm, a)?
+            for i in idx(l)..idx(l) + mid(l) {
+                let y = force(mut vm, i)?
+                let same = if tag(x) >= T_ATTRS { tag(a) == T_REF && vm.owner(idx(a)) == vm.owner(i) } else { x == y }
+                if same || equal(mut vm, x, y)? { return TRUE }
+            }
+            FALSE
+        }
+        .ConcatLists => {
+            let l = want_list(mut vm, a, pos)?
+            let total: u64 = 0
+            let last = EMPTY_LIST
+            for i in idx(l)..idx(l) + mid(l) {
+                let x = force(mut vm, i)?
+                if tag(x) != T_LIST { fail expected(mut vm, "a list", x, pos) }
+                if mid(x) != 0 { last = x }
+                total += mid(x)
+            }
+            // Often only one of them is not empty.
+            if total == mid(last) { return last }
+            let start = vm.words.len()
+            for i in idx(l)..idx(l) + mid(l) {
+                let x = force(mut vm, i)?
+                push_items(mut vm, x)
+            }
+            list(start, total)
+        }
+        .ConcatMap => {
+            let f = want_function(mut vm, a, pos)?
+            let l = want_list(mut vm, b, pos)?
+            let base = vm.stack.len()
+            for i in idx(l)..idx(l) + mid(l) {
+                let x = apply(mut vm, f, vm.share(i))?
+                if tag(x) != T_LIST { fail expected(mut vm, "a list", x, pos) }
+                for k in idx(x)..idx(x) + mid(x) { vm.stack.push(vm.share(k)) }
+            }
+            vm.list_from(base)
+        }
+        .FoldlStrict => {
+            let f = want_function(mut vm, a, pos)?
+            let l = want_list(mut vm, c, pos)?
+            if mid(l) == 0 { return force_word(mut vm, b)? }
+            let acc = b
+            for i in idx(l)..idx(l) + mid(l) { acc = apply2(mut vm, f, acc, vm.share(i))? }
+            acc
+        }
+        .Sort => sort(mut vm, a, b, pos)?
+        .Partition => partition(mut vm, a, b, pos)?
+        .GroupBy => group_by(mut vm, a, b, pos)?
+        .GenericClosure => generic_closure(mut vm, a, pos)?
+
+        // Strings.
+        .ToString => {
+            let v = force_word(mut vm, a)?
+            coerce(mut vm, v, true, false, pos)?
+        }
+        .StringLength => {
+            let v = force_word(mut vm, a)?
+            let s = coerce(mut vm, v, false, true, pos)?
+            vm.int(vm.text_len(s).to_i64())
+        }
+        .Substring => substring(mut vm, a, b, c, pos)?
+        .ConcatStringsSep => concat_strings_sep(mut vm, a, b, pos)?
+        .ReplaceStrings => replace_strings(mut vm, a, b, c, pos)?
+        .Match => match_regex(mut vm, a, b, pos)?
+        .Split => split_regex(mut vm, a, b, pos)?
+        .ParseDrvName => {
+            let s = want_plain_string(mut vm, a, pos)?
+            let at = vm.text_off(s)
+            let end = at + vm.text_len(s)
+            let cut = at
+            while cut < end && !(vm.bytes[cut] == '-' && cut + 1 < end && !is_letter(vm.bytes[cut + 1])) { cut += 1 }
+            let name = vm.str_at(at, cut - at, 0)
+            let version = if cut < end { vm.str_at(cut + 1, end - cut - 1, 0) } else { vm.empty_str }
+            let sym = vm.intern("version")
+            let e: Vec<(u64, u64)> = [(vm.s.name.to_u64() << 32, name), (sym.to_u64() << 32, version)]
+            vm.make_attrs(mut e)
+        }
+        .CompareVersions => {
+            let x = want_plain_string(mut vm, a, pos)?
+            let y = want_plain_string(mut vm, b, pos)?
+            vm.int(compare_versions(vm.text(x), vm.text(y)))
+        }
+        .SplitVersion => {
+            let s = want_plain_string(mut vm, a, pos)?
+            let off = vm.text_off(s)
+            let at: u64 = 0
+            let base = vm.stack.len()
+            while true {
+                let (from, to) = next_component(vm.text(s), at)
+                if from == to { break }
+                let w = vm.str_at(off + from, to - from, 0)
+                vm.stack.push(w)
+                at = to
+            }
+            vm.list_from(base)
+        }
+        .HashString => {
+            let name = want_plain_string(mut vm, a, pos)?
+            let algo = hash_algo(mut vm, vm.text_str(name), pos)?
+            let s = want_string(mut vm, b, pos)?
+            vm.str_of(hex_hash(algo, vm.text(s)), 0)
+        }
+        .HashFile => {
+            let name = want_plain_string(mut vm, a, pos)?
+            let algo = hash_algo(mut vm, vm.text_str(name), pos)?
+            let p = real_path(mut vm, b, pos)?
+            let data = read_contents(mut vm, vm.text_str(p), pos)?
+            vm.str_of(hex_hash(algo, data), 0)
+        }
+        .ConvertHash => convert_hash(mut vm, a, pos)?
+        .Placeholder => {
+            let s = want_plain_string(mut vm, a, pos)?
+            let text: Vec<u8> = []
+            text.push_bytes("nix-output:")
+            text.push_bytes(vm.text(s))
+            let out: Vec<u8> = ['/']
+            out.push_bytes(nix_util.base_nix32.encode(sha256(text)))
+            vm.str_of(out, 0)
+        }
+
+        // Contexts.
+        .HasContext => {
+            let s = want_string(mut vm, a, pos)?
+            from_bool(vm.context(s) != 0)
+        }
+        .UnsafeDiscardStringContext => {
+            let v = force_word(mut vm, a)?
+            let s = coerce(mut vm, v, false, true, pos)?
+            if vm.context(s) == 0 { s } else { vm.str_at(vm.text_off(s), vm.text_len(s), 0) }
+        }
+        .UnsafeDiscardOutputDependency => discard_output_dependency(mut vm, a, pos)?
+        .AddDrvOutputDependencies => add_output_dependencies(mut vm, a, pos)?
+        .GetContext => get_context(mut vm, a, pos)?
+        .AppendContext => append_context(mut vm, a, b, pos)?
+
+        // Conversions.
+        .ToJson => {
+            let out: Vec<u8> = []
+            let ctx: u64 = 0
+            to_json(mut vm, mut out, a, JSON, mut ctx, pos)?
+            vm.str_of(out, ctx)
+        }
+        .FromJson => {
+            let s = want_plain_string(mut vm, a, pos)?
+            let at = vm.text_off(s)
+            let n = vm.text_len(s)
+            from_json(mut vm, at, n, pos)?
+        }
+        .FromToml => {
+            let s = want_plain_string(mut vm, a, pos)?
+            if !std.bytes.is_valid_utf8(vm.text(s)) {
+                fail vm.err(.Other, "while parsing TOML: ${utf8_problem(vm.text(s).to_vec())}", pos)
+            }
+            let text = vm.text_str(s)
+            let v = toml.parse_with(text, .V1_0) catch { e =>
+                fail vm.err(.Other, "while parsing TOML: ${e.msg} (line ${e.line}, col ${e.col})", pos)
+            }
+            from_toml(mut vm, v, text, pos)?
+        }
+        .ToXml => {
+            let ctx: u64 = 0
+            let out = xml_document(mut vm, a, XmlMode { strict: true, location: false }, mut ctx, pos)?
+            vm.str_of(out, ctx)
+        }
+
+        // Files and the store.
+        .Import => import_file(mut vm, a, 0, pos)?
+        .ScopedImport => {
+            let scope = want_attrs(mut vm, a, pos)?
+            import_file(mut vm, b, scope, pos)?
+        }
+        .ToPath => {
+            let ctx: u64 = 0
+            let p = to_path(mut vm, a, mut ctx, pos)?
+            vm.str_at(vm.text_off(p), vm.text_len(p), ctx)
+        }
+        .BaseNameOf => base_name_of(mut vm, a, pos)?
+        .DirOf => dir_of(mut vm, a, pos)?
+        .PathExists => path_exists(mut vm, a, pos)?
+        .ReadFile => read_file(mut vm, a, pos)?
+        .ReadFileType => read_file_type(mut vm, a, pos)?
+        .ReadDir => read_dir(mut vm, a, pos)?
+        .FindFile => find_file(mut vm, a, b, pos)?
+        .GetEnv => {
+            let s = want_plain_string(mut vm, a, pos)?
+            let name = vm.text(s)
+            let found: Vec<u8> = []
+            for e in vm.env {
+                if e.len() > name.len() && e.byte(name.len()) == '=' && std.bytes.starts_with(e, name) {
+                    found.push_bytes(e.view_of()[name.len() + 1..e.len()])
+                    break
+                }
+            }
+            vm.str_of(found, 0)
+        }
+        .ToFile => to_file(mut vm, a, b, pos)?
+        .StorePath => store_path_of(mut vm, a, pos)?
+        .Path => path_args(mut vm, a, pos)?
+        .FilterSource => {
+            let ctx: u64 = 0
+            let p = to_path(mut vm, b, mut ctx, pos)?
+            let f = want_function(mut vm, a, pos)?
+            let name = base_name(vm.text(p)).to_vec()
+            can_be_copied(mut vm, p, ctx, pos)?
+            add_path(mut vm, p, name, f, true, pos)?
+        }
+        .DerivationStrict => derivation_strict(mut vm, a, pos)?
+        .FetchUrl => fetch_file(mut vm, a, false, pos)?
+        .FetchTarball => fetch_file(mut vm, a, true, pos)?
+        .ParseFlakeRef => parse_flake_ref_prim(mut vm, a, pos)?
+        .FlakeRefToString => flake_ref_to_string(mut vm, a, pos)?
+        .FetchGit => fetch_tree(mut vm, a, true, pos)?
+        .FetchTree => fetch_tree(mut vm, a, false, pos)?
+        .FetchMercurial => fetch_mercurial(mut vm, a, pos)?
+        .GetFlake => fail vm.err(.Other, "'builtins.getFlake' is not supported yet", pos)
+    }
+}
+
+/// Evaluates a value and everything in it.
+pub fn Vm.force_deep(mut vm: Vm, v: u64) needs { std.sys.Fs } fails { Fail } {
+    let seen: std.Set<u64> = std.Set.new()
+    force_all(mut vm, v, mut seen)?
+}
+
+priv fn force_all(mut vm: Vm, w: u64, mut seen: std.Set<u64>) needs { std.sys.Fs } fails { Fail } {
+    deeper_call(mut vm, 0)?
+    let v = force_word(mut vm, w)?
+    let t = tag(v)
+    let n = if t == T_ATTRS || t == T_LIST { attrs_len(v) } else { 0 }
+    // Lists and sets that start at the same word are not the same value.
+    if n != 0 && seen.insert(idx(v) << 1 | (t & 1)) {
+        let first = if t == T_ATTRS { idx(v) + 1 } else { idx(v) }
+        for i in 0..n {
+            force_all(mut vm, vm.share(first + i), mut seen) catch { e => fail in_part(mut vm, e, v, i) }
+        }
+    }
+    vm.depth -= 1
+}
+
+@cold
+priv fn in_part(mut vm: Vm, e: Fail, v: u64, i: u64) -> Fail {
+    if tag(v) == T_LIST { return vm.while_(e, "while evaluating list element at index $i", 0) }
+    let s = shown_name(vm, vm.key_sym(v, i))
+    vm.while_(e, "while evaluating the attribute '$s'", vm.words[vm.keys(v) + i].to_u32())
+}
+
+/// What a caught failure must not leave behind.
+@derive(Copy)
+pub struct Mark {
+    depth: u64
+    nest: u64
+    stack: u64
+}
+
+pub fn Vm.mark(vm: Vm) -> Mark { Mark { depth: vm.depth, nest: vm.nest, stack: vm.stack.len() } }
+
+pub fn Vm.reset(mut vm: Vm, m: Mark) {
+    vm.depth = m.depth
+    vm.nest = m.nest
+    vm.stack.truncate(m.stack)
+}
+
+priv fn try_eval(mut vm: Vm, a: u64) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let m = vm.mark()
+    let ok = TRUE
+    let v = force_word(mut vm, a) catch { e => {
+        if e != .Throw && e != .Assert { fail e }
+        vm.reset(m)
+        ok = FALSE
+        FALSE
+    } }
+    let success = vm.intern("success")
+    let e: Vec<(u64, u64)> = [(success.to_u64() << 32, ok), (vm.s.value.to_u64() << 32, v)]
+    vm.make_attrs(mut e)
+}
+
+/// The error `e` with the message `a`, which must not replace it if it fails itself.
+@cold
+priv fn add_error_context(mut vm: Vm, e: Fail, a: u64) -> Fail needs { std.sys.Fs } {
+    let error = std.mem.take(mut vm.error)
+    let m = vm.mark()
+    let more = error_context(mut vm, a)
+        ?? "while evaluating the error message passed to builtins.addErrorContext, another error occurred: ${vm.error.text}"
+    vm.reset(m)
+    vm.error = move error
+    vm.while_(e, more, 0)
+}
+
+priv fn error_context(mut vm: Vm, a: u64) -> str needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, a)?
+    let s = coerce(mut vm, v, false, false, 0)?
+    vm.text_str(s)
+}
+
+/// `ceil` and `floor`
+priv fn round(mut vm: Vm, a: u64, up: bool, pos: u32) -> u64 needs { std.sys.Fs } fails { Fail } {
+    let v = force_word(mut vm, a)?
+    if is_int(v) {
+        // As in Nix, an integer that a float cannot hold is an error.
+        let x = vm.as_int(v)
+        let f = x.to_f64()
+        let bug = "Due to a bug (see https://github.com/NixOS/nix/issues/12899)"
+        let later = "in previous Nix versions"
+        let future = "Future Nix versions might implement the correct behavior."
+        if f >= 9223372036854775808.0 {
+            fail vm.err(.Other, "$bug the NixInt argument $x caused undefined behavior $later.\n\t$future", pos)
+        }
+        let y = f.to_i64()
+        if y != x {
+            let how = "because the NixInt argument $x was rounded to $y"
+            fail vm.err(.Other, "$bug a loss of precision occurred $later $how.\n\t$future", pos)
+        }
+        return v
+    }
+    if tag(v) != T_FLT { fail expected(mut vm, "a float", v, pos) }
+    let x = vm.as_float(v)
+    let r = if up { x.ceil() } else { x.floor() }
+    if !(r >= -9223372036854775808.0 && r < 9223372036854775808.0) {
+        let s: Vec<u8> = []
+        push_float(mut s, x)
+        let text = std.text.from_utf8_lossy(s)
+        fail vm.err(.Other, "NixFloat argument $text is not in the range of NixInt", pos)
+    }
+    vm.int(r.to_i64())
+}
