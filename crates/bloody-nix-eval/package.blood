@@ -3,8 +3,7 @@ Package {
     version: "0.1.0"
     entry: "bloody_nix_eval.main"
     deps: [
-        Dep { name: "nix_util", source: .Path { path: "../nix-util" }, caps: [.Fs, .Env, .Stdio] }
+        Dep { name: "nix_cmd", source: .Path { path: "../nix-cmd" }, caps: [.Fs, .Env, .Stdio] }
         Dep { name: "nix_expr", source: .Path { path: "../nix-expr" }, caps: [.Fs, .Env] }
-        Dep { name: "nix_fetchers", source: .Path { path: "../nix-fetchers" }, caps: [.Fs, .Env] }
     ]
 }

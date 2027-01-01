@@ -1,11 +1,11 @@
-namespace bloody_nix_eval
+namespace nix_cmd
 
-// How this program reaches other machines: with the programs `curl` and `git`. Nix uses the library
+// How programs reach other machines: with the programs `curl` and `git`. Nix uses the library
 // of curl and the program `git`, so what is allowed, proxies and certificates work as they do there.
 // Nothing in here has to know how encryption works.
 
 /// Nix's settings for downloads.
-struct RemoteSettings {
+pub struct RemoteSettings {
     /// What this program calls itself.
     agent: str
     /// `connect-timeout` and `stalled-download-timeout`, in seconds. 0 is no limit for the first.
@@ -23,6 +23,8 @@ struct RemoteSettings {
     /// `download-speed`, in kilobytes per second. 0 is no limit.
     speed: u64
     http2: bool
+    /// `http-connections`: how many files to download at the same time. 0 is no limit.
+    connections: u64
     /// `netrc-file`: passwords by host.
     netrc: str
     /// `ssl-cert-file`: whom to trust, or nothing for what curl does on its own.
@@ -33,16 +35,20 @@ impl std.Default for RemoteSettings {
     fn default() -> RemoteSettings {
         RemoteSettings {
             agent: "bloody-nix", connect_timeout: 15, stalled_timeout: 300, attempts: 5, delay: 100, busy_delay: 5000,
-            max_delay: 60_000, jitter: true, speed: 0, http2: true, netrc: "", certificates: "",
+            max_delay: 60_000, jitter: true, speed: 0, http2: true, connections: 25, netrc: "", certificates: "",
         }
     }
 }
 
-layer Programs(move settings: RemoteSettings): nix_fetchers.remote.Remote
+pub layer Programs(move settings: RemoteSettings): nix_fetchers.remote.Remote
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
 {
     fn available() -> bool { true }
-    fn download(request: nix_fetchers.remote.Request) -> nix_fetchers.remote.Reply { download(settings, request) }
+    fn download(request: nix_fetchers.remote.Request) -> nix_fetchers.remote.Reply { download(settings, request, { => true }) }
+    fn download_while(request: nix_fetchers.remote.Request, go_on: () -> bool) -> nix_fetchers.remote.Reply {
+        download(settings, request, go_on)
+    }
+    fn download_all(requests: Vec<nix_fetchers.remote.Request>) -> Vec<nix_fetchers.remote.Reply> { download_all(settings, requests) }
     fn git(args: Vec<str>) -> nix_fetchers.remote.GitReply { run_git(args) }
     fn say(text: [u8]) -> bool { try { std.sys.Stdio.write_err_bytes(text)?; true } catch { std.sys.IoError { .. } => false } }
 }
@@ -63,34 +69,97 @@ priv struct Attempt {
     wait: u64
 }
 
-/// Downloads a file, with as many attempts as the settings allow.
+/// How often `go_on` is asked.
+priv const TICK_NS: u64 = 250_000_000
+
+/// Downloads a file, with as many attempts as the settings allow, and as long as `go_on` says yes.
 priv fn download(
-    settings: RemoteSettings, request: nix_fetchers.remote.Request,
+    settings: RemoteSettings, request: nix_fetchers.remote.Request, go_on: () -> bool from { go_on },
 ) -> nix_fetchers.remote.Reply needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if request.notice != "" { std.sys.Stdio.eprintln(request.notice) }
     let n: u64 = 1
     loop {
-        let got = run_curl(settings, request) catch { e => {
-            let why = "executing '${e.path}': ${e.kind.message()}"
-            return nix_fetchers.remote.Reply { error: failure(request.url, why), ..nix_fetchers.remote.Reply.default() }
-        } }
-        if got.code == 0 && is_good(got.status) {
-            // GitHub sends the whole file although it knows that it is the same.
-            let same = request.etag != "" && (got.status == 304 || got.etag == request.etag)
-            if same { drop_file(request.file) }
-            let etag = if same && got.etag == "" { request.etag.clone() } else { got.etag.clone() }
-            return nix_fetchers.remote.Reply { error: "", unchanged: same, etag: etag, immutable_url: got.immutable_url.clone() }
-        }
+        let got = run_curl(settings, request, go_on) catch { e => return not_started(request, e) }
+        if !go_on() { return give_up(request, got, failure(request.url, "nobody needs it any more")) }
+        if got.is_done() { return reply_to(request, got) }
         let error = attempt_error(request, got)
-        if n >= settings.attempts || !can_change(got) {
-            drop_file(request.file)
-            return nix_fetchers.remote.Reply { error: error, ..nix_fetchers.remote.Reply.default() }
-        }
+        if n >= settings.attempts || !can_change(got) { return give_up(request, got, error) }
         let ms = pause(settings, got, n, std.sys.Clock.now())
         std.sys.Stdio.eprintln("warning: $error; retrying in $ms ms (attempt $n/${settings.attempts})")
-        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        let left = ms * 1_000_000
+        while left > 0 && go_on() {
+            let part = std.num.min(left, TICK_NS)
+            std.sys.Clock.sleep(std.time.nanos(part))
+            left -= part
+        }
         n += 1
     }
+}
+
+/// The same for several files at once. Only what did not work is tried again.
+priv fn download_all(
+    settings: RemoteSettings, requests: Vec<nix_fetchers.remote.Request>,
+) -> Vec<nix_fetchers.remote.Reply> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let out = [nix_fetchers.remote.Reply.default() for _ in requests]
+    let open: Vec<u64> = [i for i in 0..requests.len()]
+    let n: u64 = 1
+    while !open.is_empty() {
+        let got = run_curls(settings, requests, open) catch { e => {
+            for i in open { out[i] = not_started(requests[i], e) }
+            return out
+        } }
+        let again: Vec<u64> = []
+        let ms: u64 = 0
+        let first = ""
+        for k in 0..open.len() {
+            let i = open[k]
+            if got[k].is_done() {
+                out[i] = reply_to(requests[i], got[k])
+                continue
+            }
+            let error = attempt_error(requests[i], got[k])
+            if n >= settings.attempts || !can_change(got[k]) {
+                out[i] = give_up(requests[i], got[k], error)
+                continue
+            }
+            if again.is_empty() { first = error }
+            again.push(i)
+            ms = std.num.max(ms, pause(settings, got[k], n, std.sys.Clock.now()))
+        }
+        if !again.is_empty() {
+            let more = if again.len() == 1 { "" } else { " (and ${again.len() - 1} more)" }
+            std.sys.Stdio.eprintln("warning: $first$more; retrying in $ms ms (attempt $n/${settings.attempts})")
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        }
+        open = again
+        n += 1
+    }
+    out
+}
+
+priv fn Attempt.is_done(got: Attempt) -> bool { got.code == 0 && is_good(got.status) }
+
+/// What a good answer means.
+priv fn reply_to(request: nix_fetchers.remote.Request, got: Attempt) -> nix_fetchers.remote.Reply needs { std.sys.Fs } {
+    // GitHub sends the whole file although it knows that it is the same.
+    let same = request.etag != "" && (got.status == 304 || got.etag == request.etag)
+    if same { drop_file(request.file) }
+    let etag = if same && got.etag == "" { request.etag.clone() } else { got.etag.clone() }
+    nix_fetchers.remote.Reply { error: "", missing: false, unchanged: same, etag: etag, immutable_url: got.immutable_url.clone() }
+}
+
+priv fn give_up(
+    request: nix_fetchers.remote.Request, got: Attempt, error: str,
+) -> nix_fetchers.remote.Reply needs { std.sys.Fs } {
+    drop_file(request.file)
+    // Amazon answers with 403 for files that are not there.
+    let missing = match got.status { 0 => got.code == 37, 403 | 404 | 410 => true, _ => false }
+    nix_fetchers.remote.Reply { error: error.clone(), missing: missing, ..nix_fetchers.remote.Reply.default() }
+}
+
+priv fn not_started(request: nix_fetchers.remote.Request, e: std.sys.IoError) -> nix_fetchers.remote.Reply {
+    let why = "executing '${e.path}': ${e.kind.message()}"
+    nix_fetchers.remote.Reply { error: failure(request.url, why), ..nix_fetchers.remote.Reply.default() }
 }
 
 /// Whether the status of an answer means that the file is there. 0 is for what is not HTTP.
@@ -156,21 +225,12 @@ priv fn pause(settings: RemoteSettings, got: Attempt, n: u64, dice: u64) -> u64 
     got.wait + dice % (backoff + 1)
 }
 
-/// Lets curl do its work once. Everything that it has to know goes through a pipe, because other
-/// users of this machine can see the arguments of a program.
+/// Lets curl do its work once.
 priv fn run_curl(
-    settings: RemoteSettings, request: nix_fetchers.remote.Request,
+    settings: RemoteSettings, request: nix_fetchers.remote.Request, go_on: () -> bool from { go_on },
 ) -> Attempt needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let head = "${request.file}.head"
-    let cmd = std.sys.command("curl")
-    // Without `-q`, `~/.curlrc` could change anything.
-    for a in ["-q", "--config", "-"] { std.sys.arg(mut cmd, a) }
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
-    }) catch { e => fail std.sys.IoError { path: "curl", kind: e.kind } }
-    // If curl does not read it, it says why.
-    let _ = try { child.write_all(std.bytes.of_str(curl_config(settings, request, head)))?; true } catch { std.sys.IoError { .. } => false }
-    let done = std.sys.IoChild.close(move child)?
+    let done = start_curl(curl_config(settings, request, head), go_on)?
     let out = Attempt { code: if done.status is .Code { code } { code.to_u64() } else { 2 }, ..Attempt.default() }
     let lines = done.stdout.split("\n")
     if lines.len() < 3 {
@@ -180,14 +240,80 @@ priv fn run_curl(
         drop_file(head)
         return out
     }
-    // Older ones have it in capitals.
-    let scheme = std.text.ascii_lower_str(lines[1])
-    if scheme == "http" || scheme == "https" { out.status = std.text.parse_u64(lines[0]) ?? 0 }
+    read_status(mut out, lines[0], lines[1])
     out.message = nix_util.util.chomp(std.text.join(lines[2..lines.len()].to_vec(), "\n"))
-    let answers = std.sys.Fs.read_regular_bounded(head, 1 << 20) catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
-    read_head(mut out, std.text.from_utf8_lossy(answers), std.sys.Clock.wall().ns / 1_000_000_000)
-    drop_file(head)
+    take_head(mut out, head)
     out
+}
+
+/// The same for the requests with these numbers, all at the same time.
+priv fn run_curls(
+    settings: RemoteSettings, requests: Vec<nix_fetchers.remote.Request>, which: Vec<u64>,
+) -> Vec<Attempt> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // After `next`, all options but these four are back to their defaults.
+    let config = "parallel\nparallel-max = ${if settings.connections == 0 { 300 } else { settings.connections }}\n"
+    let place: std.Map<str, u64> = std.Map.new()
+    for k in 0..which.len() {
+        let r = requests[which[k]]
+        if k > 0 { config.push("next\n") }
+        config.push(curl_config(settings, r, "${r.file}.head"))
+        // The last one counts: this one also says which file it is about.
+        config.push("write-out = \"$k %{exitcode} %{http_code} %{scheme} %{errormsg}\\n\"\n")
+        place.insert("$k", k)
+    }
+    let done = start_curl(config, { => true })?
+    // For something that it does not mention, it did not even start.
+    let out = [Attempt { code: 2, message: nix_util.util.chomp(done.stderr), ..Attempt.default() } for _ in which]
+    for line in done.stdout.split("\n") {
+        let words = std.text.splitn(line, " ", 5)
+        if words.len() < 5 { continue }
+        let k = place.lookup(words[0]) ?? continue
+        let a = Attempt { code: std.text.parse_u64(words[1]) ?? 2, message: words[4].clone(), ..Attempt.default() }
+        read_status(mut a, words[2], words[3])
+        take_head(mut a, "${requests[which[k]].file}.head")
+        out[k] = a
+    }
+    out
+}
+
+/// Runs curl with a configuration. Everything that it has to know goes through a pipe, because other
+/// users of this machine can see the arguments of a program.
+priv fn start_curl(config: str, go_on: () -> bool from { go_on }) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("curl")
+    // Without `-q`, `~/.curlrc` could change anything.
+    for a in ["-q", "--config", "-"] { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+    }) catch { e => fail std.sys.IoError { path: "curl", kind: e.kind } }
+    // If curl does not read it, it says why.
+    let _ = try { child.write_all(std.bytes.of_str(config))?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    while is_busy(mut child) {
+        if go_on() { continue }
+        std.sys.IoChild.abort(move child)
+        fail std.sys.IoError { path: "curl", kind: .TimedOut }
+    }
+    std.sys.IoChild.close(move child)?
+}
+
+/// Waits a moment for a program, and says whether it still works.
+priv fn is_busy(mut child: std.sys.IoChild) -> bool {
+    let end = child.wait_within(TICK_NS) catch { std.sys.IoError { .. } => return false }
+    end is .None
+}
+
+/// The status of an answer, which only HTTP has.
+priv fn read_status(mut a: Attempt, status: str, scheme: str) {
+    // Older ones have it in capitals.
+    let s = std.text.ascii_lower_str(scheme)
+    if s == "http" || s == "https" { a.status = std.text.parse_u64(status) ?? 0 }
+}
+
+/// Reads what the server said about the file, and deletes the file with it.
+priv fn take_head(mut a: Attempt, file: str) needs { std.sys.Fs, std.sys.Clock } {
+    let answers = std.sys.Fs.read_regular_bounded(file, 1 << 20) catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    read_head(mut a, std.text.from_utf8_lossy(answers), std.sys.Clock.wall().ns / 1_000_000_000)
+    drop_file(file)
 }
 
 /// A value in a configuration file of curl.

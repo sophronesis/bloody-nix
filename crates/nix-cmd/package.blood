@@ -1,0 +1,9 @@
+Package {
+    name: "nix_cmd"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "nix_util", source: .Path { path: "../nix-util" }, caps: [.Fs, .Env, .Stdio] }
+        Dep { name: "nix_expr", source: .Path { path: "../nix-expr" }, caps: [.Fs, .Env] }
+        Dep { name: "nix_fetchers", source: .Path { path: "../nix-fetchers" }, caps: [.Fs, .Env] }
+    ]
+}

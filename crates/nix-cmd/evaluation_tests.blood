@@ -1,0 +1,90 @@
+namespace nix_cmd
+
+priv bundle Machine = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock }
+
+/// Evaluates what a command line asks for. The values come as JSON, one after the other, or as an error.
+priv fn values(args: Vec<str>) -> str needs { Machine } fails { BadArgs, std.sys.IoError, std.Malformed } {
+    let e = new_evaluation()
+    let settings = new_settings()
+    read_args<BadArgs>(args, mut e, mut settings, { _, mut _more => .No })?
+    e.use_default_file()?
+    e.configure(settings)
+    e.look_around()?
+    let vm = e.new_vm()
+    let out: Vec<u8> = []
+    let error = provide { nix_fetchers.remote.Remote.None } {
+        let done: Result<(), nix_expr.vm.Fail> = try {
+            e.prepare(mut vm)?
+            for (source, text) in e.sources {
+                let root = e.root(mut vm, source, text)?
+                for path in e.attrs {
+                    let v = vm.select(root, path)?
+                    v = vm.auto_call(v)?
+                    if !out.is_empty() { out.push(' ') }
+                    out.push_bytes(vm.json(v, true)?)
+                }
+            }
+            .Ok(())
+        } catch { bad => .Err(bad) }
+        if done.is_err() { vm.error_text() } else { "" }
+    }
+    if error != "" { error } else { std.text.from_utf8_slice(out)? }
+}
+
+test "evaluation: where an expression comes from" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-evaluation-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        std.sys.Fs.write("$dir/default.nix", std.bytes.of_str("{ a = [ 1 { b = 2; } ]; next = import ./next.nix; }"))?
+        std.sys.Fs.write("$dir/next.nix", std.bytes.of_str("{ x ? 3 }: x"))?
+        std.sys.Stdio.Capture.feed_text("{ a = \"stdin\"; }")
+        let cases: [(Vec<str>, str)] = [
+            (["-E", "1 + 1", "[ ]"], "2 []"),
+            ([dir.clone(), "-A", "a.1.b", "-A", "next"], "2 3"),
+            (["--file", "$dir/next.nix", "--arg", "x", "4"], "4"),
+            (["-", "-A", "a"], "\"stdin\""),
+            (["-I", "here=$dir", "<here/next.nix>"], "3"),
+            (["-I", "here=$dir", "-E", "import <here/next.nix> { x = 5; }"], "5"),
+        ]
+        for (args, want) in cases { assert values(args)? == want }
+        assert values(["$dir/none.nix"])?.contains("$dir/none.nix")
+    }
+}
+
+test "evaluation: arguments for a function" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-evaluation-args-")?
+        defer tmp.close_quiet()
+        let file = tmp.join("text")?
+        std.sys.Fs.write(file, std.bytes.of_str("from a file\n"))?
+        std.sys.Stdio.Capture.feed_text("from the input")
+        let f = "{ a, b, c, d, e ? 5 }: [ a b c d e ]"
+        let got = values(["-E", f.clone(), "--arg", "a", "1 + 1", "--argstr", "b", "1 + 1", "--arg-from-file", "c", file, "--arg-from-stdin", "d"])?
+        assert got == "[2,\"1 + 1\",\"from a file\\n\",\"from the input\",5]"
+        assert values(["-E", f, "--argstr", "a", "x"])?.contains("cannot evaluate a function that has an argument without a value ('b')")
+    }
+}
+
+test "evaluation: what it may know" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-evaluation-know-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        std.sys.Fs.write("$dir/one.nix", std.bytes.of_str("1"))?
+        let known = "[ (builtins ? currentTime) (builtins.getEnv \"PATH\" != \"\") (builtins.currentSystem or \"none\") ]"
+        assert values(["-E", known.clone(), "--system", "a-b"])? == "[true,true,\"a-b\"]"
+        assert values(["-E", known, "--pure-eval"])? == "[false,false,\"none\"]"
+        assert values(["-E", "builtins.currentTime > 1700000000"])? == "true"
+
+        // With `--restrict-eval`, only the search path can be read.
+        let read = ["--restrict-eval", "-E", "import $dir/one.nix"]
+        assert values(read.to_vec())?.contains("forbidden in restricted mode")
+        let more = read.to_vec()
+        more.append_move(["-I", dir.clone()].to_vec())
+        assert values(more)? == "1"
+
+        assert values(["-E", "let f = n: if n == 0 then 0 else f (n - 1); in f 50", "--max-call-depth", "20"])?.contains("max-call-depth exceeded")
+        assert values(["-E", "builtins.warn \"w\" 1", "--abort-on-warn"])?.contains("aborting to reveal stack trace of warning")
+    }
+}

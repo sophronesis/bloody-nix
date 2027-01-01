@@ -22,6 +22,8 @@ pub struct Request {
 pub struct Reply {
     /// Why there is no file, or nothing.
     pub error: str
+    /// Whether that is only because the server does not have it.
+    pub missing: bool
     /// Whether the version with the entity tag of the request is still the current one. Then there
     /// is no file either.
     pub unchanged: bool
@@ -43,6 +45,10 @@ pub shareable service Remote {
     fn available() -> bool
     /// Downloads a file.
     fn download(request: Request) -> Reply
+    /// Downloads a file as long as `go_on` says yes. It is asked a few times per second.
+    fn download_while(request: Request, go_on: () -> bool) -> Reply
+    /// Downloads several files at the same time. The replies are in the order of the requests.
+    fn download_all(requests: Vec<Request>) -> Vec<Reply>
     /// Runs `git`, for what it does with other machines.
     fn git(args: Vec<str>) -> GitReply
     /// Shows messages at once, because something that takes its time comes next. The result is
@@ -52,12 +58,14 @@ pub shareable service Remote {
 
 priv const REFUSED: str = "this program does not download anything"
 
+priv fn refuse(request: Request) -> Reply { Reply { error: "unable to download '${request.url}': $REFUSED", ..Reply.default() } }
+
 /// Refuses everything.
 pub layer Remote.None: Remote {
     fn available() -> bool { false }
-    fn download(request: Request) -> Reply {
-        Reply { error: "unable to download '${request.url}': $REFUSED", ..Reply.default() }
-    }
+    fn download(request: Request) -> Reply { refuse(request) }
+    fn download_while(request: Request, go_on: () -> bool) -> Reply { refuse(request) }
+    fn download_all(requests: Vec<Request>) -> Vec<Reply> { [refuse(r) for r in requests] }
     fn git(args: Vec<str>) -> GitReply { GitReply { error: REFUSED, output: "" } }
     fn say(text: [u8]) -> bool { false }
 }

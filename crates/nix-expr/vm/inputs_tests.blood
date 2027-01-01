@@ -284,6 +284,8 @@ priv const WEB: str = "http://web.test"
 layer Web(dir: str): nix_fetchers.remote.Remote needs { std.sys.Fs } {
     fn available() -> bool { true }
     fn download(request: nix_fetchers.remote.Request) -> nix_fetchers.remote.Reply { web_file(dir, request) }
+    fn download_while(request: nix_fetchers.remote.Request, go_on: () -> bool) -> nix_fetchers.remote.Reply { web_file(dir, request) }
+    fn download_all(requests: Vec<nix_fetchers.remote.Request>) -> Vec<nix_fetchers.remote.Reply> { [web_file(dir, r) for r in requests] }
     fn git(args: Vec<str>) -> nix_fetchers.remote.GitReply {
         let output = web_git(dir, args) catch { e => {
             return nix_fetchers.remote.GitReply { error: "cannot read '${e.path}'", output: "" }

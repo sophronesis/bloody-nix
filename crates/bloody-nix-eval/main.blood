@@ -54,78 +54,63 @@ priv const USAGE: str = """
                              the same as --name value
     """
 
-/// Nix values nest deeper than the stack of a main thread allows.
-priv const STACK_BYTES: u64 = 1 << 30
-/// As many nested calls as fit in there.
-priv const MAX_CALLS: u64 = 300_000
-
 @derive(Copy)
 priv enum Task { Eval, Parse, Find }
 
 @derive(Copy)
 priv enum Output { Nix, Json, Xml, Raw }
 
-/// `Plain` is an argument that is not an option.
-@derive(Copy)
-priv enum Source { Text, File, Flake, Stdin, Plain }
-
-priv enum Arg {
-    Text { name: str, value: str }
-    Expr { name: str, value: str }
-    File { name: str, path: str }
-    Stdin { name: str }
-}
-
-/// What to do.
+/// What to do with the values.
 struct Job {
     /// Something to print, and nothing else to do.
     answer: str
-    sources: Vec<(Source, str)>
-    stdin: std.bytes.Bytes
-    attrs: Vec<str>
-    /// A function for the value, or nothing.
-    apply: str
-    args: Vec<Arg>
     task: Task
     output: Output
+    /// A function for the value, or nothing.
+    apply: str
     strict: bool
-    /// What the evaluation may depend on: Nix's `pure-eval` and `restrict-eval`.
-    pure: bool
-    restricted: bool
     location: bool
-    show_trace: bool
-    trace_verbose: bool
-    abort_on_warn: bool
-    calls: u64
-    lints: nix_expr.vm.Lints
-    features: Vec<str>
-    /// The search path.
-    include: Vec<str>
-    registries: Vec<str>
-    fetch: nix_expr.vm.FetchSettings
-    remote: RemoteSettings
-    /// The directory for what is fetched, if there can be one.
-    cache: str
-    overrides: Vec<(str, str)>
-    input_overrides: Vec<(str, str)>
-    /// The store directory and the system, if they are not the usual ones.
-    store_dir: str
-    system: str
-    /// The system whose packages a flake is asked for.
-    flake_system: str
-    env: Vec<std.bytes.Bytes>
-    now: i64
 }
 
-priv fn new_job() -> Job {
-    Job {
-        answer: "", sources: [], stdin: std.bytes.Bytes.new(), attrs: [], apply: "", args: [], task: .Eval, output: .Nix, strict: false,
-        pure: false, restricted: false,
-        location: true, show_trace: false, trace_verbose: false, abort_on_warn: false, calls: nix_expr.vm.BIG_STACK.calls,
-        lints: nix_expr.vm.Lints { urls: .Ignore, short_paths: .Ignore, absolute_paths: .Ignore },
-        features: [], include: [], registries: [], fetch: nix_expr.vm.FetchSettings.default(), remote: RemoteSettings.default(), cache: "",
-        overrides: [], input_overrides: [], store_dir: "", system: "", flake_system: "x86_64-linux", env: [], now: 0,
+/// Reads the command line. What other programs with an evaluator have, too, goes to `e`.
+priv fn read_args(
+    list: Vec<str>, mut e: nix_cmd.Evaluation, mut settings: nix_cmd.Settings,
+) -> Job fails { nix_cmd.BadArgs } {
+    let job = Job { answer: "", task: .Eval, output: .Nix, apply: "", strict: false, location: true }
+    let is_eval = false
+    let reads_only = false
+    nix_cmd.read_args<nix_cmd.BadArgs>(list, mut e, mut settings, { arg, mut args => {
+        match arg {
+            "--help" | "-h" => { job.answer = "$USAGE\n"; return .Last }
+            "--version" | "-V" => { job.answer = "$VERSION\n"; return .Last }
+            "--apply" => job.apply = args.take(arg, 1, 1)?
+            "--eval" | "--eval-only" => is_eval = true
+            "--strict" => job.strict = true
+            "--parse" | "--parse-only" => job.task = .Parse
+            "--find-file" => job.task = .Find
+            "--json" => job.output = .Json
+            "--xml" => job.output = .Xml
+            "--raw" => job.output = .Raw
+            "--no-location" => job.location = false
+            "--read-write-mode" => reads_only = true
+            "--add-root" | "--eval-store" => { let _ = args.take(arg, 1, 1)? }
+            // These say how to build.
+            "--indirect" | "--dry-run" | "--repair" => {}
+            _ => return .No
+        }
+        .Yes
+    } })?
+    if reads_only { settings.warn("nothing is written to the store: a path in the result may not exist") }
+    if !job.answer.is_empty() { return job }
+    if !(job.task is .Find) {
+        if list.is_empty() { fail nix_cmd.BadArgs { message: "there is nothing to evaluate" } }
+        e.use_default_file()?
     }
+    if e.has_flake() && !(job.task is .Eval) {
+        fail nix_cmd.BadArgs { message: "'--flake' does not go together with '--parse' and '--find-file'" }
+    }
+    if !is_eval { job.strict = true }
+    job
 }
 
 priv struct Outcome {
@@ -136,27 +121,31 @@ priv struct Outcome {
     status: u8
 }
 
-priv fn evaluate(mut vm: nix_expr.vm.Vm, mut out: Vec<u8>, job: Job, source: Source, text: str) needs { nix_expr.vm.World } fails { nix_expr.vm.Fail } {
+/// Prints what one of the sources stands for.
+priv fn evaluate(
+    mut vm: nix_expr.vm.Vm, mut out: Vec<u8>, job: Job, e: nix_cmd.Evaluation, source: nix_cmd.Source, text: str,
+) needs { nix_expr.vm.World } fails { nix_expr.vm.Fail } {
+    if job.task is .Find {
+        out.push_bytes(vm.look_up(text)?)
+        out.push('\n')
+        return
+    }
     let dir = vm.absolute(".")?
     if job.task is .Parse {
+        if source is .Stdin { vm.text_name = "«stdin»" }
         let shown = match source {
             .Text => vm.unparse(text, dir)?
-            .Stdin => vm.unparse(job.stdin, dir)?
+            .Stdin => vm.unparse(e.stdin, dir)?
             _ => vm.unparse_file(text)?
         }
         out.push_bytes(shown)
         out.push('\n')
         return
     }
-    let root = match source {
-        .Text => vm.eval_text(text, dir)?
-        .Stdin => vm.eval_text(job.stdin, dir)?
-        .Flake => vm.eval_flake(text, job.flake_system)?
-        _ => vm.eval_file(text)?
-    }
-    for path in job.attrs {
+    let root = e.root(mut vm, source, text)?
+    for path in e.attrs {
         let v = vm.select(root, path)?
-        if !job.args.is_empty() { v = vm.auto_call(v)? }
+        if !e.args.is_empty() { v = vm.auto_call(v)? }
         if job.apply != "" {
             let f = vm.eval_text(job.apply, dir)?
             v = vm.call(f, v)?
@@ -186,103 +175,54 @@ priv fn evaluate(mut vm: nix_expr.vm.Vm, mut out: Vec<u8>, job: Job, source: Sou
     }
 }
 
-fn Job.needs_stdin(job: Job) -> bool {
-    for s in job.sources { if s.0 is .Stdin { return true } }
-    for a in job.args { if a is .Stdin { return true } }
-    false
-}
-
-fn Job.has_flake(job: Job) -> bool {
-    for s in job.sources { if s.0 is .Flake { return true } }
-    false
-}
-
-/// Adds an argument for functions that are evaluated.
-priv fn add_arg(mut vm: nix_expr.vm.Vm, arg: Arg, stdin: [u8], dir: str) needs { nix_expr.vm.World } fails { nix_expr.vm.Fail } {
-    match arg {
-        .Text { name, value } => vm.add_string_arg(name, value)
-        .Expr { name, value } => vm.add_arg(name, value, dir)?
-        .File { name, path } => {
-            let text = vm.read_text(path)?
-            vm.add_string_arg(name, text)
-        }
-        .Stdin { name } => vm.add_string_arg(name, stdin)
-    }
-}
-
 /// Does what the job says, with everything that this program can use.
-priv fn run(move job: Job) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let remote = std.mem.take(mut job.remote)
-    provide { Programs(move remote) } { work(move job) }
+priv fn run(move todo: (Job, nix_cmd.Evaluation)) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let (job, e) = move todo
+    let remote = std.mem.take(mut e.remote)
+    provide { nix_cmd.Programs(move remote) } { work(job, move e) }
 }
 
-priv fn work(move job: Job) -> Outcome needs { nix_expr.vm.World } {
-    let vm = nix_expr.vm.new_with(nix_expr.vm.Setup { pure: job.pure, features: job.features.clone() })
-    vm.limits = nix_expr.vm.BIG_STACK
-    vm.limits.calls = job.calls
-    vm.lints = job.lints
-    vm.files_allowed = true
-    vm.show_trace = job.show_trace
-    vm.trace_verbose = job.trace_verbose
-    vm.abort_on_warn = job.abort_on_warn
-    vm.registries = std.mem.take(mut job.registries)
-    vm.fetch = std.mem.take(mut job.fetch)
-    vm.cache.dir = job.cache.clone()
-    vm.set_env(std.mem.take(mut job.env))
-    vm.set_time(job.now)
-    vm.set_search_path(job.include)
-    if !job.store_dir.is_empty() { vm.set_store_dir(job.store_dir) }
-    if !job.system.is_empty() { vm.set_system(job.system) }
+priv fn work(job: Job, move e: nix_cmd.Evaluation) -> Outcome needs { nix_expr.vm.World } {
+    let vm = e.new_vm()
     let out: Vec<u8> = []
     let done: Result<(), nix_expr.vm.Fail> = try {
-        let dir = vm.absolute(".")?
-        for (from, to) in job.overrides { vm.override_flake(from, to)? }
-        for (path, to) in job.input_overrides { vm.override_input(path, to)? }
-        if job.restricted { vm.restrict(job.include)? }
-        for a in job.args { add_arg(mut vm, a, job.stdin, dir)? }
-        for s in job.sources {
-            if job.task is .Find {
-                out.push_bytes(vm.look_up(s.1)?)
-                out.push('\n')
-                continue
-            }
-            if s.0 is .Stdin { vm.text_name = "«stdin»" }
-            evaluate(mut vm, mut out, job, s.0, s.1)?
-        }
+        e.prepare(mut vm)?
+        for s in e.sources { evaluate(mut vm, mut out, job, e, s.0, s.1)? }
         .Ok(())
-    } catch { e => .Err(e) }
+    } catch { bad => .Err(bad) }
     let error = if done.is_err() { vm.error_text() } else { "" }
     let status: u8 = if vm.error.status == 0 { 1 } else { vm.error.status.to_u8() }
     Outcome { out: out, log: std.mem.take(mut vm.log), error: error, status: status }
 }
 
 fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
-    let args = std.os.args()
-    let job = new_job()
-    let settings = new_settings()
-    let ready: Result<(), BadArgs> = try {
+    let e = nix_cmd.new_evaluation()
+    let settings = nix_cmd.new_settings()
+    let ready: Result<Job, nix_cmd.BadArgs> = try {
         settings.load()?
-        read_args(args, mut job, mut settings)?
-        job.configure(settings)
-        .Ok(())
-    } catch { e => .Err(e) }
-    if !job.answer.is_empty() {
+        let job = read_args(std.os.args(), mut e, mut settings)?
+        e.configure(settings)
+        .Ok(job)
+    } catch { bad => .Err(bad) }
+    if ready is .Ok(job) && !job.answer.is_empty() {
         std.sys.Stdio.write_out(job.answer)?
         return 0
     }
     for w in settings.all_warnings() { std.sys.Stdio.eprintln("warning: $w") }
-    if ready is .Err(e) {
-        std.sys.Stdio.eprintln("error: ${e.message}\nTry 'bloody-nix-eval --help' for more information.")
-        return 1
+    let job = match ready {
+        .Ok(job) => job.clone()
+        .Err(bad) => {
+            std.sys.Stdio.eprintln("error: ${bad.message}\nTry 'bloody-nix-eval --help' for more information.")
+            return 1
+        }
     }
-    job.env = std.os.environ_bytes()
-    job.now = std.sys.Clock.wall().ns / 1_000_000_000
-    if job.needs_stdin() { job.stdin = std.sys.Stdio.read_all_bytes(1 << 30)? }
+    e.look_around()?
 
     let done = provide { std.sys.Threads.Live } {
-        match std.sys.Thread.spawn(move job, std.sys.Thread.Options { stack_bytes: .Some(STACK_BYTES) }, run) {
+        let options = std.sys.Thread.Options { stack_bytes: .Some(nix_cmd.STACK_BYTES) }
+        match std.sys.Thread.spawn((move job, move e), options, run) {
             .Ok(t) => std.sys.Thread.join(move t)
-            .Err(e) => Outcome { out: [], log: [], error: "error: cannot start a thread: ${e.error}", status: 1 }
+            .Err(bad) => Outcome { out: [], log: [], error: "error: cannot start a thread: ${bad.error}", status: 1 }
         }
     }
     std.sys.Stdio.write_err_bytes(done.log)?

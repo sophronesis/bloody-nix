@@ -1,4 +1,4 @@
-namespace bloody_nix_eval
+namespace nix_cmd
 
 /// A request for the tests.
 priv fn asking(url: str) -> nix_fetchers.remote.Request {
@@ -146,7 +146,7 @@ test "downloads: programs that cannot be started, or do nothing" {
     provide { std.sys.SystemFs, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Clock.Test } {
         let request = asking("https://user:secret@a.b/c")
         request.notice = "downloading 'https://a.b/c'"
-        let reply = download(RemoteSettings.default(), request)
+        let reply = download(RemoteSettings.default(), request, { => true })
         assert reply.error == "unable to download 'https://a.b/c': executing 'curl': Permission denied"
         assert !reply.unchanged && reply.etag == "" && reply.immutable_url == ""
         assert std.sys.Stdio.Capture.stderr_text()? == "downloading 'https://a.b/c'\n"

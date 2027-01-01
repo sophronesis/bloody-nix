@@ -1,0 +1,293 @@
+namespace nix_cmd
+
+// What all programs with an evaluator have in common: the options that say what to evaluate and
+// what the evaluation may know, as `nix-instantiate` and `nix-build` have them.
+
+/// Nix values nest deeper than the stack of a main thread allows.
+pub const STACK_BYTES: u64 = 1 << 30
+/// As many nested calls as fit in there.
+priv const MAX_CALLS: u64 = 300_000
+
+/// `Plain` is an argument that is not an option.
+@derive(Copy)
+pub enum Source { Text, File, Flake, Stdin, Plain }
+
+/// An argument for functions that are evaluated.
+pub enum Arg {
+    Text { name: str, value: str }
+    Expr { name: str, value: str }
+    File { name: str, path: str }
+    Stdin { name: str }
+}
+
+/// What to evaluate, and how.
+pub struct Evaluation {
+    sources: Vec<(Source, str)>
+    /// Whether the arguments are expressions instead of paths.
+    is_text: bool
+    stdin: std.bytes.Bytes
+    attrs: Vec<str>
+    args: Vec<Arg>
+    /// What the evaluation may depend on: Nix's `pure-eval` and `restrict-eval`.
+    pure: bool
+    restricted: bool
+    show_trace: bool
+    trace_verbose: bool
+    abort_on_warn: bool
+    calls: u64
+    lints: nix_expr.vm.Lints
+    features: Vec<str>
+    /// The search path.
+    include: Vec<str>
+    registries: Vec<str>
+    fetch: nix_expr.vm.FetchSettings
+    remote: RemoteSettings
+    /// The directory for what is fetched, if there can be one.
+    cache: str
+    overrides: Vec<(str, str)>
+    input_overrides: Vec<(str, str)>
+    /// The store directory and the system, if they are not the usual ones.
+    store_dir: str
+    system: str
+    /// The system whose packages a flake is asked for.
+    flake_system: str
+    env: Vec<std.bytes.Bytes>
+    now: i64
+}
+
+pub fn new_evaluation() -> Evaluation {
+    Evaluation {
+        sources: [], is_text: false, stdin: std.bytes.Bytes.new(), attrs: [], args: [], pure: false, restricted: false,
+        show_trace: false, trace_verbose: false, abort_on_warn: false, calls: nix_expr.vm.BIG_STACK.calls,
+        lints: nix_expr.vm.Lints { urls: .Ignore, short_paths: .Ignore, absolute_paths: .Ignore },
+        features: [], include: [], registries: [], fetch: nix_expr.vm.FetchSettings.default(), remote: RemoteSettings.default(), cache: "",
+        overrides: [], input_overrides: [], store_dir: "", system: "", flake_system: "x86_64-linux", env: [], now: 0,
+    }
+}
+
+pub fn Evaluation.needs_stdin(e: Evaluation) -> bool {
+    for s in e.sources { if s.0 is .Stdin { return true } }
+    for a in e.args { if a is .Stdin { return true } }
+    false
+}
+
+pub fn Evaluation.has_flake(e: Evaluation) -> bool {
+    for s in e.sources { if s.0 is .Flake { return true } }
+    false
+}
+
+/// What is evaluated if the command line does not say it.
+pub fn Evaluation.use_default_file(mut e: Evaluation) fails { BadArgs } {
+    if !e.sources.is_empty() { return }
+    if e.is_text { fail BadArgs { message: "there is nothing to evaluate" } }
+    e.sources.push((.File, "./default.nix"))
+}
+
+// ---- the command line ----
+
+/// The arguments that are still to come.
+pub struct Args { priv list: Vec<str>, priv at: u64 }
+
+/// The next argument, the one number `n` of `of` that belong to `flag`.
+pub fn Args.take(mut a: Args, flag: str, n: u64, of: u64) -> str fails { BadArgs } {
+    if a.at == a.list.len() {
+        fail BadArgs {
+            message: if flag == "-A" || flag == "--attr" || flag == "--add-root" || flag == "-o" || flag == "--out-link" {
+                "'$flag' requires an argument"
+            } else {
+                "flag '$flag' requires $of argument(s), but only ${n - 1} were given"
+            }
+        }
+    }
+    a.at += 1
+    a.list[a.at - 1].clone()
+}
+
+/// Whether a program knows an option that others do not have. After `Last`, nothing else matters.
+@derive(Copy)
+pub enum Known { No, Yes, Last }
+
+/// Reads the command line. Options for settings go to `settings`, those that only one program has
+/// to `own`, all others to `e`.
+pub fn read_args<E>(
+    list: Vec<str>, mut e: Evaluation, mut settings: Settings, own: (str, mut Args) -> Known fails E,
+) fails { BadArgs, E } {
+    let args = Args { list: list.clone(), at: 0 }
+    let purity = settings.take("pure-eval")
+    let only_plain = false
+    let reads_stdin = false
+    let last = ""
+    while args.at < args.list.len() {
+        let arg = args.take("", 1, 1)?
+        if !only_plain {
+            // `-vj3` stands for `-v -j 3`.
+            let parts = nix_util.args.expand_compound_flags([arg.clone()])
+            if parts.len() > 1 {
+                parts.append_move(args.list[args.at..args.list.len()].to_vec())
+                arg = parts[0].clone()
+                args = Args { list: parts, at: 1 }
+            }
+        }
+        let before = last
+        last = arg.clone()
+        if only_plain {
+            e.sources.push((.Plain, arg))
+            continue
+        }
+        match own(arg, mut args)? {
+            .Yes => { continue }
+            .Last => { return }
+            .No => {}
+        }
+        match arg {
+            "--" => only_plain = true
+            "-" => reads_stdin = true
+            "--expr" | "-E" => e.is_text = true
+            "--file" | "-f" => e.sources.push((.File, args.take(arg, 1, 1)?))
+            "--flake" => e.sources.push((.Flake, args.take(arg, 1, 1)?))
+            "--attr" | "-A" => e.attrs.push(args.take(arg, 1, 1)?)
+            "--include" | "-I" => e.include.push(args.take(arg, 1, 1)?)
+            "--arg" => e.args.push(.Expr { name: args.take(arg, 1, 2)?, value: args.take(arg, 2, 2)? })
+            "--argstr" => e.args.push(.Text { name: args.take(arg, 1, 2)?, value: args.take(arg, 2, 2)? })
+            "--arg-from-file" => e.args.push(.File { name: args.take(arg, 1, 2)?, path: args.take(arg, 2, 2)? })
+            "--arg-from-stdin" => e.args.push(.Stdin { name: args.take(arg, 1, 1)? })
+            "--override-flake" => e.overrides.push((args.take(arg, 1, 2)?, args.take(arg, 2, 2)?))
+            "--override-input" => e.input_overrides.push((args.take(arg, 1, 2)?, args.take(arg, 2, 2)?))
+            "--impure" => settings.set("pure-eval", "false")?
+            "--relaxed-sandbox" => settings.set("sandbox", "relaxed")?
+            "--option" => {
+                let name = args.take(arg, 1, 2)?
+                let value = args.take(arg, 2, 2)?
+                settings.set(name, value) catch { bad => settings.warnings.push(bad.message) }
+            }
+            "-j" => settings.set("max-jobs", args.take(arg, 1, 1)?)?
+            "-K" => settings.set("keep-failed", "true")?
+            "-k" => settings.set("keep-going", "true")?
+            "--log-format" => {
+                if args.take(arg, 1, 1)? == "internal-json" { settings.warn("ignoring '--log-format internal-json', which is not supported") }
+            }
+            // What to print, and what a program does that writes nothing. A lock file is never written.
+            "--no-build-output" | "-Q" | "--verbose" | "-v" | "--quiet" | "--debug" | "--no-gc-warning" | "--readonly-mode"
+            | "--no-write-lock-file" => {}
+            _ => {
+                if !arg.starts_with("-") || before == "--expr" || before == "-E" {
+                    e.sources.push((.Plain, arg))
+                } else if !set_with(mut settings, mut args, arg)? {
+                    fail BadArgs { message: "unrecognised flag '$arg'" }
+                }
+            }
+        }
+    }
+    for i in 0..e.sources.len() {
+        if e.sources[i].0 is .Plain { e.sources[i].0 = if e.is_text { .Text } else { .File } }
+        if e.sources[i].0 is .File && e.sources[i].1.is_empty() { e.sources[i].1 = "." }
+    }
+    if reads_stdin {
+        let rest = std.mem.replace(mut e.sources, [(.Stdin, "")])
+        e.sources.append_move(move rest)
+    }
+    if settings.get("pure-eval") is .None {
+        // As with `nix eval`, no configuration can make the evaluation of a flake impure.
+        settings.set("pure-eval", if e.has_flake() { "true" } else { purity ?? "false" })?
+    }
+    if e.has_flake() && !e.args.is_empty() { fail BadArgs { message: "'--arg' and '--argstr' are incompatible with flakes" } }
+    if e.attrs.is_empty() { e.attrs.push("") }
+}
+
+/// Handles `--name`, `--no-name`, `--name value` and `--extra-name value` for a setting.
+priv fn set_with(mut settings: Settings, mut args: Args, arg: str) -> bool fails { BadArgs } {
+    if !arg.starts_with("--") { return false }
+    let name = arg[2..arg.len()].clone()
+    if settings.config.get(name) is .Some(v) {
+        settings.set(name, if v is .Bool { "true" } else { args.take(arg, 1, 1)? })?
+        return true
+    }
+    if name.starts_with("no-") {
+        let base = name[3..name.len()].clone()
+        if settings.config.get(base) is .Some(.Bool { .. }) {
+            settings.set(base, "false")?
+            return true
+        }
+    }
+    if name.starts_with("extra-") {
+        if settings.config.get(name[6..name.len()].clone()) is .Some(v) {
+            if v.is_appendable() {
+                settings.set(name, args.take(arg, 1, 1)?)?
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---- what the settings mean for the evaluation ----
+
+fn lint_level(s: str) -> Option<nix_expr.vm.Lint> {
+    match s {
+        "ignore" => .Some(.Ignore)
+        "warn" => .Some(.Warn)
+        "fatal" => .Some(.Fatal)
+        _ => .None
+    }
+}
+
+/// Passes on what the evaluator needs to know.
+pub fn Evaluation.configure(mut e: Evaluation, settings: Settings) needs { std.sys.Fs, std.sys.Env } {
+    e.pure = settings.is_on("pure-eval")
+    e.restricted = settings.is_on("restrict-eval")
+    e.show_trace = settings.is_on("show-trace")
+    e.trace_verbose = settings.is_on("trace-verbose")
+    e.abort_on_warn = settings.is_on("abort-on-warn")
+    if settings.get("max-call-depth") is .Some(n) {
+        // As many nested calls as the stack has room for.
+        e.calls = std.num.min(std.text.parse_u64(n) ?? 0, MAX_CALLS)
+    }
+    if settings.is_on("warn-short-path-literals") { e.lints.short_paths = .Warn }
+    if settings.get("lint-short-path-literals") is .Some(s) { e.lints.short_paths = lint_level(s) ?? .Ignore }
+    if settings.get("lint-absolute-path-literals") is .Some(s) { e.lints.absolute_paths = lint_level(s) ?? .Ignore }
+    if settings.get("lint-url-literals") is .Some(s) { e.lints.urls = lint_level(s) ?? .Ignore }
+    e.features = nix_util.strings.tokenize_ws(settings.get("experimental-features") ?? "")
+    if settings.get("system") is .Some(s) { e.flake_system = s }
+    e.system = settings.get("eval-system") ?? ""
+    if e.system.is_empty() { e.system = settings.get("system") ?? "" }
+
+    let env = nix_util.environment_variables.get_env_non_empty("NIX_STORE_DIR")
+    e.store_dir = env ?? (nix_util.environment_variables.get_env_non_empty("NIX_STORE") ?? "")
+
+    e.include.append_move(nix_util.strings.tokenize_ws(settings.get("nix-path") ?? ""))
+    if !e.restricted { e.include.append_move(default_search_path(settings.is_on("use-xdg-base-directories"))) }
+
+    let mine: Result<str, nix_util.users.UsersError> = try { .Ok(nix_util.users.get_config_dir()?) } catch { bad => .Err(bad) }
+    if mine is .Ok(dir) { e.registries.push("$dir/registry.json") }
+    e.registries.push("${conf_dir()}/registry.json")
+    e.fetch.registry = settings.get("flake-registry") ?? nix_expr.vm.NIX_REGISTRY
+    e.fetch.allow_dirty = settings.is_not_off("allow-dirty")
+    e.fetch.warn_dirty = settings.is_not_off("warn-dirty")
+    e.fetch.trust_forges = settings.is_not_off("trust-tarballs-from-git-forges")
+    e.fetch.allowed_uris = nix_util.strings.tokenize_ws(settings.get("allowed-uris") ?? "")
+    e.fetch.use_registries = settings.is_not_off("use-registries")
+    e.fetch.accept_config = settings.is_on("accept-flake-config")
+    e.fetch.ttl = settings.number("tarball-ttl", e.fetch.ttl)
+    for word in nix_util.strings.tokenize_ws(settings.get("access-tokens") ?? "") {
+        let cut = std.bytes.find_byte(word, 0, word.len(), '=')
+        if cut < word.len() { e.fetch.tokens.insert(word[0..cut].clone(), word[cut + 1..word.len()].clone()) }
+    }
+    e.remote = settings.remote()
+    // Not the cache of Nix, which has other files in it.
+    let cache: Result<str, nix_util.users.UsersError> = try { .Ok(nix_util.users.xdg_cache_home()?) } catch { bad => .Err(bad) }
+    if cache is .Ok(dir) { e.cache = "$dir/bloody-nix" }
+}
+
+/// The channels, which come last in the search path if there are any.
+priv fn default_search_path(xdg: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    let mine: Result<str, nix_util.users.UsersError> = try {
+        .Ok(if xdg { "${nix_util.users.get_state_dir()?}/defexpr/channels" } else { "${nix_util.users.get_home()?}/.nix-defexpr/channels" })
+    } catch { e => .Err(e) }
+    let state = nix_util.environment_variables.get_env_non_empty("NIX_STATE_DIR") ?? "/nix/var/nix"
+    let root = "$state/profiles/per-user/root/channels"
+    if mine is .Ok(dir) && leads_somewhere(dir) { out.push(dir.clone()) }
+    if leads_somewhere("$root/nixpkgs") { out.push("nixpkgs=$root/nixpkgs") }
+    if leads_somewhere(root) { out.push(root) }
+    out
+}

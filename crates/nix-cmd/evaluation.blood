@@ -1,0 +1,67 @@
+namespace nix_cmd
+
+// The evaluation that the options ask for.
+
+/// Takes in what the evaluation finds outside of itself: the environment, the time, and the
+/// standard input if something reads it.
+pub fn Evaluation.look_around(mut e: Evaluation) needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    e.env = std.os.environ_bytes()
+    e.now = std.sys.Clock.wall().ns / 1_000_000_000
+    if e.needs_stdin() { e.stdin = std.sys.Stdio.read_all_bytes(1 << 30)? }
+}
+
+/// An evaluator with these settings. `prepare` has to be called before it evaluates something.
+pub fn Evaluation.new_vm(mut e: Evaluation) -> nix_expr.vm.Vm {
+    let vm = nix_expr.vm.new_with(nix_expr.vm.Setup { pure: e.pure, features: e.features.clone() })
+    vm.limits = nix_expr.vm.BIG_STACK
+    vm.limits.calls = e.calls
+    vm.lints = e.lints
+    vm.files_allowed = true
+    vm.show_trace = e.show_trace
+    vm.trace_verbose = e.trace_verbose
+    vm.abort_on_warn = e.abort_on_warn
+    vm.registries = std.mem.take(mut e.registries)
+    vm.fetch = std.mem.take(mut e.fetch)
+    vm.cache.dir = e.cache.clone()
+    vm.set_env(std.mem.take(mut e.env))
+    vm.set_time(e.now)
+    vm.set_search_path(e.include)
+    if !e.store_dir.is_empty() { vm.set_store_dir(e.store_dir) }
+    if !e.system.is_empty() { vm.set_system(e.system) }
+    vm
+}
+
+/// The part of the preparation that can go wrong: flakes, the search path and the arguments.
+pub fn Evaluation.prepare(e: Evaluation, mut vm: nix_expr.vm.Vm) needs { nix_expr.vm.World } fails { nix_expr.vm.Fail } {
+    let dir = vm.absolute(".")?
+    for (from, to) in e.overrides { vm.override_flake(from, to)? }
+    for (path, to) in e.input_overrides { vm.override_input(path, to)? }
+    if e.restricted { vm.restrict(e.include)? }
+    for a in e.args {
+        match a {
+            .Text { name, value } => vm.add_string_arg(name, value)
+            .Expr { name, value } => vm.add_arg(name, value, dir)?
+            .File { name, path } => {
+                let text = vm.read_text(path)?
+                vm.add_string_arg(name, text)
+            }
+            .Stdin { name } => vm.add_string_arg(name, e.stdin)
+        }
+    }
+}
+
+/// Evaluates one of the sources, and gives its value.
+pub fn Evaluation.root(
+    e: Evaluation, mut vm: nix_expr.vm.Vm, source: Source, text: str,
+) -> u64 needs { nix_expr.vm.World } fails { nix_expr.vm.Fail } {
+    let dir = vm.absolute(".")?
+    match source {
+        .Text => vm.eval_text(text, dir)?
+        .Stdin => {
+            vm.text_name = "«stdin»"
+            vm.eval_text(e.stdin, dir)?
+        }
+        .Flake => vm.eval_flake(text, e.flake_system)?
+        .File | .Plain => vm.eval_file(text)?
+    }
+}

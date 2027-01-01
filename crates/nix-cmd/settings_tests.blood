@@ -1,0 +1,133 @@
+namespace nix_cmd
+
+test "settings: how big numbers can be" {
+    let cases: [(str, str, bool)] = [
+        ("cores", "0", true), ("cores", "4294967295", true), ("cores", "4294967296", false), ("cores", "4G", false), ("cores", "-1", false),
+        ("connect-timeout", "4294967296", true), ("connect-timeout", "-1", false), ("max-free", "9223372036854775807", true),
+        ("timeout", "-1", true), ("max-silent-time", "-5", true), ("gc-reserved-space", "-1", true), ("tarball-ttl", "-1", false),
+        ("tarball-ttl", "4294967295", true), ("max-jobs", "auto", true), ("system", "-1", true),
+    ]
+    for (name, value, good) in cases {
+        let found: Option<str> = try { (asked(["--$name", value.clone()])?).1.get(name) } catch { BadArgs { .. } => .None }
+        assert (name.clone(), value.clone(), found.is_some()) == (name.clone(), value.clone(), good)
+    }
+}
+
+/// What is wrong with the settings.
+priv fn refused() -> str needs { std.sys.Fs, std.sys.Env } {
+    let _ = configured(["a"]) catch { e => return e.message }
+    ""
+}
+
+test "settings: files, and what wins" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-settings-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "$dir/home")
+            std.sys.Env.Test.set("NIX_CONF_DIR", "$dir/etc")
+            std.sys.Env.Test.set("NIX_STATE_DIR", "$dir/state")
+            std.sys.Env.Test.unset("NIX_PATH")
+            std.sys.Fs.make_dir_all("$dir/etc/more")?
+            std.sys.Fs.make_dir_all("$dir/home/.config/nix")?
+
+            // Nothing is set: only the channels would be in the search path.
+            let (e, warnings) = configured(["a"])?
+            assert warnings.is_empty()
+            assert e.include.is_empty()
+            assert e.system.is_empty()
+            assert e.registries == ["$dir/home/.config/nix/registry.json", "$dir/etc/registry.json"]
+            assert e.fetch.registry == "https://channels.nixos.org/flake-registry.json"
+
+            std.sys.Fs.write("$dir/etc/nix.conf", std.bytes.of_str("""
+                # The feature is further down, and counts for the whole file.
+                flake-registry = /r.json
+                include more/first.conf
+                !include missing.conf
+                system = etc  # not user
+                nix-path = a=/b c
+                foo = 1
+                bar = 2
+                foo = 3
+                auto-allocate-uids = true
+                """))?
+            std.sys.Fs.write("$dir/etc/more/first.conf", std.bytes.of_str("include second.conf\nsystem = first\n"))?
+            std.sys.Fs.write("$dir/etc/more/second.conf", std.bytes.of_str("experimental-features = flakes nope\nmax-call-depth = 1k\n"))?
+            let (e, warnings) = configured(["a", "-I", "i"])?
+            assert warnings == [
+                "unknown experimental feature 'nope'",
+                "Ignoring setting 'auto-allocate-uids' because experimental feature 'auto-allocate-uids' is not enabled",
+                "unknown setting 'bar'",
+                "unknown setting 'foo'",
+            ]
+            assert e.system == "etc"
+            assert e.calls == 1024
+            assert e.features == ["flakes", "nope"]
+            assert e.include == ["i", "a=/b", "c"]
+            assert e.fetch.registry == "/r.json"
+
+            std.sys.Fs.write("$dir/home/.config/nix/nix.conf", std.bytes.of_str("system = user\nextra-nix-path = d\n"))?
+            let (e, _) = configured(["a"])?
+            assert e.system == "user"
+            assert e.include == ["a=/b", "c", "d"]
+
+            std.sys.Env.Test.set("NIX_CONFIG", "system = variable")
+            assert (configured(["a"])?).0.system == "variable"
+            assert (configured(["a", "--system", "option"])?).0.system == "option"
+            assert (configured(["a", "--system", "option", "--eval-system", "mine"])?).0.system == "mine"
+
+            // `$NIX_PATH` replaces what the files say.
+            std.sys.Env.Test.set("NIX_PATH", "p=flake:q:https://a.b/c:d")
+            assert (configured(["a", "--extra-nix-path", "e"])?).0.include == ["p=flake:q", "https://a.b/c", "d", "e"]
+
+            // The first of these files wins, and they replace the one in the home directory.
+            std.sys.Env.Test.unset("NIX_CONFIG")
+            std.sys.Fs.write("$dir/one", std.bytes.of_str("system = one"))?
+            std.sys.Fs.write("$dir/two", std.bytes.of_str("system = two\ntrace-verbose = true"))?
+            std.sys.Env.Test.set("NIX_USER_CONF_FILES", "$dir/one:$dir/two:$dir/three")
+            let (e, _) = configured(["a"])?
+            assert e.system == "one"
+            assert e.trace_verbose
+            std.sys.Env.Test.set("NIX_USER_CONF_FILES", "")
+            assert (configured(["a"])?).0.system == "etc"
+
+            std.sys.Env.Test.set("NIX_ABORT_ON_WARN", "yes")
+            assert (configured(["a"])?).0.abort_on_warn
+            std.sys.Env.Test.set("NIX_STORE", "/y")
+            assert (configured(["a"])?).0.store_dir == "/y"
+            std.sys.Env.Test.set("NIX_STORE_DIR", "/x")
+            assert (configured(["a"])?).0.store_dir == "/x"
+        }
+    }
+}
+
+test "settings: bad files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-settings-bad-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        let cases: [(str, str)] = [
+            ("system", "syntax error in configuration line 'system' in \"$dir/nix.conf\""),
+            ("include nope.conf", "file \"$dir/nope.conf\" included from \"$dir/nix.conf\" not found"),
+            ("include nix.conf", "too many nested includes in \"$dir/nix.conf\""),
+            ("cores = 1 2", "setting 'cores' has invalid value '1 2'"),
+            ("show-trace = x", "Boolean setting 'show-trace' has invalid value 'x'"),
+            ("pure-eval = x", "Boolean setting 'pure-eval' has invalid value 'x'"),
+        ]
+        for (text, want) in cases {
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("HOME", "$dir/home")
+                std.sys.Env.Test.set("NIX_CONF_DIR", dir)
+                std.sys.Fs.write("$dir/nix.conf", std.bytes.of_str(text))?
+                assert refused() == want
+            }
+        }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", "$dir/home")
+            std.sys.Env.Test.set("NIX_CONF_DIR", "$dir/nothing")
+            std.sys.Env.Test.set("NIX_CONFIG", "include a.conf")
+            assert refused() == "not an absolute path: \"a.conf\""
+        }
+    }
+}

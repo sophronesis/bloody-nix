@@ -1,0 +1,58 @@
+namespace bloody_nix_eval
+
+/// What a command line asks for.
+priv fn asked(args: Vec<str>) -> (Job, nix_cmd.Evaluation) fails { nix_cmd.BadArgs } {
+    let e = nix_cmd.new_evaluation()
+    let settings = nix_cmd.new_settings()
+    let job = read_args(args, mut e, mut settings)?
+    (job, e)
+}
+
+test "bloody-nix-eval: what to print" {
+    let (job, e) = asked(["--eval", "--json", "--no-location", "--apply", "x: x", "e.nix"])?
+    assert job.task is .Eval
+    assert job.output is .Json
+    assert !job.location
+    assert job.apply == "x: x"
+    assert e.sources.len() == 1 && e.sources[0].1 == "e.nix"
+    // `--eval` alone leaves alone what nothing needs.
+    assert !job.strict
+    assert (asked(["--eval", "--strict", "a"])?).0.strict
+    assert (asked(["a"])?).0.strict
+    assert (asked(["--parse", "a"])?).0.task is .Parse
+    assert (asked(["--find-file", "a"])?).0.task is .Find
+    assert (asked(["--find-file"])?).1.sources.is_empty()
+    assert (asked(["--raw", "a"])?).0.output is .Raw
+    assert (asked(["--help"])?).0.answer.starts_with("usage: ")
+    assert (asked(["--version", "--foo"])?).0.answer == "$VERSION\n"
+}
+
+test "bloody-nix-eval: options before and after an expression" {
+    let cases: [(Vec<str>, str)] = [
+        (["-E", "--strict", "a"], "a"), (["--eval", "--", "-a", "--strict"], "-a --strict"), (["--eval"], "./default.nix"),
+        (["--read-write-mode", "--eval-store", "x", "-K", "a"], "a"),
+    ]
+    for (args, want) in cases {
+        let (_, e) = asked(args)?
+        assert words_of(e) == want
+    }
+}
+
+/// The arguments that are evaluated.
+priv fn words_of(e: nix_cmd.Evaluation) -> str { std.text.join([s.1.clone() for s in e.sources], " ") }
+
+test "bloody-nix-eval: what is wrong with a command line" {
+    let cases: [(Vec<str>, str)] = [
+        ([], "there is nothing to evaluate"),
+        (["-E"], "there is nothing to evaluate"),
+        (["--foo"], "unrecognised flag '--foo'"),
+        (["--apply"], "flag '--apply' requires 1 argument(s), but only 0 were given"),
+        (["--flake", ".", "--parse"], "'--flake' does not go together with '--parse' and '--find-file'"),
+        (["--find-file", "a", "--flake", "."], "'--flake' does not go together with '--parse' and '--find-file'"),
+    ]
+    for (args, want) in cases {
+        let message = ""
+        try { let _ = asked(args)? } catch { bad => { message = bad.message } }
+        assert message == want
+    }
+}
