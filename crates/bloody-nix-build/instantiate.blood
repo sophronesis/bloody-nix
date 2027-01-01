@@ -1,0 +1,131 @@
+namespace bloody_nix_build
+
+// From an expression to derivations in the store: `nix-instantiate`.
+
+/// What the evaluation of the sources gave, or why it did not work.
+struct Instantiated {
+    packages: Vec<nix_expr.vm.Package>
+    /// What the evaluation said, for the standard error.
+    log: Vec<u8>
+    error: str
+    /// What the program ends with because of the error.
+    status: u8
+}
+
+/// Evaluates the sources, and writes the derivations with everything that they need to the store.
+fn instantiate(
+    move e: nix_cmd.Evaluation, places: nix_store_os.local_store.Places, caches: nix_store_os.substitute.CacheSettings,
+) -> Instantiated needs { nix_expr.vm.World, nix_store_os.substitute.Outside } {
+    let vm = e.new_vm()
+    vm.keep_objects()
+    let found: Result<Vec<nix_expr.vm.Package>, nix_expr.vm.Fail> = try {
+        e.prepare(mut vm)?
+        let out: Vec<nix_expr.vm.Package> = []
+        for s in e.sources { if is_derivation(places, s.1) && s.0 is .File { out.push(written(s.1)) } }
+        for s in e.sources { if !(is_derivation(places, s.1) && s.0 is .File) { out.append_move(packages_of(mut vm, e, s.0, s.1)?) } }
+        .Ok(out)
+    } catch { bad => .Err(bad) }
+    let out = Instantiated { packages: [], log: [], error: "", status: 0 }
+    match found {
+        .Ok(packages) => {
+            out.packages = packages.clone()
+            write_all(mut vm, places, caches, [p.drv.clone() for p in packages if !p.outputs.is_empty()]) catch { problem => {
+                out.error = "error: ${problem.message}"
+                out.status = 1
+            } }
+        }
+        .Err(_) => {
+            out.error = vm.error_text()
+            out.status = if vm.error.status == 0 { 1 } else { vm.error.status.to_u8() }
+        }
+    }
+    out.log = std.mem.take(mut vm.log)
+    out
+}
+
+/// Whether an argument is a derivation in the store, and nothing to evaluate.
+priv fn is_derivation(places: nix_store_os.local_store.Places, text: str) -> bool {
+    let path = std.text.splitn(text, "!", 2)[0].clone()
+    path.starts_with("${places.store_dir}/") && path.ends_with(".drv") && !path[places.store_dir.len() + 1..path.len()].contains("/")
+}
+
+/// Such a derivation, and its outputs if the user has said which ones.
+priv fn written(text: str) -> nix_expr.vm.Package {
+    let parts = std.text.splitn(text, "!", 2)
+    nix_expr.vm.Package { drv: parts[0].clone(), outputs: if parts.len() > 1 { [parts[1].clone()] } else { [] } }
+}
+
+/// The derivations that one of the sources stands for.
+priv fn packages_of(
+    mut vm: nix_expr.vm.Vm, e: nix_cmd.Evaluation, source: nix_cmd.Source, text: str,
+) -> Vec<nix_expr.vm.Package> needs { nix_expr.vm.World } fails { nix_expr.vm.Fail } {
+    let root = e.root(mut vm, source, text)?
+    let out: Vec<nix_expr.vm.Package> = []
+    for path in e.attrs {
+        let v = vm.select(root, path)?
+        if source is .Flake { out.push(vm.installed(v)?) } else { out.append_move(vm.packages(v)?) }
+    }
+    out
+}
+
+/// Writes derivations and what they refer to, as far as it is not in the store already.
+priv fn write_all(
+    mut vm: nix_expr.vm.Vm, places: nix_store_os.local_store.Places, caches: nix_store_os.substitute.CacheSettings, drvs: [str],
+) needs { nix_expr.vm.World, nix_store_os.substitute.Outside } fails { nix_store_os.local_store.Problem } {
+    if drvs.is_empty() { return }
+    let store = nix_store_os.local_store.open(places, true)?
+    let done: Result<(), nix_store_os.local_store.Problem> = try {
+        let objects = vm.objects(drvs)
+        fetch_all(mut store, caches, [o.path.clone() for o in objects if o.kind is .Foreign])?
+        let new: Vec<nix_store_os.sqlite_store.Registration> = []
+        for o in objects {
+            if store.is_valid(o.path) { continue }
+            new.push(match o.kind {
+                .Text => store.put_text(o.path, o.text, o.refs, outputs_of(store, o)?)?
+                .Nar | .Flat => {
+                    let nar = vm.nar(o.path) catch { _ => fail nix_store_os.local_store.Problem { message: vm.error_text() } }
+                    store.put_source(o.path, nar, o.kind is .Flat)?
+                }
+                .Foreign => fail nix_store_os.local_store.Problem { message: "path '${o.path}' is not valid" }
+            })
+        }
+        store.register(move new)?
+        .Ok(())
+    } catch { bad => .Err(bad) }
+    store.close()
+    if done is .Err(bad) { fail bad }
+}
+
+/// Fetches store paths that no expression can make, but that somebody has named: `ensurePath`.
+priv fn fetch_all(
+    mut store: nix_store_os.local_store.LocalStore, settings: nix_store_os.substitute.CacheSettings, paths: [str],
+) needs { nix_store_os.substitute.Outside } fails { nix_store_os.local_store.Problem } {
+    let caches = nix_store_os.substitute.new_caches(settings, store.places)
+    loop {
+        let found = caches.closure(store, paths)?
+        if !found.missing.is_empty() {
+            fail nix_store_os.local_store.Problem { message: "path '${found.missing[0]}' does not exist and cannot be created" }
+        }
+        if found.paths.is_empty() { return }
+        caches.fetch(mut store, found.paths)?
+    }
+}
+
+/// The names and paths of a derivation's outputs, as far as the paths are known.
+priv fn outputs_of(
+    store: nix_store_os.local_store.LocalStore, o: nix_expr.vm.StoreObject,
+) -> Vec<(str, str)> fails { nix_store_os.local_store.Problem } {
+    let out: Vec<(str, str)> = []
+    if !o.path.ends_with(".drv") { return out }
+    let name = store.parse(o.path)?.name()
+    let drv = nix_store.derivations.parse(store.cfg, std.text.from_utf8_lossy(o.text), name[0..name.len() - 4].clone()) catch { bad =>
+        fail nix_store_os.local_store.Problem { message: "error parsing derivation '${o.path}': ${bad.message()}" }
+    }
+    for output in drv.outputs {
+        let path = output.output.store_path(store.cfg, drv.name, output.name) catch { bad =>
+            fail nix_store_os.local_store.Problem { message: "error parsing derivation '${o.path}': ${bad.message()}" }
+        }
+        if path is .Some(p) { out.push((output.name.clone(), store.cfg.print_store_path(p))) }
+    }
+    out
+}

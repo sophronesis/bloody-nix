@@ -1,0 +1,80 @@
+namespace nix_expr.vm
+
+// Tests for `vm/objects.blood`.
+
+/// What a program would write for the derivations in `text`, with a file `f` and a directory `d` at `DIR`. Every store path has
+/// to be the one that belongs to the contents.
+priv fn written(dir: str, text: str) -> str needs { World } fails { Fail, nix_store.store_dir_config.StoreDirError, std.sys.IoError } {
+    let vm = new()
+    vm.files_allowed = true
+    vm.keep_objects()
+    let d = "let d = name: args: derivation ({ inherit name; system = \"s\"; builder = \"/b\"; } // args); in "
+    let v = vm.eval_text("$d${text.replace("DIR", dir)}", "/")?
+    let packages = vm.packages(v)?
+    let cfg = nix_store.store_dir_config.default_config()
+    let lines: Vec<str> = []
+    for o in vm.objects([p.drv.clone() for p in packages]) {
+        let path = cfg.parse_store_path(o.path)?
+        let own: nix_store.content_address.ContentAddressWithReferences = match o.kind {
+            .Foreign => {
+                lines.push("${path.name()}: not from here")
+                continue
+            }
+            .Text => .Text { hash: nix_util.hash.hash_bytes(.SHA256, o.text), references: [cfg.parse_store_path(r)? for r in o.refs] }
+            .Nar | .Flat => {
+                let nar = vm.nar(o.path)?
+                let is_flat = o.kind is .Flat
+                let data = if is_flat { std.sys.Fs.read("$dir/f")? } else { nar }
+                let ca = nix_store.content_address.ContentAddress { method: if is_flat { .Flat } else { .NixArchive }, hash: nix_util.hash.hash_bytes(.SHA256, data) }
+                nix_store.content_address.without_refs(ca)
+            }
+        }
+        assert cfg.make_fixed_output_path_from_ca(path.name(), own)? == path
+        let refs = [cfg.parse_store_path(r)?.name() for r in o.refs]
+        let kind = match o.kind { .Text => "text", .Nar => "copy", .Flat => "flat copy", .Foreign => "" }
+        lines.push("${path.name()}: $kind${if refs.is_empty() { "" } else { " refers to ${std.text.join(refs, ", ")}" }}")
+    }
+    std.text.join(lines, "\n")
+}
+
+test "vm objects: what a build needs in the store" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, nix_fetchers.remote.Remote.None } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-vm-objects-")?
+        defer tmp.close_quiet()
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.write("$dir/f", b"text")?
+        std.sys.Fs.create_dir("$dir/d")?
+        std.sys.Fs.write("$dir/d/one", b"1")?
+        std.sys.Fs.write("$dir/d/two", b"2")?
+        assert written(dir, "d \"a\" { }")? == "a.drv: text"
+        // What something refers to comes before it, and only once. References are sorted by their hashes.
+        assert written(dir, "let lib = d \"lib\" { }; in d \"app\" { b = d \"tool\" { inherit lib; }; inherit lib; }")? ==
+            "lib.drv: text\ntool.drv: text refers to lib.drv\napp.drv: text refers to tool.drv, lib.drv"
+        assert written(dir, "d \"a\" { x = builtins.toFile \"t\" \"x\"; }")? == "t: text\na.drv: text refers to t"
+        assert written(dir, "let u = builtins.toFile \"u\" \"y\"; in d \"a\" { x = builtins.toFile \"t\" (\"see \" + u); }")? ==
+            "u: text\nt: text refers to u\na.drv: text refers to t"
+        assert written(dir, "d \"a\" { x = DIR/f; }")? == "f: copy\na.drv: text refers to f"
+        assert written(dir, "d \"a\" { x = DIR/d; }")? == "d: copy\na.drv: text refers to d"
+        assert written(dir, "d \"a\" { x = builtins.path { path = DIR/f; recursive = false; name = \"g\"; }; }")? == "g: flat copy\na.drv: text refers to g"
+        // Without the files that a filter does not want.
+        assert written(dir, "d \"a\" { x = builtins.path { path = DIR/d; name = \"e\"; filter = p: t: baseNameOf p == \"one\"; }; }")? ==
+            "e: copy\na.drv: text refers to e"
+        // Two derivations share what they need.
+        assert written(dir, "let lib = d \"lib\" { }; in [ (d \"a\" { inherit lib; }) (d \"b\" { inherit lib; }) lib ]")? ==
+            "lib.drv: text\na.drv: text refers to lib.drv\nb.drv: text refers to lib.drv"
+    }
+}
+
+test "vm objects: nobody pays for them who does not want them" {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
+        let vm = new()
+        let v = vm.eval_text("derivation { name = \"a\"; system = \"s\"; builder = \"/b\"; }", "/")?
+        let drv = vm.packages(v)?[0].drv.clone()
+        assert vm.recipes.is_empty()
+        let all = vm.objects([drv.clone()])
+        assert all.len() == 1 && all[0].kind is .Foreign
+        let got: Result<Vec<u8>, Fail> = try { .Ok(vm.nar(drv)?) } catch { e => .Err(e) }
+        assert got.is_err()
+        assert vm.message() == "path '$drv' is not a copy of something"
+    }
+}

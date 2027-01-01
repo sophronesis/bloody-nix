@@ -67,6 +67,7 @@ priv fn mount(mut vm: Vm, i: u64, at: str) needs { World } {
     vm.trees[i].at = at.clone()
     let hash = vm.trees[i].hash.clone()
     vm.known_hashes.insert(at.clone(), hash)
+    keep_copy(mut vm, bytes_of(at), at, NULL, false)
     let name = at[vm.store_dir.len() + 1..at.len()].clone()
     // What is really in the store cannot change, and links in it are allowed to leave it.
     if vm.mounted.contains(name) || (!vm.pure && !vm.restricted && (std.sys.Fs.exists(at) ?? false)) { return }

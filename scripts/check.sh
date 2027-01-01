@@ -107,6 +107,18 @@ if [[ "$SKIP_CLI" -eq 0 ]]; then
     test "$("$TMP_CLI/bloody-nix-eval" --json --expr 'let x = 2; in { a = x + 3; b = [ 1 ] ++ [ 2 ]; }')" = '{"a":5,"b":[1,2]}'
     ! "$TMP_CLI/bloody-nix-eval" --expr '1 / 0' 2>/dev/null
 
+    blood build bloody_nix_build.main --release -o "$TMP_CLI/bloody-nix-build"
+    "$TMP_CLI/bloody-nix-build" --version >/dev/null
+    "$TMP_CLI/bloody-nix-build" --help >/dev/null
+    local got_drv got_out
+    got_drv="$("$TMP_CLI/bloody-nix-build" --store "$TMP_CLI/store" --instantiate --expr 'derivation { name = "a"; system = "x86_64-linux"; builder = "/b"; }')"
+    test "$got_drv" = "/nix/store/ri71aa1yq5wjrifaq9d8yqr9sb26ql4z-a.drv"
+    test -f "$TMP_CLI/store$got_drv"
+    # A build without a builder and without a network, so that it works on every machine.
+    got_out="$("$TMP_CLI/bloody-nix-build" --store "$TMP_CLI/store" --no-out-link --no-substitute --expr "import <nix/fetchurl.nix> { name = \"abc\"; url = \"file://\${$TMP_CLI/abc.txt}\"; hash = \"$got_s256\"; }")"
+    test "$(cat "$TMP_CLI/store$got_out")" = "abc"
+    ! "$TMP_CLI/bloody-nix-build" --store "$TMP_CLI/store" --expr 1 2>/dev/null
+
     blood build bloody_nix_store.main --release -o "$TMP_CLI/bloody-nix-store"
     "$TMP_CLI/bloody-nix-store" --version >/dev/null
     "$TMP_CLI/bloody-nix-store" --help >/dev/null

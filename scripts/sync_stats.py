@@ -20,6 +20,7 @@ CRATES = [
     ("nix_expr", "crates/nix-expr"),
     ("nix_builder", "crates/nix-builder"),
     ("nix_fetchers", "crates/nix-fetchers"),
+    ("nix_cmd", "crates/nix-cmd"),
 ]
 
 
@@ -188,6 +189,7 @@ def main():
     builtin_n = count_builtins(root)
     eval_pos, total_err, fuzz_t = count_fixtures(root)
     crate_n = len(CRATES)
+    cli_n = len(glob.glob(os.path.join(root, "crates/bloody-nix-*/main.blood")))
     phase6_summary = (
         f"6.1–6.6 `nix_util` (`{mods['nix_util']}`) · "
         f"`nix_util_os` (`{mods['nix_util_os']}`) · "
@@ -195,7 +197,8 @@ def main():
         f"`nix_store_os` (`{mods['nix_store_os']}`) · "
         f"`nix_expr` (`{mods['nix_expr']}`) · "
         f"`nix_builder` (`{mods['nix_builder']}`) · "
-        f"`nix_fetchers` (`{mods['nix_fetchers']}`) · `bloody-nix-eval`"
+        f"`nix_fetchers` (`{mods['nix_fetchers']}`) · "
+        f"`nix_cmd` (`{mods['nix_cmd']}`) · `bloody-nix-eval` · `bloody-nix-build`"
     )
 
     errors = []
@@ -252,7 +255,7 @@ def main():
             (
                 "crate & CLI summary",
                 r"across \d+ crates and \d+ standalone CLIs",
-                f"across {crate_n} crates and 3 standalone CLIs",
+                f"across {crate_n} crates and {cli_n} standalone CLIs",
             ),
         ],
         write,

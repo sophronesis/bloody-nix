@@ -1,0 +1,166 @@
+namespace bloody_nix_build
+
+// `nix-build` with a store of its own. It evaluates as `bloody-nix-eval` does.
+
+pub const VERSION: str = "bloody-nix-build 0.1.0 (Blood 0.0.26)"
+
+priv const USAGE: str = """
+    usage: bloody-nix-build [options] (--expr <expr>.. | --flake <ref>.. | <path>.. | -)
+           bloody-nix-build --version
+
+    Builds packages like nix-build, or fetches them from a binary cache, and prints their store
+    paths. A path can also be a derivation in the store. Without a path it is ./default.nix.
+
+    The store is a directory of its own, not the one of this machine: what is /nix/store/x in the
+    store is in <dir>/nix/store/x. Nix can use it, too:
+
+      nix copy --from 'local?root=<dir>' --no-check-sigs <store path>
+      nix shell --store 'local?root=<dir>' <store path>
+
+      --store <dir>          that directory. The usual one is $$XDG_DATA_HOME/bloody-nix/root
+      -A, --attr <path>      the attribute to build, such as hello
+      -E, --expr             the arguments are expressions instead of paths
+      --flake <ref>          an output of a flake, such as nixpkgs#hello
+      -o, --out-link <name>  the link to the result, which is called result otherwise
+      --no-out-link          make no link
+      --instantiate          write the derivations and print their store paths, and build nothing
+      --dry-run              say what would be built or fetched
+      --check                build something again that is there already, and compare the results
+      -K, --keep-failed      keep the directory of a build that fails
+      -k, --keep-going       go on with everything that does not need what has failed
+      -j, --max-jobs <n>     how many builds happen at the same time. auto stands for the number
+                             of processors
+      --cores <n>            how many processors a build may use. 0 stands for all of them
+      -Q, --no-build-output  do not show what the builders say, only the end of it after a failure
+      --fallback             build what a binary cache should have, but does not deliver
+
+    The options of bloody-nix-eval that say what to evaluate, and every setting of nix.conf, are
+    options, too. Some that matter for builds:
+
+      --substituters <urls>, --trusted-public-keys <keys>, --no-substitute, --no-require-sigs
+      --timeout <seconds>, --max-silent-time <seconds>, --max-build-log-size <bytes>
+      --sandbox-paths <paths>, --system-features <names>, --secret-key-files <files>
+    """
+
+/// What to do with the derivations.
+struct Job {
+    /// Something to print, and nothing else to do.
+    answer: str
+    /// Only write the derivations.
+    instantiate: bool
+    /// Only say what would happen.
+    dry_run: bool
+    /// The links to the results, or nothing for none.
+    out_link: str
+    /// Whether the user sees what the builders say.
+    show_log: bool
+    /// Builds what is there already, to see if the same comes out.
+    check: bool
+}
+
+/// Reads the command line. What other programs with an evaluator have, too, goes to `e`.
+priv fn read_args(
+    list: Vec<str>, mut e: nix_cmd.Evaluation, mut settings: nix_cmd.Settings,
+) -> Job fails { nix_cmd.BadArgs } {
+    let job = Job { answer: "", instantiate: false, dry_run: false, out_link: "result", show_log: true, check: false }
+    nix_cmd.read_args<nix_cmd.BadArgs>(list, mut e, mut settings, { arg, mut args => {
+        match arg {
+            "--help" | "-h" => { job.answer = "$USAGE\n"; return .Last }
+            "--version" | "-V" => { job.answer = "$VERSION\n"; return .Last }
+            "--instantiate" => job.instantiate = true
+            "--dry-run" => job.dry_run = true
+            "--out-link" | "-o" => job.out_link = args.take(arg, 1, 1)?
+            "--no-out-link" | "--no-link" => job.out_link = ""
+            "--no-build-output" | "-Q" => job.show_log = false
+            "--check" | "--rebuild" => job.check = true
+            _ => return .No
+        }
+        .Yes
+    } })?
+    if job.answer.is_empty() { e.use_default_file()? }
+    job
+}
+
+/// Where the store is: what the user has said, or a directory in the user's own data. It is never the store of
+/// this machine.
+priv fn store_address(settings: nix_cmd.Settings) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    let said = settings.get("store") ?? "auto"
+    if said != "auto" && said != "" { return .Some(said) }
+    let data = nix_util.users.xdg_data_home() catch { nix_util.users.UsersError.NoHome | nix_util.users.UsersError.Fs { .. } => return .None }
+    std.sys.Stdio.eprintln("warning: the store is '$data/bloody-nix/root', and not the one of this machine")
+    .Some("$data/bloody-nix/root")
+}
+
+/// Evaluates in a thread with a stack that is big enough for that.
+priv fn run(
+    move todo: (nix_cmd.Evaluation, nix_store_os.local_store.Places, nix_store_os.substitute.CacheSettings),
+) -> Instantiated needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let (e, places, caches) = move todo
+    let remote = std.mem.take(mut e.remote)
+    provide { nix_cmd.Programs(move remote) } { instantiate(move e, places, caches) }
+}
+
+fn main() -> u8 needs {
+    std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys
+} fails { std.sys.IoError } {
+    let args = std.os.args()
+    if !args.is_empty() && args[0] == nix_builder.linux_sandbox.HELPER { return nix_builder.linux_sandbox.step(args[1..args.len()]) }
+    let e = nix_cmd.new_evaluation()
+    let settings = nix_cmd.new_settings()
+    let ready: Result<Job, nix_cmd.BadArgs> = try {
+        settings.load()?
+        let job = read_args(args, mut e, mut settings)?
+        e.configure(settings)
+        .Ok(job)
+    } catch { bad => .Err(bad) }
+    if ready is .Ok(job) && !job.answer.is_empty() {
+        std.sys.Stdio.write_out(job.answer)?
+        return 0
+    }
+    for w in settings.all_warnings() { std.sys.Stdio.eprintln("warning: $w") }
+    let job = match ready {
+        .Ok(job) => job.clone()
+        .Err(bad) => {
+            std.sys.Stdio.eprintln("error: ${bad.message}\nTry 'bloody-nix-build --help' for more information.")
+            return 1
+        }
+    }
+    let address = store_address(settings)
+    if address is .None {
+        std.sys.Stdio.eprintln("error: there is no home directory for a store, use '--store <dir>'")
+        return 1
+    }
+    let places = nix_store_os.local_store.parse_address(address ?? "") catch { bad => {
+        std.sys.Stdio.eprintln("error: ${bad.message}")
+        return 1
+    } }
+    for w in ignored_settings(job, settings) { std.sys.Stdio.eprintln("warning: $w") }
+    e.look_around()?
+    let made = provide { std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let options = std.sys.Thread.Options { stack_bytes: .Some(nix_cmd.STACK_BYTES) }
+        match std.sys.Thread.spawn((move e, places.clone(), cache_settings(settings)), options, run) {
+            .Ok(t) => std.sys.Thread.join(move t)
+            .Err(bad) => Instantiated { packages: [], log: [], error: "error: cannot start a thread: ${bad.error}", status: 1 }
+        }
+    }
+    std.sys.Stdio.write_err_bytes(made.log)?
+    if !made.error.is_empty() {
+        std.sys.Stdio.eprintln(made.error)
+        return made.status
+    }
+    if job.instantiate {
+        for p in made.packages { for o in p.outputs { std.sys.Stdio.write_out("${p.drv}${if o == "out" { "" } else { "!$o" }}\n")? } }
+        return 0
+    }
+    let result = provide { std.tasks.PoolTasks, nix_cmd.Programs(settings.remote()) } { build(job, settings, places, made.packages) }
+    match result {
+        .Ok(done) => {
+            for p in done.paths { std.sys.Stdio.write_out("$p\n")? }
+            done.status
+        }
+        .Err(bad) => {
+            nix_store_os.realise.show_error(bad.message)
+            1
+        }
+    }
+}

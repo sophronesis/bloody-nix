@@ -106,6 +106,9 @@ pub struct Vm {
     /// Store derivations by path.
     priv drv_index: std.Map<u32, u64>
     priv drvs: Vec<Drv>
+    /// How to make what is in the store, if `Vm.keep_objects` asked for it.
+    priv keeps_objects: bool
+    priv recipes: std.Map<u32, Recipe>
     /// Regular expressions by their text.
     priv regex_index: std.Map<u32, u64>
     priv regexes: Vec<Regex>
@@ -304,6 +307,8 @@ pub fn new_with(move setup: Setup) -> Vm {
         real_dirs: std.Map.new(),
         drv_index: std.Map.new(),
         drvs: [],
+        keeps_objects: false,
+        recipes: std.Map.new(),
         regex_index: std.Map.new(),
         regexes: [],
         re_run: ReRun.default(),

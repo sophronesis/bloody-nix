@@ -1,0 +1,254 @@
+namespace nix_expr.vm
+
+// Tests for `vm/packages.blood`. The expected results come from Nix 2.35.6.
+
+test "vm packages: derivations in a value" {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
+        assert wrong_packages([
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in d "a""#,
+                "/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in [ (d "a") (d "b") ]"#,
+                r#"/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv
+/nix/store/4jk6vf5kyrw54cmw6jvaxfyainc1lf70-b.drv"#,
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in [ [ (d "a") ] [ [ (d "b") ] ] ]"#,
+                r#"/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv
+/nix/store/4jk6vf5kyrw54cmw6jvaxfyainc1lf70-b.drv"#,
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in (d "a").dev"#,
+                "/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv!dev",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in (d "a").all"#,
+                r#"/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv
+/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv!dev"#,
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in [ (d "a").dev (d "a").out ]"#,
+                r#"/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv!dev
+/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv"#,
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { b = d "b"; a = d "a"; }"#,
+                r#"/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv
+/nix/store/4jk6vf5kyrw54cmw6jvaxfyainc1lf70-b.drv"#,
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { x = { a = d "a"; }; b = d "b"; }"#,
+                "/nix/store/4jk6vf5kyrw54cmw6jvaxfyainc1lf70-b.drv",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { x = { a = d "a"; recurseForDerivations = true; }; b = d "b"; }"#,
+                r#"/nix/store/4jk6vf5kyrw54cmw6jvaxfyainc1lf70-b.drv
+/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv"#,
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { x = { a = d "a"; recurseForDerivations = false; }; }"#,
+                "",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { _combineChannels = true; x = { a = d "a"; }; }"#,
+                "error: expression does not evaluate to a derivation (or a set or list of those)",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { "a b" = d "a"; "1" = d "a"; "+a" = d "a"; _a = d "c"; }"#,
+                "/nix/store/p1jhf6c0cs286qjcz73vdnqzg26p6wgg-c.drv",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { x = 1; y = "a"; z = [ (d "a") ]; }"#,
+                "",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { }"#,
+                "",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in [ ]"#,
+                "",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in [ { } ]"#,
+                "",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in [ { a = d "a"; } ]"#,
+                "/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { n ? "a" }: d n"#,
+                "/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { n ? "a", ... }: { x = d n; }"#,
+                "/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { x = { n ? "a" }: d n; }"#,
+                "",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in [ ({ n ? "a" }: d n) ]"#,
+                "/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { a = d "a"; } // { __functor = self: { }: d "f"; }"#,
+                "/nix/store/q0dmr4swm9c03d8k2kb242hvng6p0bkc-f.drv",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in let x = d "a"; in [ x x (d "a") ]"#,
+                r#"/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv
+/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv"#,
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in let x = d "a"; in { a = x; b = x; c = { y = x; recurseForDerivations = true; }; }"#,
+                "/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { recurseForDerivations = false; a = d "a"; }"#,
+                "/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv",
+            ),
+        ]) == ""
+    }
+}
+
+test "vm packages: what is not a derivation" {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
+        assert wrong_packages([
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in 1"#,
+                "error: expression does not evaluate to a derivation (or a set or list of those)",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in "a""#,
+                "error: expression does not evaluate to a derivation (or a set or list of those)",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in null"#,
+                "error: expression does not evaluate to a derivation (or a set or list of those)",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in [ 1 ]"#,
+                "error: expression does not evaluate to a derivation (or a set or list of those)",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in [ (d "a") 1 ]"#,
+                "error: expression does not evaluate to a derivation (or a set or list of those)",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in x: x"#,
+                "error: expression does not evaluate to a derivation (or a set or list of those)",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { n }: d n"#,
+                r#"error: cannot evaluate a function that has an argument without a value ('n')
+Nix attempted to evaluate a function as a top level expression; in
+this case it must have its arguments supplied either by default
+values, or passed explicitly with '--arg' or '--argstr'. See
+https://nix.dev/manual/nix/stable/language/syntax.html#functions."#,
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { a = throw "no"; b = d "b"; }"#,
+                "error: no",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { a.recurseForDerivations = true; a.b = throw "no"; }"#,
+                "error: no",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { type = "derivation"; }"#,
+                "error: derivation name missing",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { type = "derivation"; name = "x"; }"#,
+                "error: derivation does not contain a 'drvPath' attribute",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { type = "derivation"; name = 1; }"#,
+                "error: expected a string but found an integer: 1",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { type = "derivation"; name = "x"; drvPath = "/x"; outputName = "out"; }"#,
+                "error: path '/x' is not in the Nix store",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { type = "derivation"; name = "x"; drvPath = (d "a").drvPath; }"#,
+                "error: derivation '/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv' lacks an 'outputName' attribute",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { type = "derivation"; name = "x"; drvPath = (d "a").outPath; outputName = "out"; }"#,
+                "error: store path 'dp02ma17rs8096wr93lwnalvkdx5vxsa-a' is not a valid derivation path",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { type = "derivation"; name = "x"; drvPath = (d "a").drvPath; outputName = 1; }"#,
+                "error: expected a string but found an integer: 1",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { type = "derivation"; name = "x"; drvPath = (d "a").drvPath; outputName = ""; }"#,
+                "error: derivation '/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv' lacks an 'outputName' attribute",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { a.recurseForDerivations = 1; }"#,
+                "error: expected a Boolean but found an integer: 1",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { type = 1; }"#,
+                "",
+            ),
+            (
+                r#"let d = n: derivation { name = n; system = "s"; builder = "/b"; outputs = [ "out" "dev" ]; }; in { type = "x"; a = d "a"; }"#,
+                "/nix/store/9jrjcy8887zb51h24kn2xyc5zwirlknx-a.drv",
+            ),
+        ]) == ""
+    }
+}
+
+/// The first of the pairs of an expression and what `nix-instantiate` prints for it for which something else comes out.
+priv fn wrong_packages(cases: [(str, str)]) -> str needs { World } {
+    for (text, want) in cases {
+        let vm = new()
+        vm.files_allowed = true
+        let found: Result<Vec<Package>, Fail> = try {
+            let v = vm.eval_text(text, "/")?
+            .Ok(vm.packages(v)?)
+        } catch { e => .Err(e) }
+        let got = match found {
+            .Ok(all) => std.text.join([std.text.join([if o == "out" { p.drv.clone() } else { "${p.drv}!$o" } for o in p.outputs], "\n") for p in all], "\n")
+            .Err(_) => "error: ${vm.message()}"
+        }
+        if got != want { return "$text\n  gives $got\n  and not $want" }
+    }
+    ""
+}
+
+/// What `nix build` would build for a value of a flake.
+priv fn installed(text: str) -> str needs { World } {
+    let vm = new()
+    let found: Result<Package, Fail> = try {
+        let v = vm.eval_text("let d = derivation { name = \"a\"; system = \"s\"; builder = \"/b\"; outputs = [ \"out\" \"dev\" \"man\" ]; }; in $text", "/")?
+        .Ok(vm.installed(v)?)
+    } catch { e => .Err(e) }
+    match found {
+        .Ok(p) => std.text.join(p.outputs, " ")
+        .Err(_) => "error: ${vm.message()}"
+    }
+}
+
+test "vm packages: which outputs a flake installs" {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
+        assert installed("d") == "out"
+        assert installed("d // { meta = { }; }") == "out"
+        assert installed("d // { meta.outputsToInstall = [ \"man\" \"dev\" \"man\" ]; }") == "dev man"
+        assert installed("d // { meta.outputsToInstall = [ ]; }") == "out"
+        // Somebody has chosen one: `x.dev` in nixpkgs.
+        assert installed("d.dev // { outputSpecified = true; meta.outputsToInstall = [ \"man\" ]; }") == "dev"
+        assert installed("d.dev // { outputSpecified = false; meta.outputsToInstall = [ \"man\" ]; }") == "out"
+        assert installed("1") == "error: expected flake output to be a derivation but found an integer: 1"
+        assert installed("{ }") == "error: expected flake output to be a derivation but found a set: { }"
+        assert installed("d // { meta.outputsToInstall = [ 1 ]; }") == "error: expected a string but found an integer: 1"
+    }
+}

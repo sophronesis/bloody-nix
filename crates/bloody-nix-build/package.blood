@@ -1,0 +1,14 @@
+Package {
+    name: "bloody_nix_build"
+    version: "0.1.0"
+    entry: "bloody_nix_build.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
+    deps: [
+        Dep { name: "nix_util", source: .Path { path: "../nix-util" }, caps: [.Fs, .Env] },
+        Dep { name: "nix_store", source: .Path { path: "../nix-store" }, caps: [.Fs, .Env] },
+        Dep { name: "nix_builder", source: .Path { path: "../nix-builder" }, caps: [.Fs, .Env, .Process, .Clock, .Stdio], allow_ffi: true },
+        Dep { name: "nix_store_os", source: .Path { path: "../nix-store-os" }, caps: [.Clock, .Fs, .Env, .Process, .Stdio], allow_ffi: true },
+        Dep { name: "nix_expr", source: .Path { path: "../nix-expr" }, caps: [.Fs, .Env] },
+        Dep { name: "nix_cmd", source: .Path { path: "../nix-cmd" }, caps: [.Fs, .Env, .Stdio] }
+    ]
+}

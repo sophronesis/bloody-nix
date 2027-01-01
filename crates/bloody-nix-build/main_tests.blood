@@ -1,0 +1,113 @@
+namespace bloody_nix_build
+
+/// What a command line asks for.
+priv fn asked(args: Vec<str>) -> (Job, nix_cmd.Evaluation, nix_cmd.Settings) fails { nix_cmd.BadArgs } {
+    let e = nix_cmd.new_evaluation()
+    let settings = nix_cmd.new_settings()
+    let job = read_args(args, mut e, mut settings)?
+    (job, e, settings)
+}
+
+test "bloody-nix-build: options" {
+    let (job, e, s) = asked(["-A", "hello", "-o", "here", "-Q", "--check", "-K", "-k", "-j", "4", "--cores", "2", "x.nix"])?
+    assert (job.out_link, job.show_log, job.check) == ("here", false, true)
+    assert !job.instantiate && !job.dry_run
+    assert e.attrs == ["hello"]
+    assert e.sources.len() == 1 && e.sources[0].1 == "x.nix"
+    assert s.is_on("keep-failed") && s.is_on("keep-going")
+    assert (s.number("max-jobs", 1), s.number("cores", 0)) == (4, 2)
+
+    let (job, e, _) = asked([])?
+    assert (job.out_link, job.show_log, job.check, job.answer) == ("result", true, false, "")
+    assert e.sources.len() == 1 && e.sources[0].1 == "./default.nix"
+    assert asked(["--no-out-link"])?.0.out_link == ""
+    assert asked(["--instantiate"])?.0.instantiate
+    assert asked(["--dry-run"])?.0.dry_run
+    assert asked(["--help", "--no-such-option"])?.0.answer.starts_with("usage: bloody-nix-build ")
+    assert asked(["--version"])?.0.answer == "$VERSION\n"
+    let message = ""
+    try { let _ = asked(["-o"])? } catch { bad => { message = bad.message } }
+    assert message == "'-o' requires an argument"
+}
+
+test "bloody-nix-build: derivations as arguments" {
+    let places = nix_store_os.local_store.places_below("/x")
+    let drv = "/nix/store/${"1".repeat(32)}-a.drv"
+    for text in [drv.clone(), "$drv!out"] { assert is_derivation(places, text) }
+    for text in ["a.drv", "/nix/store/x-a", "/nix/store/x/a.drv", "/other/x-a.drv", "$drv/b"] { assert !is_derivation(places, text) }
+    assert written(drv) == nix_expr.vm.Package { drv: drv.clone(), outputs: [] }
+    assert written("$drv!dev") == nix_expr.vm.Package { drv: drv.clone(), outputs: ["dev"] }
+}
+
+test "bloody-nix-build: names of links" {
+    provide { std.sys.SystemFs } {
+        for (n, output, name) in [(1u64, "out", "/a/result"), (1, "dev", "/a/result-dev"), (2, "out", "/a/result-2"), (3, "man", "/a/result-3-man")] {
+            assert link_name("/a/result", n, output)? == name
+        }
+        let here = link_name("x", 1, "out")?
+        assert here.starts_with("/") && here.ends_with("/x")
+    }
+}
+
+/// The warnings about settings, with the empty directory of the system's settings.
+priv fn ignored(args: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { nix_cmd.BadArgs } {
+    let (job, _, s) = asked(args)?
+    ignored_settings(job, s)
+}
+
+test "bloody-nix-build: settings without a meaning here" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-build-")?
+        defer tmp.close_quiet()
+        let dir = tmp.path().clone()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("NIX_CONF_DIR", dir)
+            assert ignored([])? == []
+            assert ignored(["--no-sandbox"])? == ["ignoring 'sandbox = false': all builds happen in a sandbox here"]
+            assert ignored(["--relaxed-sandbox"])? == []
+            assert ignored(["--option", "post-build-hook", "/x", "--option", "build-dir", ""])? == ["ignoring 'post-build-hook', which is not supported"]
+            // Without `--check` there is nothing to compare.
+            let diff: Vec<str> = ["--option", "diff-hook", "/x", "--option", "run-diff-hook", "true"]
+            assert ignored(diff)? == []
+            diff.push("--check")
+            assert ignored(diff)? == ["ignoring 'diff-hook', which is not supported"]
+
+            let others = ["ignoring 'builders': all builds happen on this machine"]
+            assert ignored(["--builders", "ssh://a"])? == others.to_vec()
+            assert ignored(["--builders", ""])? == []
+            assert ignored(["--builders", "@$dir/none"])? == []
+            std.sys.Fs.write("$dir/machines", std.bytes.of_str("\n  # nothing yet\n"))?
+            assert ignored([])? == []
+            std.sys.Fs.write("$dir/machines", std.bytes.of_str("# mine\nssh://b x86_64-linux\n"))?
+            assert ignored([])? == others.to_vec()
+            assert ignored(["--builders", ""])? == []
+        }
+    }
+}
+
+test "bloody-nix-build: where the store is" {
+    provide { std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_DATA_HOME", "/home/me/data")
+            assert store_address(asked(["--store", "/a"])?.2) == .Some("/a")
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            let usual: Vec<Vec<str>> = [[], ["--store", "auto"], ["--store", ""]]
+            for args in usual {
+                std.sys.Stdio.Capture.clear_stderr()
+                assert store_address(asked(args.clone())?.2) == .Some("/home/me/data/bloody-nix/root")
+                assert std.sys.Stdio.Capture.stderr_text()? == "warning: the store is '/home/me/data/bloody-nix/root', and not the one of this machine\n"
+            }
+        }
+    }
+}
+
+test "bloody-nix-build: binary caches" {
+    let caches = cache_settings(asked(["--substituters", "https://a https://b", "--trusted-public-keys", "a:b", "--fallback"])?.2)
+    assert caches.substituters == ["https://a", "https://b"]
+    assert caches.trusted_public_keys == ["a:b"]
+    assert caches.require_sigs && caches.fallback
+    let caches = cache_settings(asked(["--no-substitute", "--no-require-sigs"])?.2)
+    assert caches.substituters == []
+    assert !caches.require_sigs && !caches.fallback
+    assert cache_settings(asked([])?.2).substituters == ["https://cache.nixos.org/"]
+}

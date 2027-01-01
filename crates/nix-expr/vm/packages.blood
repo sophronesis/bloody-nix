@@ -1,0 +1,135 @@
+namespace nix_expr.vm
+
+// Which derivations a value has: for programs like `nix-build`, which build whatever an expression is.
+
+/// An output of a derivation.
+@derive(Eq, Show)
+pub struct Package {
+    /// The store path of the derivation.
+    pub drv: str
+    pub outputs: Vec<str>
+}
+
+/// The derivations in a value: `getDerivations`. Sets are searched if they have `recurseForDerivations`, and
+/// functions are called with `Vm.auto_call`.
+pub fn Vm.packages(mut vm: Vm, v: u64) -> Vec<Package> needs { World } fails { Fail } {
+    let found: Vec<u64> = []
+    find_packages(mut vm, v, mut found)?
+    let out: Vec<Package> = []
+    for set in found { out.push(package_of(mut vm, set)?) }
+    out
+}
+
+priv fn find_packages(mut vm: Vm, v: u64, mut found: Vec<u64>) needs { World } fails { Fail } {
+    let x = vm.auto_call(v)?
+    if is_package(mut vm, x, mut found)? { return }
+    if tag(x) == T_ATTRS {
+        let all = vm.find(x, vm.intern("_combineChannels")) != 0
+        for i in vm.name_order(x) {
+            let sym = vm.key_sym(x, i)
+            if !is_attr_path_name(vm.name(sym)) { continue }
+            let cell = idx(x) + 1 + i
+            find_in_attr(mut vm, cell, all, mut found) catch { e => {
+                let name = vm.name_str(sym)
+                fail vm.while_(e, "while evaluating the attribute '$name'", vm.words[vm.keys(x) + i].to_u32())
+            } }
+        }
+    } else if tag(x) == T_LIST {
+        for i in 0..mid(x) {
+            let e = force(mut vm, idx(x) + i)?
+            if !is_package(mut vm, e, mut found)? { find_packages(mut vm, e, mut found)? }
+        }
+    } else {
+        fail vm.err(.Type, "expression does not evaluate to a derivation (or a set or list of those)", 0)
+    }
+}
+
+priv fn find_in_attr(mut vm: Vm, cell: u64, all: bool, mut found: Vec<u64>) needs { World } fails { Fail } {
+    if all { return find_packages(mut vm, vm.share(cell), mut found)? }
+    let v = force(mut vm, cell)?
+    if is_package(mut vm, v, mut found)? || tag(v) != T_ATTRS { return }
+    let more = vm.find(v, vm.intern("recurseForDerivations"))
+    if more == 0 || !want_bool(mut vm, vm.share(more), 0)? { return }
+    find_packages(mut vm, v, mut found)?
+}
+
+/// Whether a value is a derivation. One that was not there before goes to `found`.
+priv fn is_package(mut vm: Vm, v: u64, mut found: Vec<u64>) -> bool needs { World } fails { Fail } {
+    if !is_derivation(mut vm, v)? { return false }
+    if !found.contains(v) {
+        let name = vm.find(v, vm.s.name)
+        if name == 0 { fail vm.err(.Type, "derivation name missing", 0) }
+        let _ = want_plain_string(mut vm, vm.share(name), 0)?
+        found.push(v)
+    }
+    true
+}
+
+/// `isAttrPathComponent`
+priv fn is_attr_path_name(name: [u8]) -> bool {
+    if name.len() == 0 || !(is_letter(name[0]) || name[0] == '_') { return false }
+    for c in name { if !is_letter(c) && !is_digit(c) && c != '-' && c != '_' && c != '+' { return false } }
+    true
+}
+
+/// A derivation and the output that its set stands for.
+priv fn package_of(mut vm: Vm, set: u64) -> Package needs { World } fails { Fail } {
+    let drv = drv_path_of(mut vm, set)?
+    let cell = vm.find(set, vm.intern("outputName"))
+    let output = if cell == 0 { "" } else {
+        let s = want_plain_string(mut vm, vm.share(cell), 0)?
+        vm.text_str(s)
+    }
+    if output == "" { fail vm.err(.Other, "derivation '$drv' lacks an 'outputName' attribute", 0) }
+    Package { drv: drv, outputs: [output] }
+}
+
+/// The attribute `drvPath` of a derivation: `requireDrvPath`.
+priv fn drv_path_of(mut vm: Vm, set: u64) -> str needs { World } fails { Fail } {
+    let cell = vm.find(set, vm.s.drv_path)
+    if cell == 0 { fail vm.err(.Other, "derivation does not contain a 'drvPath' attribute", 0) }
+    let v = force(mut vm, cell)?
+    let s = coerce(mut vm, v, false, false, 0)?
+    let path = vm.text_str(s)
+    let why = if store_path_problem(vm, path) is .Some(problem) { problem }
+        else if !path.ends_with(".drv") { "store path '${path[vm.store_dir.len() + 1..path.len()]}' is not a valid derivation path" }
+        else { return path }
+    fail vm.while_(vm.err(.Other, why, 0), "while evaluating the 'drvPath' attribute of a derivation", 0)
+}
+
+/// What `nix build` builds for the value of a flake's output: the outputs of a derivation that would be
+/// installed.
+pub fn Vm.installed(mut vm: Vm, v: u64) -> Package needs { World } fails { Fail } {
+    let set = force_word(mut vm, v)?
+    if !is_derivation(mut vm, set)? {
+        let shown = brief(mut vm, set)
+        fail vm.err(.Other, "expected flake output to be a derivation but found ${show_type(vm, set)}: $shown", 0)
+    }
+    let drv = drv_path_of(mut vm, set)?
+    let outputs: Vec<str> = []
+    let chosen = vm.find(set, vm.intern("outputSpecified"))
+    let meta = vm.find(set, vm.intern("meta"))
+    if chosen != 0 {
+        if want_bool(mut vm, vm.share(chosen), 0)? {
+            let cell = vm.find(set, vm.intern("outputName"))
+            if cell != 0 {
+                let s = want_plain_string(mut vm, vm.share(cell), 0)?
+                outputs.push(vm.text_str(s))
+            }
+        }
+    } else if meta != 0 {
+        let m = want_attrs(mut vm, vm.share(meta), 0)?
+        let cell = vm.find(m, vm.intern("outputsToInstall"))
+        if cell != 0 {
+            let l = want_list(mut vm, vm.share(cell), 0)?
+            for i in 0..mid(l) {
+                let s = want_plain_string(mut vm, vm.share(idx(l) + i), 0)?
+                outputs.push(vm.text_str(s))
+            }
+        }
+    }
+    outputs.sort()
+    outputs.dedup()
+    if outputs.is_empty() { outputs.push("out") }
+    Package { drv: drv, outputs: outputs }
+}

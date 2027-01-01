@@ -392,8 +392,10 @@ priv fn finish(mut vm: Vm, move d: Draft, pos: u32) -> u64 needs { World } fails
     }
     let file = d.name.clone()
     file.push_bytes(".drv")
-    let drv_path = store_path(vm, kind, sha256(aterm(vm, d, outs, real)), file)
+    let text = aterm(vm, d, outs, real)
+    let drv_path = store_path(vm, kind, sha256(text), file)
     let sym = vm.intern(drv_path)
+    keep_text(mut vm, sym, move text, refs)
 
     let result: Vec<(u64, u64)> = []
     let elem: Vec<u8> = []

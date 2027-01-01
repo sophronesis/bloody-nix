@@ -1,0 +1,190 @@
+namespace bloody_nix_build
+
+// From derivations in the store to their outputs: `nix-store --realise`.
+
+/// What building came to.
+struct Built {
+    /// The store paths, in the order of the packages.
+    paths: Vec<str>
+    /// What the program ends with.
+    status: u8
+}
+
+/// Which binary caches the settings have.
+fn cache_settings(settings: nix_cmd.Settings) -> nix_store_os.substitute.CacheSettings {
+    nix_store_os.substitute.CacheSettings {
+        substituters: if settings.is_not_off("substitute") { settings.list("substituters") } else { [] },
+        trusted_public_keys: settings.list("trusted-public-keys"),
+        require_sigs: settings.is_not_off("require-sigs"), fallback: settings.is_on("fallback"),
+    }
+}
+
+/// Builds or fetches the packages.
+fn build(
+    job: Job, settings: nix_cmd.Settings, places: nix_store_os.local_store.Places, packages: Vec<nix_expr.vm.Package>,
+) -> Result<Built, nix_store_os.local_store.Problem> needs { nix_store_os.substitute.Outside, nix_store_os.realise.Workshop } {
+    let store = nix_store_os.local_store.open(places, true) catch { bad => return .Err(bad) }
+    let done: Result<Built, nix_store_os.local_store.Problem> = try {
+        .Ok(realise(mut store, job, settings, packages)?)
+    } catch { bad => .Err(bad) }
+    store.close()
+    done
+}
+
+/// What stays the same while this program looks for what is missing.
+priv struct Search {
+    caches: nix_store_os.substitute.Caches
+    derivations: nix_store_os.plan.Derivations
+    how: nix_store_os.plan.PlanSettings
+}
+
+/// Fetches what a binary cache has. The result is what is left to build.
+priv fn Search.fetch(
+    mut s: Search, mut store: nix_store_os.local_store.LocalStore, wishes: [nix_store_os.plan.Wish], dry_run: bool,
+) -> Vec<str> needs { nix_store_os.substitute.Outside } fails { nix_store_os.local_store.Problem } {
+    let plan = nix_store_os.plan.make_plan(store, mut s.caches, mut s.derivations, s.how, wishes)?
+    let _ = try { std.sys.Stdio.write_err_bytes(plan.describe(store.cfg))?; true } catch { std.sys.IoError { .. } => false }
+    if dry_run { return plan.build.clone() }
+    while !plan.fetch.paths.is_empty() {
+        s.caches.fetch(mut store, plan.fetch.paths)?
+        // Something to build can be a part of what is there now: one path refers to another.
+        plan = nix_store_os.plan.make_plan(store, mut s.caches, mut s.derivations, s.how, wishes)?
+    }
+    plan.build.clone()
+}
+
+priv fn realise(
+    mut store: nix_store_os.local_store.LocalStore, job: Job, settings: nix_cmd.Settings, packages: Vec<nix_expr.vm.Package>,
+) -> Built needs { nix_store_os.substitute.Outside, nix_store_os.realise.Workshop } fails { nix_store_os.local_store.Problem } {
+    let s = Search {
+        caches: nix_store_os.substitute.new_caches(cache_settings(settings), store.places), derivations: nix_store_os.plan.new_derivations(),
+        how: nix_store_os.plan.PlanSettings {
+            substitute: settings.is_not_off("substitute"), always_allow_substitutes: settings.is_on("always-allow-substitutes"),
+            fallback: settings.is_on("fallback"),
+        },
+    }
+    let wishes: Vec<nix_store_os.plan.Wish> = []
+    for p in packages {
+        let outputs = p.outputs.clone()
+        if outputs.is_empty() {
+            // A derivation from the command line can say which output it means.
+            let drv = s.derivations.get(store, p.drv)?
+            let name = "out"
+            for (key, value) in drv.env { if key == "outputName" { name = value.clone() } }
+            outputs.push(name)
+        }
+        wishes.push(nix_store_os.plan.Wish { drv: p.drv.clone(), outputs: outputs })
+    }
+    let drvs = s.fetch(mut store, wishes, job.dry_run)?
+    if job.dry_run { return Built { paths: [], status: 0 } }
+
+    let how = build_settings(job, settings)
+    if job.check {
+        // What is there does not need its inputs any more, but another build does.
+        let inputs: Vec<nix_store_os.plan.Wish> = []
+        for w in wishes {
+            if how.check.contains(w.drv) { continue }
+            how.check.push(w.drv.clone())
+            if drvs.contains(w.drv) { continue }
+            for input in s.derivations.get(store, w.drv)?.input_drvs {
+                inputs.push(nix_store_os.plan.Wish { drv: store.cfg.print_store_path(input.path), outputs: input.outputs.clone() })
+            }
+        }
+        drvs = s.fetch(mut store, inputs, false)?
+        for d in how.check { if !drvs.contains(d) { drvs.push(d.clone()) } }
+    }
+    if !drvs.is_empty() {
+        // Nix brings the shell of the sandbox with it. Here it comes from a binary cache if this machine has no Nix.
+        let tools = s.caches.closure(store, nix_store_os.realise.lacking(store, how))?
+        s.caches.fetch(mut store, tools.paths)?
+    }
+    let end = nix_store_os.realise.build(mut store, mut s.derivations, how, drvs)?
+    let out = Built { paths: [], status: end.status }
+    if end.status != 0 {
+        let open = ["'${w.drv}'" for w in wishes if drvs.contains(w.drv) && !end.done.contains(w.drv)]
+        open.sort()
+        open.dedup()
+        if open.len() > 1 { nix_store_os.realise.show_error("build of ${std.text.join(open, ", ")} failed") }
+        return out
+    }
+    let seen: Vec<str> = []
+    for w in wishes {
+        let drv = s.derivations.get(store, w.drv)?
+        if !seen.contains(w.drv) { seen.push(w.drv.clone()) }
+        for o in w.outputs {
+            let path = nix_store_os.plan.output_path(store.cfg, drv, w.drv, o)?
+            if !job.out_link.is_empty() { store.add_root(link_name(job.out_link, seen.len(), o)?, path)? }
+            out.paths.push(path)
+        }
+    }
+    out
+}
+
+/// The link to an output of the derivation number `n`: `result`, `result-2-dev` and so on.
+priv fn link_name(prefix: str, n: u64, output: str) -> str needs { std.sys.Fs } fails { nix_store_os.local_store.Problem } {
+    let name = "$prefix${if n > 1 { "-$n" } else { "" }}${if output == "out" { "" } else { "-$output" }}"
+    nix_util.file_system.abs_path(name, .None, false) catch { bad => fail nix_store_os.local_store.Problem { message: bad.message() } }
+}
+
+/// What the settings and the machine say about builds.
+priv fn build_settings(
+    job: Job, settings: nix_cmd.Settings,
+) -> nix_store_os.realise.BuildSettings needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+    let processors = std.os.cpu_count()
+    let cores = settings.number("cores", 0)
+    let features = settings.list("system-features")
+    if settings.get("system-features") is .None && can_use_kvm() { features.push("kvm") }
+    let second: u64 = 1_000_000_000
+    nix_store_os.realise.BuildSettings {
+        system: settings.get("system") ?? "x86_64-linux",
+        extra_platforms: if settings.get("extra-platforms") is .None { ["i686-linux"] } else { settings.list("extra-platforms") },
+        system_features: features,
+        cores: if cores == 0 { processors } else { cores },
+        max_jobs: if settings.get("max-jobs") == .Some("auto") { processors } else { settings.number("max-jobs", 1) },
+        sandbox_paths: settings.list("sandbox-paths"), filter_syscalls: settings.is_not_off("filter-syscalls"),
+        shm_size: settings.get("sandbox-dev-shm-size") ?? "50%", secret_key_files: settings.list("secret-key-files"),
+        keep_going: settings.is_on("keep-going"),
+        check: [],
+        job: nix_store_os.build_job.JobSettings {
+            limits: nix_builder.linux_sandbox.Limits {
+                total_ns: settings.number("timeout", 0) * second, silent_ns: settings.number("max-silent-time", 0) * second,
+            },
+            max_log_size: settings.number("max-build-log-size", 0),
+            show_log: job.show_log, colors: nix_util.terminal.should_ansi_stderr(), keep_log: settings.is_not_off("keep-build-log"), log_lines: settings.number("log-lines", 25), keep_failed: settings.is_on("keep-failed"),
+            hashed_mirrors: settings.list("hashed-mirrors"),
+        },
+        relaxed: settings.is_relaxed() || !settings.is_not_off("sandbox"), ambient: std.sys.Env.snapshot(),
+    }
+}
+
+/// Settings that Nix has for builds, but that mean nothing here, as far as somebody has set them.
+fn ignored_settings(job: Job, settings: nix_cmd.Settings) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    if settings.get("sandbox") == .Some("false") { out.push("ignoring 'sandbox = false': all builds happen in a sandbox here") }
+    if has_builders(settings.get("builders")) { out.push("ignoring 'builders': all builds happen on this machine") }
+    let texts: Vec<str> = ["build-dir", "external-builders", "impure-env", "post-build-hook", "pre-build-hook", "sandbox-build-dir"]
+    if job.check && settings.is_on("run-diff-hook") { texts.push("diff-hook") }
+    for name in texts { if settings.get(name) is .Some(v) { if v != "" { out.push("ignoring '$name', which is not supported") } } }
+    for name in ["allow-new-privileges", "impersonate-linux-26"] {
+        if settings.is_on(name) { out.push("ignoring '$name', which is not supported") }
+    }
+    out
+}
+
+/// Whether the setting `builders` names a machine, by itself or in a file.
+priv fn has_builders(value: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let text = value ?? "@${nix_cmd.conf_dir()}/machines"
+    for word in nix_util.strings.tokenize_ws(std.text.replace(text, ";", "\n")) {
+        if !word.starts_with("@") { return true }
+        let data = std.sys.Fs.read(word[1..word.len()].clone()) catch { std.sys.IoError { .. } => continue }
+        for line in std.text.split(std.text.from_utf8_lossy(data), "\n") { if line.trim() != "" && !line.trim().starts_with("#") { return true } }
+    }
+    false
+}
+
+/// Whether the user of this program may start virtual machines.
+priv fn can_use_kvm() -> bool needs { std.os.Libc } {
+    let fd = std.os.Libc.open("/dev/kvm", std.os.O_RDWR | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return false }
+    std.sys.close_raw(fd)
+    true
+}

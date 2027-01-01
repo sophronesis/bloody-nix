@@ -130,10 +130,14 @@ priv fn context_path(vm: Vm, sym: u32) -> str {
 /// path and the type that says what of a directory to keep.
 priv fn nar_hash(mut vm: Vm, path: str, filter: u64, pos: u32) -> Vec<u8> needs { World } fails { Fail } {
     if filter == NULL { if vm.known_hashes.lookup(path) is .Some(hash) { return hash } }
+    sha256(nar_bytes(mut vm, path, filter, pos)?)
+}
+
+priv fn nar_bytes(mut vm: Vm, path: str, filter: u64, pos: u32) -> Vec<u8> needs { World } fails { Fail } {
     let n = nix_util.serialise.writer()
     n.write_str("nix-archive-1")
     nar_node(mut vm, mut n, path, filter, pos)?
-    sha256(n.into_vec())
+    n.into_vec()
 }
 
 priv fn nar_node(mut vm: Vm, mut n: nix_util.serialise.WireWriter, path: str, filter: u64, pos: u32) needs { World } fails { Fail } {
@@ -205,6 +209,7 @@ priv fn copy_to_store(mut vm: Vm, path: u64, pos: u32) -> u64 needs { World } fa
     let real = resolved(mut vm, text, false, pos)?
     let hash = nar_hash(mut vm, real, NULL, pos)?
     let made = store_path(vm, b"source", hash, base_name(text))
+    keep_copy(mut vm, made, real, NULL, false)
     let out = new_store_str(mut vm, made, pos)?
     let _ = vm.copied.insert(key, out)
     out

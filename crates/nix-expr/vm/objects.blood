@@ -1,0 +1,114 @@
+namespace nix_expr.vm
+
+// What an evaluation has in the store. As in `nix-instantiate --eval` nothing is written, only the paths
+// are computed. Something that builds needs the files, too: the derivations, what `toFile` got, and copies
+// of the sources. After `Vm.keep_objects` the evaluation remembers how to make them, and `Vm.objects` says
+// which of them a derivation needs.
+
+/// How to make something in the store.
+priv enum Recipe {
+    /// A file with a text of its own, and the store paths that it refers to.
+    Text { text: Vec<u8>, refs: Vec<u32> }
+    /// A copy of what the evaluation sees at `from`, without what the function `filter` drops. The store
+    /// path of a `flat` one comes from the hash of the file, and not from the one of its NAR.
+    Copy { from: str, filter: u64, flat: bool }
+}
+
+/// Something that belongs in the store.
+pub struct StoreObject {
+    pub path: str
+    pub kind: ObjectKind
+    /// What a text says.
+    pub text: Vec<u8>
+    /// The store paths that it refers to, sorted.
+    pub refs: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ObjectKind {
+    /// A file whose store path depends on its text and on its references.
+    Text
+    /// A copy, `Vm.nar` has its contents. The store path depends on the NAR, or for a `Flat` one on
+    /// what is in the file.
+    Nar
+    Flat
+    /// Something that this evaluation did not make: it has to be in the store already.
+    Foreign
+}
+
+/// Makes the evaluation remember how to make what it refers to.
+pub fn Vm.keep_objects(mut vm: Vm) { vm.keeps_objects = true }
+
+/// Remembers the text of a file in the store.
+priv fn keep_text(mut vm: Vm, path: u32, move text: Vec<u8>, refs: Vec<u32>) {
+    if !vm.keeps_objects || vm.recipes.contains(path) { return }
+    vm.recipes.insert(path, .Text { text: text, refs: refs.clone() })
+}
+
+/// Remembers what `path` in the store is a copy of.
+priv fn keep_copy(mut vm: Vm, path: [u8], from: str, filter: u64, flat: bool) {
+    if !vm.keeps_objects { return }
+    let sym = vm.intern(path)
+    if vm.recipes.contains(sym) { return }
+    vm.recipes.insert(sym, .Copy { from: from.clone(), filter: filter, flat: flat })
+}
+
+/// What a store path refers to, as far as it is known here.
+priv fn known_refs(vm: Vm, path: u32) -> Vec<u32> {
+    if vm.recipes.get_view(path) is .Some(.Text { refs, .. }) { refs.clone() } else { [] }
+}
+
+/// A path whose references are looked at one after the other.
+priv struct Visit {
+    path: u32
+    refs: Vec<u32>
+    at: u64
+}
+
+/// The store paths `roots` and everything that they refer to. What something refers to comes before it.
+pub fn Vm.objects(mut vm: Vm, roots: [str]) -> Vec<StoreObject> {
+    let out: Vec<StoreObject> = []
+    let seen: std.Set<u32> = std.Set.new()
+    let open: Vec<Visit> = []
+    for root in roots {
+        let sym = vm.intern(root)
+        if seen.insert(sym) { open.push(Visit { path: sym, refs: known_refs(vm, sym), at: 0 }) }
+        while !open.is_empty() {
+            let top = open.len() - 1
+            if open[top].at < open[top].refs.len() {
+                let next = open[top].refs[open[top].at]
+                open[top].at += 1
+                if seen.insert(next) { open.push(Visit { path: next, refs: known_refs(vm, next), at: 0 }) }
+            } else {
+                out.push(store_object(vm, open[top].path, open[top].refs))
+                open.truncate(top)
+            }
+        }
+    }
+    out
+}
+
+priv fn store_object(vm: Vm, path: u32, refs: Vec<u32>) -> StoreObject {
+    let o = StoreObject { path: vm.name_str(path), kind: .Foreign, text: [], refs: [] }
+    for r in refs { o.refs.push(vm.name_str(r)) }
+    match vm.recipes.get_view(path) {
+        .Some(.Text { text, .. }) => { o.kind = .Text; o.text = text.clone() }
+        .Some(.Copy { flat, .. }) => o.kind = if flat { .Flat } else { .Nar }
+        .None => {}
+    }
+    o
+}
+
+/// The NAR of a copy that `Vm.objects` has found. The files are read again, so they can be different now.
+pub fn Vm.nar(mut vm: Vm, path: str) -> Vec<u8> needs { World } fails { Fail } {
+    let sym = vm.intern(path)
+    let from = ""
+    let filter = NULL
+    let is_flat = false
+    match vm.recipes.get_view(sym) {
+        .Some(.Copy { from: f, filter: g, flat }) => { from = f.clone(); filter = g; is_flat = flat }
+        _ => fail vm.err(.Other, "path '$path' is not a copy of something", 0)
+    }
+    if !is_flat { return nar_bytes(mut vm, from, filter, 0)? }
+    nix_util.nar.dump_bytes(read_contents(mut vm, from, 0)?)
+}

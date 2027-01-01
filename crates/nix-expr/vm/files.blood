@@ -261,6 +261,8 @@ priv fn to_file(mut vm: Vm, a: u64, b: u64, pos: u32) -> u64 needs { World } fai
         kind.push_bytes(vm.name(r))
     }
     let path = store_path(vm, kind, sha256(vm.text(s)), name)
+    let sym = vm.intern(path)
+    keep_text(mut vm, sym, vm.text(s).to_vec(), refs)
     new_store_str(mut vm, path, pos)?
 }
 
@@ -319,7 +321,10 @@ priv fn path_args(mut vm: Vm, a: u64, pos: u32) -> u64 needs { World } fails { F
     // What is in the store under the right hash does not have to be anywhere else.
     let wanted = fixed_path(vm, recursive, b"sha256", h.bytes, name)
     let want = new_store_str(mut vm, wanted, pos)?
-    if is_there(vm, vm.text_str(want)) { return want }
+    if is_there(vm, vm.text_str(want)) {
+        keep_copy(mut vm, wanted, vm.text_str(want), NULL, !recursive)
+        return want
+    }
     let got = add_path(mut vm, path, name, filter, recursive, pos)?
     if !std.bytes.eq(vm.text(got), vm.text(want)) {
         let from = vm.text_str(path)
@@ -348,10 +353,12 @@ priv fn add_path(mut vm: Vm, path: u64, name: Vec<u8>, filter: u64, recursive: b
     if recursive {
         let hash = nar_hash(mut vm, real, filter, pos) catch { e => fail vm.while_(e, "while adding path '$text'", 0) }
         let made = fixed_path(vm, true, b"sha256", hash, name)
+        keep_copy(mut vm, made, real, filter, false)
         return new_store_str(mut vm, made, pos)?
     }
     let data = read_contents(mut vm, real, pos)?
     let made = fixed_path(vm, false, b"sha256", sha256(data), name)
+    keep_copy(mut vm, made, real, NULL, true)
     new_store_str(mut vm, made, pos)?
 }
 
@@ -408,6 +415,7 @@ priv fn fetch_file(mut vm: Vm, a: u64, unpack: bool, pos: u32) -> u64 needs { Wo
         // Without a way to download it, everything is fine as long as nobody reads it.
         if !is_here && !nix_fetchers.remote.Remote.available() { vm.downloads.push((path.clone(), url.clone())); is_here = true }
         if is_here {
+            keep_copy(mut vm, bytes_of(path), path, NULL, !unpack)
             allow(mut vm, path)
             return vm.store_str(bytes_of(path))
         }
@@ -440,6 +448,7 @@ priv fn fetch_file(mut vm: Vm, a: u64, unpack: bool, pos: u32) -> u64 needs { Wo
     let tree = whole_tree(got.path, "")
     tree.hash = got.nar.clone()
     let i = add_tree(mut vm, tree)
+    keep_copy(mut vm, bytes_of(path), path, NULL, true)
     mount(mut vm, i, path)
     vm.store_str(bytes_of(path))
 }
