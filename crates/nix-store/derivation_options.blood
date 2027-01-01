@@ -1,0 +1,233 @@
+namespace nix_store.derivation_options
+
+// What a derivation says about how to build it, in attributes that mean something to Nix:
+// `src/libstore/derivation-options.cc`. With `__structuredAttrs` they are in the JSON object `__json`,
+// otherwise each one is a variable of the environment.
+
+/// The variable with the attributes of a derivation that has `__structuredAttrs`.
+pub const JSON_VAR: str = "__json"
+
+/// What an output may be like.
+@derive(Default, Eq, Show)
+pub struct Checks {
+    /// Whether a rule for the whole closure leaves out the output itself.
+    pub ignore_self: bool
+    pub max_size: Option<u64>
+    pub max_closure_size: Option<u64>
+    /// Store paths, and names of outputs. Without a rule everything is allowed.
+    pub allowed_references: Option<Vec<str>>
+    pub disallowed_references: Vec<str>
+    pub allowed_requisites: Option<Vec<str>>
+    pub disallowed_requisites: Vec<str>
+}
+
+@derive(Default, Eq, Show)
+pub struct Options {
+    /// Whether the derivation has structured attributes.
+    pub structured: bool
+    /// The rules for all outputs, or with structured attributes for each output with a name.
+    pub checks: Checks
+    pub checks_of: Vec<(str, Checks)>
+    /// Outputs whose references do not count.
+    pub discard_references: Vec<str>
+    /// Variables that the builder gets as files.
+    pub pass_as_file: Vec<str>
+    /// Files with everything that some store paths refer to.
+    pub export_graph: Vec<(str, Vec<str>)>
+    pub no_chroot: bool
+    pub impure_env_vars: Vec<str>
+    pub required_features: Vec<str>
+    pub prefer_local_build: bool
+    pub allow_substitutes: bool
+}
+
+/// An attribute that Nix does not understand.
+@derive(Eq, Show)
+pub struct BadOption { pub message: str }
+
+priv fn bad(name: str, why: str) -> BadOption { BadOption { message: "while parsing attribute \"$name\": $why" } }
+
+/// The rules for an output.
+pub fn Options.checks_for(o: Options, output: str) -> Checks {
+    if !o.structured { return o.checks.clone() }
+    for (name, checks) in o.checks_of { if name == output { return checks.clone() } }
+    Checks.default()
+}
+
+/// The value of a variable of a derivation.
+pub fn env_value(drv: nix_store.derivations.Derivation, name: str) -> Option<str> {
+    for (k, v) in drv.env { if k == name { return .Some(v.clone()) } }
+    .None
+}
+
+/// Whether a cache may be asked for the outputs, which is all that a plan needs to know.
+pub fn allows_substitutes(drv: nix_store.derivations.Derivation) -> bool fails { BadOption } {
+    match env_value(drv, JSON_VAR) {
+        .Some(json) => json_bool(json, "allowSubstitutes", true)?
+        .None => (env_value(drv, "allowSubstitutes") ?? "1") == "1"
+    }
+}
+
+/// All options of a derivation.
+pub fn parse(drv: nix_store.derivations.Derivation) -> Options fails { BadOption } {
+    if env_value(drv, JSON_VAR) is .Some(json) { return parse_json(json)? }
+    let o = Options.default()
+    o.allow_substitutes = true
+    for (name, value) in drv.env {
+        match name {
+            "allowedReferences" => o.checks.allowed_references = .Some(words(value))
+            "disallowedReferences" => o.checks.disallowed_references = words(value)
+            "allowedRequisites" => o.checks.allowed_requisites = .Some(words(value))
+            "disallowedRequisites" => o.checks.disallowed_requisites = words(value)
+            "passAsFile" => o.pass_as_file = words(value)
+            "exportReferencesGraph" => o.export_graph = graph_files(value)?
+            "__noChroot" => o.no_chroot = value == "1"
+            "impureEnvVars" => o.impure_env_vars = words(value)
+            "requiredSystemFeatures" => o.required_features = words(value)
+            "preferLocalBuild" => o.prefer_local_build = value == "1"
+            "allowSubstitutes" => o.allow_substitutes = value == "1"
+            _ => {}
+        }
+    }
+    o.checks.ignore_self = true
+    o
+}
+
+/// The words of a list, each of them once.
+priv fn words(text: str) -> Vec<str> {
+    let out = nix_util.strings.tokenize_ws(text)
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// `exportReferencesGraph` as text: names of files and store paths in turn.
+priv fn graph_files(text: str) -> Vec<(str, Vec<str>)> fails { BadOption } {
+    let parts = nix_util.strings.tokenize_ws(text)
+    if parts.len() % 2 != 0 { fail BadOption { message: "odd number of tokens in 'exportReferencesGraph': '$text'" } }
+    let out: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let i: u64 = 0
+    while i < parts.len() {
+        if !is_file_name(parts[i]) { fail BadOption { message: "invalid file name '${parts[i]}' in 'exportReferencesGraph'" } }
+        let _ = out.insert(parts[i].clone(), [parts[i + 1].clone()])
+        i += 2
+    }
+    out.entries_cloned()
+}
+
+/// `[A-Za-z_][A-Za-z0-9_.-]*`
+priv fn is_file_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' { continue }
+        if i == 0 || !((c >= '0' && c <= '9') || c == '.' || c == '-') { return false }
+    }
+    !name.is_empty()
+}
+
+// ---- structured attributes ----
+
+priv fn parse_json(json: str) -> Options fails { BadOption } {
+    let o = Options.default()
+    o.structured = true
+    o.allow_substitutes = json_bool(json, "allowSubstitutes", true)?
+    o.no_chroot = json_bool(json, "__noChroot", false)?
+    o.prefer_local_build = json_bool(json, "preferLocalBuild", false)?
+    o.impure_env_vars = json_set(json, "impureEnvVars")? ?? []
+    o.required_features = json_set(json, "requiredSystemFeatures")? ?? []
+    if json_field(json, "outputChecks")? is .Some(all) {
+        for (output, rules) in json_fields(all, "outputChecks")? {
+            o.checks_of.push((output.clone(), Checks {
+                ignore_self: false,
+                max_size: json_number(rules, "maxSize")?,
+                max_closure_size: json_number(rules, "maxClosureSize")?,
+                allowed_references: json_set(rules, "allowedReferences")?,
+                disallowed_references: json_set(rules, "disallowedReferences")? ?? [],
+                allowed_requisites: json_set(rules, "allowedRequisites")?,
+                disallowed_requisites: json_set(rules, "disallowedRequisites")? ?? [],
+            }))
+        }
+    }
+    if json_field(json, "unsafeDiscardReferences")? is .Some(all) {
+        for (output, value) in json_fields(all, "unsafeDiscardReferences")? {
+            if value == "true" { o.discard_references.push(output.clone()) } else if value != "false" {
+                fail bad("unsafeDiscardReferences", "expected a boolean, got $value")
+            }
+        }
+    }
+    if json_field(json, "exportReferencesGraph")? is .Some(all) && all.starts_with("{") {
+        for (name, value) in json_fields(all, "exportReferencesGraph")? {
+            let paths: Vec<str> = []
+            flatten(mut paths, std.json.Cursor.new(value)) catch { e => {
+                fail BadOption { message: "'exportReferencesGraph' value is not an array or a string (${e.format()})" }
+            } }
+            paths.sort()
+            paths.dedup()
+            o.export_graph.push((name.clone(), paths))
+        }
+    }
+    o
+}
+
+/// The JSON text of a field of an object.
+priv fn json_field(json: str, name: str) -> Option<str> fails { BadOption } {
+    let c = std.json.Cursor.new(json)
+    let found = c.get_field(name) catch { e => fail BadOption { message: "cannot process $JSON_VAR attribute: ${e.format()}" } }
+    if found is .Some(v) {
+        let raw = v.raw() catch { e => fail bad(name, e.format()) }
+        return .Some(std.text.from_utf8_lossy(raw))
+    }
+    .None
+}
+
+/// The names of an object's fields, and the JSON text of each.
+pub fn json_fields(json: str, name: str) -> Vec<(str, str)> fails { BadOption } {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let c = std.json.Cursor.new(json)
+    let done: Result<(), std.json.Bad> = try {
+        while c.next_field()? is .Some(f) { let _ = out.insert(f.key_str()?, std.text.from_utf8_lossy(f.value.raw()?)) }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if done is .Err(e) { fail bad(name, e.format()) }
+    out.entries_cloned()
+}
+
+priv fn json_bool(json: str, name: str, usual: bool) -> bool fails { BadOption } {
+    match json_field(json, name)? {
+        .None => usual
+        .Some("true") => true
+        .Some("false") => false
+        .Some(other) => fail bad(name, "expected a boolean, got $other")
+    }
+}
+
+priv fn json_number(json: str, name: str) -> Option<u64> fails { BadOption } {
+    let text = json_field(json, name)? ?? return .None
+    if text == "null" { return .None }
+    .Some(std.text.parse_u64(text) ?? fail bad(name, "expected a number, got $text"))
+}
+
+/// A list of strings, each of them once.
+priv fn json_set(json: str, name: str) -> Option<Vec<str>> fails { BadOption } {
+    let text = json_field(json, name)? ?? return .None
+    let out: Vec<str> = []
+    let c = std.json.Cursor.new(text)
+    let done: Result<(), std.json.Bad> = try {
+        while c.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if done is .Err(e) { fail bad(name, e.format()) }
+    out.sort()
+    out.dedup()
+    .Some(out)
+}
+
+/// All strings in lists in lists.
+priv fn flatten(mut out: Vec<str>, value: std.json.Cursor) fails { std.json.Bad } {
+    if value.kind()? is .Array {
+        let c = value
+        while c.next_elem()? is .Some(e) { flatten(mut out, e)? }
+        return
+    }
+    out.push(value.as_str()?)
+}

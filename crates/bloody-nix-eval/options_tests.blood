@@ -92,6 +92,21 @@ test "options: each setting is one" {
     assert s.all_warnings() == ["setting 'timeout' has invalid value 'x'", "unknown setting 'no-such-setting'"]
 }
 
+test "options: a sandbox that some builds can leave" {
+    let cases: [(Vec<str>, str)] = [
+        (["--option", "sandbox", "relaxed", "a"], "true"), (["--relaxed-sandbox", "a"], "true"), (["--sandbox", "a"], "true"),
+        (["--relaxed-sandbox", "--no-sandbox", "a"], "false"), (["--option", "build-use-chroot", "relaxed", "a"], "true"),
+    ]
+    for (args, value) in cases {
+        let (_, s) = asked(args)?
+        assert (s.get("sandbox") ?? "") == value.clone()
+        assert s.all_warnings().is_empty()
+    }
+    let (_, s) = asked(["--option", "sandbox", "maybe", "a"])?
+    assert s.get("sandbox") is .None
+    assert s.all_warnings() == ["option 'sandbox' has invalid value 'maybe'"]
+}
+
 test "options: what is wrong with a command line" {
     let cases: [(Vec<str>, str)] = [
         (["--foo"], "unrecognised flag '--foo'"),
@@ -255,6 +270,7 @@ test "options: bad files with settings" {
             ("cores = 1 2", "setting 'cores' has invalid value '1 2'"),
             ("show-trace = x", "Boolean setting 'show-trace' has invalid value 'x'"),
             ("pure-eval = x", "Boolean setting 'pure-eval' has invalid value 'x'"),
+            ("sandbox = relaxed\nsandbox = x", "option 'sandbox' has invalid value 'x'"),
         ]
         for (text, want) in cases {
             provide { std.sys.Env.Test } {

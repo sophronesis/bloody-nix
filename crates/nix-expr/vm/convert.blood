@@ -89,7 +89,7 @@ priv fn write_json(mut vm: Vm, mut out: Vec<u8>, v: u64, mode: JsonMode, mut ctx
         }
         return
     }
-    if t == T_FLT { push_json_float(mut out, vm.as_float(v)); return }
+    if t == T_FLT { nix_util.float_text.push_json(mut out, vm.as_float(v)); return }
     if t == T_IMM || is_int(v) { push_scalar(vm, mut out, v); return }
     let what = show_type(vm, v)
     let at = if t == T_LAM { vm.npos[mid(v)] } else { pos }

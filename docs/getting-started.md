@@ -50,9 +50,9 @@ export NIX_CONFIG='extra-experimental-features = flakes'      # if it is not in 
 
 | Package | Role | Verification |
 |---|---|---|
-| `nix_util` | 84 modules — zero-FFI `libutil` (full inventory in [roadmap](roadmap.md)) | 242 / 242 passing |
+| `nix_util` | 85 modules — zero-FFI `libutil` (full inventory in [roadmap](roadmap.md)) | 244 / 244 passing |
 | `nix_util_os` | Tier C OS-isolated `libutil` (`12` modules) | included in suite |
-| `nix_store` | Zero-FFI `libstore` crate (`44` modules): paths, NAR/CA, ATerm, protocols, caches | included in suite |
+| `nix_store` | Zero-FFI `libstore` crate (`46` modules): paths, NAR/CA, ATerm, protocols, caches | included in suite |
 | `nix_store_os` | Tier C store OS layer: live `uds_remote_store`, `flock`, pure-Blood `bsqlite` DBs | included in suite |
 | `nix_expr` | Zero-FFI `libexpr` crate (`57` modules): lexer, parser, lazy evaluator (`nix_expr.vm`), string contexts | included in suite |
 | `nix_builder` | Sandboxed Linux builder (`build_env`, `sandbox_plan`, `output_scanner`, `local_builder`) | included in suite |

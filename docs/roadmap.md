@@ -11,7 +11,7 @@ Progress tracked against `upstream/nix/src/libutil` at commit `1e58ec10a440517a3
 | Phase 3 | `hash.cc` (incl. BLAKE3) + `archive.cc` NAR (verified vs `nix 2.35.6`) | Done |
 | Phase 4 | Benchmarks vs `clang++ -O3` + OpenSSL 3.5.9 | Done |
 | Phase 5 | Medium `libutil` + `bloody-nix-hash` CLI (25 units ported) | Done (145 / 145 tests) |
-| Phase 6 | 6.1–6.6 `nix_util` (`84`) · `nix_util_os` (`12`) · `nix_store` (`44`) · `nix_store_os` (`9`) · `nix_expr` (`57`) · `nix_builder` (`5`) · `nix_fetchers` (`12`) · `bloody-nix-eval` | 223 modules (599 / 599 tests) |
+| Phase 6 | 6.1–6.6 `nix_util` (`85`) · `nix_util_os` (`12`) · `nix_store` (`46`) · `nix_store_os` (`9`) · `nix_expr` (`57`) · `nix_builder` (`5`) · `nix_fetchers` (`12`) · `bloody-nix-eval` | 226 modules (617 / 617 tests) |
 | Phase A | Store engine, pure-Blood `bsqlite` DBs, OS layer, GC & live daemon RPC | Complete (raw sandbox syscalls in Phase C) |
 | Phase B | Full lazy evaluator (`nix_expr.vm`), string contexts, multi-output/`__structuredAttrs` drvs, `import`, floats, real nixpkgs | Nearly complete (B.1–B.5 and B.7 done; B.6 matrix left) |
 | Phase C | Sandboxed Linux builder (`crates/nix-builder`, namespaces, FODs, ref scan, atomic promote) | C.1–C.3 done (unpriv kernel `clone`/`pivot_root` shim optional) |
@@ -203,6 +203,8 @@ Remaining in 6.2 (deferred POSIX/`nix-util-os`):
 | `sqlite.cc` + `schema.sql` | `crates/nix-store-os/sqlite_store.blood` | 304 + 41 | `sqlite_store_tests.blood` (real on-disk Nix `schema.sql` + `BuildTraceV3` via pure-Blood `bsqlite`, zero C FFI) |
 | `nar-info-disk-cache.cc` *(disk)* | `crates/nix-store-os/nar_info_disk_cache_sqlite.blood` | 437 | `nar_info_disk_cache_sqlite_tests.blood` (on-disk `binary-cache-v8.sqlite` `BinaryCaches`/`NARs`/`BuildTrace`/`LastPurge` via `bsqlite`) |
 | `eval-cache.cc` *(disk)* | `crates/nix-store-os/eval_cache_sqlite.blood` | 832 | `eval_cache_sqlite_tests.blood` (on-disk `eval-cache-v6` `Attributes` via pure-Blood `bsqlite`) |
+| `derivation-options.cc` | `crates/nix-store/derivation_options.blood` | 680 | `derivation_options_tests.blood` (`outputChecks`, `exportReferencesGraph`, features, both kinds of attributes, errors in the words of Nix) |
+| `parsed-derivations.cc` | `crates/nix-store/structured_attrs.blood` | 196 | `structured_attrs_tests.blood` (`.attrs.json` and `.attrs.sh`, results from `nix 2.35.6`) |
 
 ### 6.5 — `libexpr` *(zero-FFI `nix_expr` crate started)*
 

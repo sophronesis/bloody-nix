@@ -164,7 +164,7 @@ priv fn read_attr(
     let v = force(mut vm, cell)?
     let s = coerce(mut vm, v, true, true, pos)?
     d.ctx = merge_context(mut vm, d.ctx, vm.context(s))
-    d.env.push((sym, s))
+    d.env.push((sym, if sym == vm.s.json { json_by_hand(mut vm, d, s, pos)? } else { s }))
     if sym == vm.s.builder {
         d.builder = s
     } else if sym == vm.s.system {
@@ -187,6 +187,16 @@ priv fn read_attr(
         }
         read_outputs(mut vm, mut d, names, pos)?
     }
+}
+
+/// The structured attributes of a derivation that sets `__json` itself.
+priv fn json_by_hand(mut vm: Vm, d: Draft, s: u64, pos: u32) -> u64 fails { Fail } {
+    let name = std.text.from_utf8_lossy(d.name)
+    log_line(mut vm, "warning: In derivation '$name': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.")
+    let problem = json_problem(vm.text(s).to_vec())
+    if problem != "" { fail vm.err(.Other, "cannot process __json attribute: $problem", pos) }
+    let normal = nix_store.structured_attrs.normal(vm.text_str(s)) catch { e => fail vm.err(.Other, e.message, pos) }
+    vm.str_of(normal, 0)
 }
 
 @inline(always)

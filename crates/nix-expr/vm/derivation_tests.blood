@@ -144,3 +144,69 @@ test "vm derivation: what is refused" {
         ]) == ""
     }
 }
+
+test "vm derivation: structured attributes by hand" {
+    provide { std.sys.SystemFs, nix_fetchers.remote.Remote.None } {
+        assert wrong([
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __json = "{\"b\": [1, 2.50, 1E2, -0, 0.1e-7], \"a\" : {\"z\":null, \"y\":\"\\u00e9\\u0001\\/\"}, \"b\": 7 }"; }).drvPath"#,
+                r#"warning: In derivation 'x': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+"/nix/store/d6haxs705l7q8shqfb8985w83pcvkbq2-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __json = "{\"a\": -0, \"b\": 123456789012345678901234567890, \"c\": 1e15, \"d\": -9223372036854775809, \"e\": 18446744073709551615}"; }).drvPath"#,
+                r#"warning: In derivation 'x': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+"/nix/store/cnjw9a737srnqyg7jp3fvcgy4dc6w1v4-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __json = "{}"; }).drvPath"#,
+                r#"warning: In derivation 'x': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+"/nix/store/6saf9n09i427km3y9yv1fs3mzxs70as1-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __json = "{"; }).drvPath"#,
+                r#"warning: In derivation 'x': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+error: cannot process __json attribute: [json.exception.parse_error.101] parse error at line 1, column 2: syntax error while parsing object key - unexpected end of input; expected string literal"#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __json = "[1]"; }).drvPath"#,
+                r#"warning: In derivation 'x': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+error: cannot process __json attribute: [json.exception.type_error.302] type must be object, but is array"#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __json = null; }).drvPath"#,
+                r#"warning: In derivation 'x': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+error: cannot process __json attribute: [json.exception.parse_error.101] parse error at line 1, column 1: attempting to parse an empty input; check that your input string or stream contains the expected JSON"#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __json = "5"; }).drvPath"#,
+                r#"warning: In derivation 'x': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+error: cannot process __json attribute: [json.exception.type_error.302] type must be object, but is number"#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __json = "{\"a\": 1e400}"; }).drvPath"#,
+                r#"warning: In derivation 'x': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+error: cannot process __json attribute: [json.exception.out_of_range.406] number overflow parsing '1e400'"#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __json = "{\"a\":1,}"; }).drvPath"#,
+                r#"warning: In derivation 'x': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+error: cannot process __json attribute: [json.exception.parse_error.101] parse error at line 1, column 8: syntax error while parsing object key - unexpected '}'; expected string literal"#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __json = (builtins.toJSON { a = 1; }); }).drvPath"#,
+                r#"warning: In derivation 'x': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+"/nix/store/2waiis5qi83xdlfsq9kq5fy91axfrrca-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __json = builtins.toJSON { dep = derivation { name = "x"; system = "s"; builder = "/b"; }; }; }).drvPath"#,
+                r#"warning: In derivation 'x': setting structured attributes via '__json' is deprecated, and may be disallowed in future versions of Nix. Set '__structuredAttrs = true' instead.
+"/nix/store/kvywmvn4by9liks1nb72vbs2igksqdwz-x.drv""#,
+            ),
+            (
+                r#"(derivation { name = "x"; system = "s"; builder = "/b"; __structuredAttrs = true; __json = "x"; }).drvPath"#,
+                r#""/nix/store/g5y0inx3gap3lcfzy5s4w8x5cihc0m7w-x.drv""#,
+            ),
+        ]) == ""
+    }
+}

@@ -1,0 +1,57 @@
+namespace nix_util.float_text
+
+// Tests for `nix_util.float_text`. The texts come from Nix 2.35.6: `builtins.toJSON`, and what `nix-instantiate` prints.
+
+priv fn as_json(x: f64) -> str {
+    let out: Vec<u8> = []
+    push_json(mut out, x)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn as_general(x: f64) -> str {
+    let out: Vec<u8> = []
+    push_general(mut out, x)
+    std.text.from_utf8_lossy(out)
+}
+
+test "float text: numbers as in nix" {
+    for (x, json, general) in [
+        (1.0f64, "1.0", "1"),
+        (1.5, "1.5", "1.5"),
+        (0.1, "0.1", "0.1"),
+        (100.0, "100.0", "100"),
+        (123456.0, "123456.0", "123456"),
+        (1234567.0, "1234567.0", "1.23457e+06"),
+        (0.0001, "0.0001", "0.0001"),
+        (0.00001, "1e-05", "1e-05"),
+        (1.0e-7, "1e-07", "1e-07"),
+        (12345678901234.0, "12345678901234.0", "1.23457e+13"),
+        (1.0e15, "1e+15", "1e+15"),
+        (123456789012345680.0, "1.2345678901234568e+17", "1.23457e+17"),
+        (1.0e100, "1e+100", "1e+100"),
+        (1.7976931348623157e308, "1.7976931348623157e+308", "1.79769e+308"),
+        (2.2250738585072014e-308, "2.2250738585072014e-308", "2.22507e-308"),
+        (0.30000000000000004, "0.30000000000000004", "0.3"),
+        (2.5e-5, "2.5e-05", "2.5e-05"),
+        // Six digits, and half of the last one goes to the even neighbour.
+        (1234565.0, "1234565.0", "1.23456e+06"),
+        (1234575.0, "1234575.0", "1.23458e+06"),
+        (999999.5, "999999.5", "1e+06"),
+        (9999995.0, "9999995.0", "1e+07"),
+        (0.00012345, "0.00012345", "0.00012345"),
+        (3.14159265358979, "3.14159265358979", "3.14159"),
+    ] {
+        assert as_json(x) == json
+        assert as_general(x) == general
+        assert as_json(-x) == "-$json"
+        assert as_general(-x) == "-$general"
+    }
+    assert (as_json(0.0), as_general(0.0)) == ("0.0", "0")
+    assert (as_json(-0.0), as_general(-0.0)) == ("-0.0", "-0")
+}
+
+test "float text: what is no number" {
+    let huge = 1.0e308 * 10.0
+    assert (as_json(huge), as_general(huge), as_general(-huge)) == ("null", "inf", "-inf")
+    assert as_json(huge - huge) == "null"
+}

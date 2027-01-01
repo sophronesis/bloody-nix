@@ -997,7 +997,7 @@ priv fn round(mut vm: Vm, a: u64, up: bool, pos: u32) -> u64 needs { World } fai
     let r = if up { x.ceil() } else { x.floor() }
     if !(r >= -9223372036854775808.0 && r < 9223372036854775808.0) {
         let s: Vec<u8> = []
-        push_float(mut s, x)
+        nix_util.float_text.push_general(mut s, x)
         let text = std.text.from_utf8_lossy(s)
         fail vm.err(.Other, "NixFloat argument $text is not in the range of NixInt", pos)
     }

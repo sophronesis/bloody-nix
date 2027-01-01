@@ -130,6 +130,12 @@ priv fn Settings.set(mut s: Settings, name: str, value: str) fails { BadArgs } {
     if name.starts_with("lint-") && lint_level(value) is .None {
         fail BadArgs { message: "option '$name' has invalid value '$value' (expected 'ignore', 'warn', or 'fatal')" }
     }
+    if name == "sandbox" || name == "build-use-chroot" || name == "build-use-sandbox" {
+        if value != "true" && value != "false" && value != "relaxed" { fail BadArgs { message: "option '$name' has invalid value '$value'" } }
+        // Nothing is built here, so `relaxed` is the same as `true`.
+        let _ = s.config.set(name, if value == "false" { "false" } else { "true" }) catch { e => fail BadArgs { message: e.message() } }
+        return
+    }
     let old = s.config.clone()
     let known = s.config.set(name, value) catch { e => fail BadArgs { message: e.message() } }
     if s.get(name) is .Some(text) {
@@ -344,6 +350,7 @@ priv fn read_args(list: Vec<str>, mut job: Job, mut settings: Settings) fails { 
             }
             "--read-write-mode" => settings.warnings.push("nothing is written to the store: a path in the result may not exist")
             "-j" => settings.set("max-jobs", args.take(arg, 1, 1)?)?
+            "--relaxed-sandbox" => settings.set("sandbox", "relaxed")?
             "--add-root" | "--eval-store" | "--log-format" => { let _ = args.take(arg, 1, 1)? }
             // These say how to build and what to print about it. A lock file is never written.
             "--no-write-lock-file" | "--indirect" | "--dry-run" | "--readonly-mode" | "--repair" | "--no-gc-warning" | "--no-build-output" | "-Q" | "-K"

@@ -1,0 +1,223 @@
+namespace nix_store.structured_attrs
+
+// What a builder gets from a derivation with `__structuredAttrs` instead of variables: its attributes as
+// JSON in one file, and as text that bash can read in another one. `StructuredAttrs` in
+// `src/libstore/parsed-derivations.cc`.
+
+/// What a builder learns about a store path from `exportReferencesGraph`.
+pub struct PathFacts {
+    pub path: str
+    /// `sha256:` and the hash.
+    pub nar_hash: str
+    pub nar_size: u64
+    /// The size of the path with everything that it refers to.
+    pub closure_size: u64
+    pub references: Vec<str>
+    pub ca: Option<str>
+}
+
+/// The attributes for the builder, by name and each as JSON. `json` is the variable `__json`, `outputs` has
+/// the names of the outputs and their paths, and `graphs` what goes to the names in `exportReferencesGraph`.
+pub fn prepare(
+    json: str, outputs: [(str, str)], graphs: [(str, Vec<PathFacts>)],
+) -> std.BTreeMap<str, str> fails { nix_store.derivation_options.BadOption } {
+    let attrs = attributes(json)?
+    let paths: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for (name, path) in outputs { let _ = paths.insert(name.clone(), quoted(path)) }
+    let _ = attrs.insert("outputs", if outputs.is_empty() { "null" } else { to_json(paths) })
+    for (name, facts) in graphs { let _ = attrs.insert(name.clone(), "[${std.text.join([facts_json(f) for f in facts], ",")}]") }
+    attrs
+}
+
+/// The text of `__json` as Nix puts it into a derivation: without spaces, the names of an object in order, only
+/// the escapes that are necessary, and numbers as C++ has them.
+pub fn normal(json: str) -> str fails { nix_store.derivation_options.BadOption } { to_json(attributes(json)?) }
+
+/// A value that JSON has, but Nix does not take.
+priv struct BadValue { message: str }
+
+priv fn attributes(json: str) -> std.BTreeMap<str, str> fails { nix_store.derivation_options.BadOption } {
+    let what = "cannot process ${nix_store.derivation_options.JSON_VAR} attribute"
+    // A byte order mark says nothing.
+    let text = if json.starts_with("\u{feff}") { json["\u{feff}".len()..json.len()] } else { json }
+    fields_of(std.json.Cursor.new(text)) catch {
+        std.json.Bad { at, field, expected, found } => {
+            let why = std.json.Bad { at: at, field: field, expected: expected, found: found }
+            fail nix_store.derivation_options.BadOption { message: "$what: ${why.format()}" }
+        }
+        BadValue { message } => fail nix_store.derivation_options.BadOption { message: "$what: $message" }
+    }
+}
+
+priv fn fields_of(value: std.json.Cursor) -> std.BTreeMap<str, str> fails { std.json.Bad, BadValue } {
+    let kind = value.kind()?
+    if kind != .Object {
+        let what = match kind { .Null => "null", .Bool => "boolean", .Number => "number", .Str => "string", .Array => "array", .Object => "object" }
+        fail BadValue { message: "[json.exception.type_error.302] type must be object, but is $what" }
+    }
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let c = value
+    while c.next_field()? is .Some(f) { let _ = out.insert(f.key_str()?, canonical(f.value)?) }
+    out
+}
+
+/// A value as Nix writes it.
+priv fn canonical(value: std.json.Cursor) -> str fails { std.json.Bad, BadValue } {
+    match value.kind()? {
+        .Str => quoted(value.as_str()?)
+        .Object => to_json(fields_of(value)?)
+        .Array => {
+            let items: Vec<str> = []
+            let c = value
+            while c.next_elem()? is .Some(item) { items.push(canonical(item)?) }
+            "[${std.text.join(items, ",")}]"
+        }
+        .Number => number(value)?
+        .Bool | .Null => std.text.from_utf8_lossy(value.raw()?)
+    }
+}
+
+/// A number is whole if it has neither a point nor an exponent and fits into 64 bits, and otherwise a `double`.
+priv fn number(value: std.json.Cursor) -> str fails { std.json.Bad, BadValue } {
+    let text = std.text.from_utf8_lossy(value.raw()?)
+    if is_whole(text) {
+        if text == "-0" { return "0" }
+        let fits = if text.starts_with("-") {
+            try { let _ = value.as_i64()?; true } catch { std.json.Bad { .. } => false }
+        } else {
+            try { let _ = value.as_u64()?; true } catch { std.json.Bad { .. } => false }
+        }
+        if fits { return text }
+    }
+    let x = value.as_f64() catch { std.json.Bad { .. } =>
+        fail BadValue { message: "[json.exception.out_of_range.406] number overflow parsing '$text'" }
+    }
+    let out: Vec<u8> = []
+    nix_util.float_text.push_json(mut out, x)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_whole(number: str) -> bool { !std.text.contains(number, ".") && !std.text.contains(number, "e") && !std.text.contains(number, "E") }
+
+/// An object of values that are JSON already.
+pub fn to_json(fields: std.BTreeMap<str, str>) -> str {
+    "{${std.text.join(["${quoted(name)}:$value" for (name, value) in fields.entries_cloned()], ",")}}"
+}
+
+priv fn facts_json(f: PathFacts) -> str {
+    let ca = if f.ca is .Some(ca) { "\"ca\":${quoted(ca)}," } else { "" }
+    let refs = std.text.join([quoted(r) for r in f.references], ",")
+    "{$ca\"closureSize\":${f.closure_size},\"narHash\":${quoted(f.nar_hash)},\"narSize\":${f.nar_size},\"path\":${quoted(f.path)},\"references\":[$refs],\"valid\":true}"
+}
+
+/// A text as a JSON string.
+priv fn quoted(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= ' ' && c != '"' && c != '\\' { continue }
+        out.push_str(s[from..i])
+        from = i + 1
+        out.push_str(match c {
+            '"' => "\\\""
+            '\\' => "\\\\"
+            '\n' => "\\n"
+            '\r' => "\\r"
+            '\t' => "\\t"
+            8 => "\\b"
+            12 => "\\f"
+            _ => "\\u00${nix_util.base16.encode([c])}"
+        })
+    }
+    out.push_str(s[from..s.len()])
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- for bash ----
+
+/// Declares the attributes as variables, as far as bash can have them: texts, whole numbers and booleans, and
+/// lists and objects of those.
+pub fn to_shell(attrs: std.BTreeMap<str, str>) -> str fails { nix_store.derivation_options.BadOption } {
+    let out: Vec<str> = []
+    for (name, value) in attrs.entries_cloned() {
+        if !is_variable(name) { continue }
+        let line = declaration(name, std.json.Cursor.new(value)) catch { e =>
+            fail nix_store.derivation_options.BadOption { message: "cannot process attribute '$name': ${e.format()}" }
+        }
+        if line is .Some(l) { out.push(l) }
+    }
+    std.text.join(out, "")
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*`
+priv fn is_variable(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' { continue }
+        if i == 0 || c < '0' || c > '9' { return false }
+    }
+    !name.is_empty()
+}
+
+priv fn declaration(name: str, value: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let c = value
+    match value.kind()? {
+        .Array => {
+            let items = ""
+            while c.next_elem()? is .Some(item) {
+                items.push(simple(item)? ?? return .None)
+                items.push(" ")
+            }
+            .Some("declare -a $name=($items)\n")
+        }
+        .Object => {
+            let items = ""
+            while c.next_field()? is .Some(f) {
+                let text = simple(f.value)? ?? return .None
+                items.push("[${shell_quoted(f.key_str()?)}]=$text ")
+            }
+            .Some("declare -A $name=($items)\n")
+        }
+        _ => {
+            let text = simple(value)? ?? return .None
+            .Some("declare $name=$text\n")
+        }
+    }
+}
+
+/// A value that fits into a variable of bash.
+priv fn simple(value: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match value.kind()? {
+        .Str => .Some(shell_quoted(value.as_str()?))
+        .Null => .Some("''")
+        .Bool => .Some(if value.as_bool()? { "1" } else { "" })
+        .Number => whole_number(value)?
+        .Array | .Object => .None
+    }
+}
+
+priv fn shell_quoted(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
+
+/// Nix looks at a number as a `float` to find out if it is whole, and then writes it as an `int`: larger
+/// numbers lose their upper bits.
+priv fn whole_number(value: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let text = std.text.from_utf8_lossy(value.raw()?)
+    if is_whole(text) {
+        let number: Option<i64> = try { .Some(value.as_i64()?) } catch { std.json.Bad { .. } => .None }
+        if number is .Some(n) { return .Some("${low_half(n & 0xffff_ffff)}") }
+        let large: Option<u64> = try { .Some(value.as_u64()?) } catch { std.json.Bad { .. } => .None }
+        if large is .Some(n) { return .Some("${low_half((n & 0xffff_ffff).to_i64())}") }
+    }
+    let n = value.as_f64()?
+    let rounded = n.to_f32().to_f64()
+    if rounded.floor() != rounded { return .None }
+    // What a processor of the x86 family makes of a number that does not fit.
+    if n >= 2147483648.0 || n <= -2147483649.0 { return .Some("-2147483648") }
+    .Some("${n.trunc().to_i64()}")
+}
+
+/// 32 bits as a number with a sign.
+priv fn low_half(bits: i64) -> i64 { if bits >= 0x8000_0000 { bits - 0x1_0000_0000 } else { bits } }

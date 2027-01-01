@@ -202,6 +202,7 @@ bloody-nix/
     │   ├── build_result.blood
     │   ├── common_protocol.blood
     │   ├── content_address.blood
+    │   ├── derivation_options.blood
     │   ├── derivations.blood
     │   ├── derived_path.blood
     │   ├── derived_path_map.blood
@@ -240,6 +241,7 @@ bloody-nix/
     │   ├── store_path.blood
     │   ├── store_reference.blood
     │   ├── store_registration.blood
+    │   ├── structured_attrs.blood
     │   ├── worker_protocol.blood
     │   ├── worker_protocol_connection.blood
     │   ├── fuzz_tests.blood
@@ -308,6 +310,7 @@ bloody-nix/
     ├── file_descriptor.blood
     ├── file_system.blood
     ├── filename.blood
+    ├── float_text.blood
     ├── fs_nar.blood
     ├── fs_sink.blood
     ├── git.blood
