@@ -2,7 +2,7 @@
 
 Incremental port of [Nix](https://github.com/NixOS/nix) (C++) to [Blood](https://github.com/anomalyco/blood).
 
-- **Workspace (`workspace.blood`):** `crates/nix-util`, `crates/nix-util-os`, `crates/nix-store`, `crates/nix-store-os`, `crates/nix-expr`, `crates/nix-builder`, `crates/nix-fetchers`, `crates/bloody-nix-hash`, `crates/bloody-nix-eval`, `crates/bloody-nix-store`, `crates/bloody-switch`, `crates/bloody-init`, `crates/bloody-coreutils`
+- **Workspace (`workspace.blood`):** `crates/nix-util`, `crates/nix-util-os`, `crates/nix-store`, `crates/nix-store-os`, `crates/nix-expr`, `crates/nix-builder`, `crates/nix-fetchers`, `crates/nix-cmd`, `crates/bloody-nix-hash`, `crates/bloody-nix-eval`, `crates/bloody-nix-build`, `crates/bloody-nix-store`, `crates/bloody-switch`, `crates/bloody-init`, `crates/bloody-coreutils`
 - **Reference C++ checkout (git-ignored):** `upstream/nix` at commit `1e58ec10a440517a3ff81decac8d501f369ac3d6`
 - **Toolchain:** Blood `0.0.26` (`~/.blood/bin/blood`), Nix parity ref `2.35.6` (host `2.36.1+1`), Clang `23.1.7`, glibc `2.44`, binutils `2.46` (`ld.bfd`)
 - **Goal:** Linux x86_64 only (`no macOS/BSD/Windows`), full Nix (C++) core port powering pure-Blood BloodyOS with **`0` runtime `*.nix`** (`config.blood` + `bloody.lock`) and **no `nixpkgs` migration**.

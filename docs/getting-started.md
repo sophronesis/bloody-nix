@@ -46,19 +46,33 @@ export NIX_CONFIG='extra-experimental-features = flakes'      # if it is not in 
 
 `--flake` takes what `nix eval` takes. Inputs from other machines come with the programs `curl` and `git`, and stay in `~/.cache/bloody-nix`, which can be deleted at any time.
 
+### Building packages
+
+```sh
+blood build bloody_nix_build.main --release
+./bloody_nix_build --store ~/my-store '<nixpkgs>' -A hello    # from cache.nixos.org, or built in a sandbox
+./bloody_nix_build --store ~/my-store '<nixpkgs>' -A hello --check --no-out-link
+nix --extra-experimental-features nix-command shell --store "local?root=$HOME/my-store" "$(readlink result)" --command hello
+python3 ./scripts/build_parity.py '<nixpkgs>' -A hello        # the same with nix-build, and what is different
+```
+
+It takes the options of `nix-build` and `--flake` ([what differs](../spec/builds.md)). The store is a directory of its own, never the one of the machine, so nothing can be damaged there. The programs of `util-linux` have to be installed, and users have to be allowed to make namespaces, which is the case in most systems. Nobody has to be root.
+
 ## Packages & CLIs
 
 | Package | Role | Verification |
 |---|---|---|
-| `nix_util` | 85 modules — zero-FFI `libutil` (full inventory in [roadmap](roadmap.md)) | 244 / 244 passing |
+| `nix_util` | 85 modules — zero-FFI `libutil` (full inventory in [roadmap](roadmap.md)) | 246 / 246 passing |
 | `nix_util_os` | Tier C OS-isolated `libutil` (`12` modules) | included in suite |
 | `nix_store` | Zero-FFI `libstore` crate (`46` modules): paths, NAR/CA, ATerm, protocols, caches | included in suite |
-| `nix_store_os` | Tier C store OS layer: live `uds_remote_store`, `flock`, pure-Blood `bsqlite` DBs | included in suite |
-| `nix_expr` | Zero-FFI `libexpr` crate (`57` modules): lexer, parser, lazy evaluator (`nix_expr.vm`), string contexts | included in suite |
-| `nix_builder` | Sandboxed Linux builder (`build_env`, `sandbox_plan`, `output_scanner`, `local_builder`) | included in suite |
+| `nix_store_os` | Tier C store OS layer: live `uds_remote_store`, `flock`, pure-Blood `bsqlite` DBs, a store on disk with builds and binary caches (`local_store`, `realise`, `substitute`) | included in suite |
+| `nix_expr` | Zero-FFI `libexpr` crate (`59` modules): lexer, parser, lazy evaluator (`nix_expr.vm`), string contexts | included in suite |
+| `nix_builder` | Sandboxed Linux builder (`environment`, `linux_sandbox`, and the older `build_env`, `sandbox_plan`, `output_scanner`, `local_builder`) | included in suite |
 | `nix_fetchers` | Fetchers (`lockfile`, `cache_fetcher`, `archive_fetcher`, `git_fetcher`, `nar_bridge`, `castore`), and what flakes need (`git_source`, `git_attributes`, `unpack`, `zip_reader`, `tree_cache`, `remote`) | included in suite |
+| `nix_cmd` | What the programs with an evaluator have in common: options, `nix.conf`, downloads with `curl` and `git` | included in suite |
 | `bloody_nix_hash` | Standalone CLI (`file`, `path`, `convert`; zero C FFI) | 13 / 13 vs `nix 2.35.6` |
 | `bloody_nix_eval` | Standalone CLI (`--expr`, `--file`, `--flake`, `--json`, most options of `nix-instantiate --eval`; zero C FFI) | `250/250` diff fuzz vs `nix eval`, Nix's language tests, all of nixpkgs |
+| `bloody_nix_build` | Standalone CLI (`nix-build` and `nix-instantiate` with a store of its own; zero C FFI) | 205 small builds, `hello` from its source and NixOS systems give the same stores as `nix-build 2.35.6` |
 | `bloody_nix_store` | Standalone CLI (`ping`, `is-valid`, `path-info`, `query-valid-paths`, `nar-hash`, `fetch-cache`, `fetch-archive`, `fetch-git`, `build`, `daemon`) | Exact match vs `nix 2.35.6` + Blood daemon, fetchers & DAG `build` |
 | `bloody_switch` | Declarative OS manager (`init-etc`, `init-config`, `rebuild [--native\|--json]`, `diff`, `switch`, `boot`, `rollback`, `list-generations`, `gc`) | Live WSL2 eval → switch → rollback + pure-Blood `config.blood`/`bloody.lock` |
 | `bloody_init` | Minimal PID 1 supervisor (`--boot`, `--plan`, `--check`, `--run`, `--ctl-serve`, `--ctl-ping`, `--ctl-reload`) | Verified in WSL2, QEMU Linux `6.18.68` & live ctl socket |

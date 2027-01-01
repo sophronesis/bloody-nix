@@ -1,12 +1,12 @@
 ---
 name: blood-code-audit
-description: Runs a workspace-wide correctness, safety, sanitizer, crypto-freeze, and upstream Nix parity audit across all 13 bloody-nix crates.
+description: Runs a workspace-wide correctness, safety, sanitizer, crypto-freeze, and upstream Nix parity audit across all 15 bloody-nix crates.
 ---
 
 # Workspace Code Audit
 
 ## Scope
-All 13 workspace crates in `workspace.blood`: `nix-util`, `nix-util-os`, `nix-store`, `nix-store-os`, `nix-expr`, `nix-builder`, `nix-fetchers`, `bloody-nix-hash`, `bloody-nix-eval`, `bloody-nix-store`, `bloody-switch`, `bloody-init`, and `bloody-coreutils`.
+All 15 workspace crates in `workspace.blood`: `nix-util`, `nix-util-os`, `nix-store`, `nix-store-os`, `nix-expr`, `nix-builder`, `nix-fetchers`, `nix-cmd`, `bloody-nix-hash`, `bloody-nix-eval`, `bloody-nix-build`, `bloody-nix-store`, `bloody-switch`, `bloody-init`, and `bloody-coreutils`.
 
 ## Checklist
 

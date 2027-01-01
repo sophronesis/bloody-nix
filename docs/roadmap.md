@@ -11,10 +11,10 @@ Progress tracked against `upstream/nix/src/libutil` at commit `1e58ec10a440517a3
 | Phase 3 | `hash.cc` (incl. BLAKE3) + `archive.cc` NAR (verified vs `nix 2.35.6`) | Done |
 | Phase 4 | Benchmarks vs `clang++ -O3` + OpenSSL 3.5.9 | Done |
 | Phase 5 | Medium `libutil` + `bloody-nix-hash` CLI (25 units ported) | Done (145 / 145 tests) |
-| Phase 6 | 6.1–6.6 `nix_util` (`85`) · `nix_util_os` (`12`) · `nix_store` (`46`) · `nix_store_os` (`9`) · `nix_expr` (`57`) · `nix_builder` (`5`) · `nix_fetchers` (`12`) · `bloody-nix-eval` | 226 modules (619 / 619 tests) |
+| Phase 6 | 6.1–6.6 `nix_util` (`85`) · `nix_util_os` (`13`) · `nix_store` (`46`) · `nix_store_os` (`16`) · `nix_expr` (`59`) · `nix_builder` (`7`) · `nix_fetchers` (`12`) · `nix_cmd` (`4`) · `bloody-nix-eval` · `bloody-nix-build` | 242 modules (720 / 720 tests) |
 | Phase A | Store engine, pure-Blood `bsqlite` DBs, OS layer, GC & live daemon RPC | Complete (raw sandbox syscalls in Phase C) |
 | Phase B | Full lazy evaluator (`nix_expr.vm`), string contexts, multi-output/`__structuredAttrs` drvs, `import`, floats, real nixpkgs | Nearly complete (B.1–B.5 and B.7 done; B.6 matrix left) |
-| Phase C | Sandboxed Linux builder (`crates/nix-builder`, namespaces, FODs, ref scan, atomic promote) | C.1–C.3 done (unpriv kernel `clone`/`pivot_root` shim optional) |
+| Phase C | Sandboxed Linux builder (`crates/nix-builder`, namespaces, FODs, ref scan, atomic promote), builds from nixpkgs (`bloody-nix-build`) | C.1–C.4 done |
 | Phase D | Fetchers, lockfiles & signed binary cache client (`crates/nix-fetchers`, `nar-bridge`, `castore`) | Complete (zero C FFI; TCP/TLS wrapper optional) |
 | Phase E | Declarative OS modules & atomic generations (`crates/bloody-switch`, `os/modules/`) | Complete |
 | Phase F | Minimal bootable OS (`crates/bloody-init`, `os/pkgs/`, `os/targets/`, `scripts/build_rootfs.sh`) | Complete (WSL2 tarball + QEMU rootfs/initramfs) |
@@ -77,7 +77,7 @@ OS FD and Boost.Coroutine2 stream classes from `serialise.cc` are deferred to Me
 | `nar-cache.cc` | `crates/nix-util/nar_cache.blood` | 85 | `nar_cache_tests.blood` (in-memory `Hash -> NarAccessor` cache) |
 | `logging.cc`, `tee-logger.cc` | `crates/nix-util/logging.blood` | 656 | `logging_tests.blood` (exact wire IDs, `@nix` JSON lines, `MemoryLogger`, `TeeLogger`) |
 | `args.cc` | `crates/nix-util/args.blood` | 711 | `args_tests.blood` (`parse_shebang_content`, `expand_compound_flags`, `Completion`, `needs_completion`) |
-| `compression.cc` | `crates/nix-util/compression.blood`, `bzip2.blood` | 530 | `compression_tests.blood` (zero-FFI `none`/`gzip`/`zstd` + `.nar.zst` round-trip), `bzip2_tests.blood` (files made by `bzip2`, whole and damaged) |
+| `compression.cc` | `crates/nix-util/compression.blood`, `bzip2.blood` | 530 | `compression_tests.blood` (zero-FFI `none`/`gzip`/`zstd` + `.nar.zst` round-trip, unpacking `bzip2`), `bzip2_tests.blood` (files made by `bzip2`, whole and damaged) |
 | `fs-sink.cc` | `crates/nix-util/fs_sink.blood` | 333 | `fs_sink_tests.blood` (zero-FFI `std.sys.Fs` `RestoreSink`, `RegularFileSink`, `NullFileSystemObjectSink`, `copyRecursive`) |
 | `file-descriptor.cc` | `crates/nix-util/file_descriptor.blood` | 313 | `file_descriptor_tests.blood` (zero-FFI `read_full`, `read_line`, `write_full`, `drain_fd`, `copy_fd_range`, `open_null_fd`) |
 | `file-system.cc` | `crates/nix-util/file_system.blood` | 700 | `file_system_tests.blood` (zero-FFI `base_name_of`, `is_in_dir`, `canon_path`, `abs_path`, `replace_symlink`, `recursive_sync`, `copy_file`, `delete_path`) |
@@ -205,6 +205,15 @@ Remaining in 6.2 (deferred POSIX/`nix-util-os`):
 | `eval-cache.cc` *(disk)* | `crates/nix-store-os/eval_cache_sqlite.blood` | 832 | `eval_cache_sqlite_tests.blood` (on-disk `eval-cache-v6` `Attributes` via pure-Blood `bsqlite`) |
 | `derivation-options.cc` | `crates/nix-store/derivation_options.blood` | 680 | `derivation_options_tests.blood` (`outputChecks`, `exportReferencesGraph`, features, both kinds of attributes, errors in the words of Nix) |
 | `parsed-derivations.cc` | `crates/nix-store/structured_attrs.blood` | 196 | `structured_attrs_tests.blood` (`.attrs.json` and `.attrs.sh`, results from `nix 2.35.6`) |
+| `local-store.cc` *(subset)* | `crates/nix-store-os/local_store.blood` | 1,674 | `local_store_tests.blood` (layout, `big-lock`, registering paths, roots, signatures) |
+| `misc.cc` *(`queryMissing`)* | `crates/nix-store-os/plan.blood` | 458 | `plan_tests.blood` (what to fetch and to build, with caches that lack something) |
+| `build/substitution-goal.cc` | `crates/nix-store-os/substitute.blood` | 319 | `substitute_tests.blood` (priorities, signatures, hashes, damaged and missing NARs) |
+| `build/worker.cc`, `build/derivation-goal.cc`, `build/derivation-building-goal.cc`, `build/derivation-check.cc` | `crates/nix-store-os/{realise,build_job}.blood` | 592 + 454 + 1,424 + 204 | `realise_tests.blood`, `build_job_tests.blood` (order, failures, rules for outputs, `--check`) |
+| `build/build-log.cc` | `crates/nix-store-os/build_log.blood` | 56 | `build_log_tests.blood` (lines, `\r`, `@nix` notes, limits) |
+| `builtins/fetchurl.cc` | `crates/nix-store-os/fetch_url.blood` | 95 | `fetch_url_tests.blood` (mirrors, `unpack`, `executable`, `file:`) |
+| `unix/build/derivation-builder.cc`, `build/derivation-env-desugar.cc` | `crates/nix-builder/environment.blood` | 1,833 + 62 | `environment_tests.blood` (the variables of a builder, results from `nix 2.35.6`) |
+| `linux/build/linux-derivation-builder.cc` | `crates/nix-builder/linux_sandbox.blood` | 989 | `linux_sandbox_tests.blood` (mounts, system call filter, each step alone) |
+| `posix-fs-canonicalise.cc`, `archive.cc` *(files)* | `crates/nix-util-os/store_files.blood` | — | `store_files_tests.blood` (NAR to files and back, without a tree in between) |
 
 ### 6.5 — `libexpr` *(zero-FFI `nix_expr` crate started)*
 
@@ -228,17 +237,19 @@ Remaining in 6.2 (deferred POSIX/`nix-util-os`):
 | `print-ambiguous.cc` | `crates/nix-expr/print_ambiguous.blood` | 114 | `print_ambiguous_tests.blood` (`<LAMBDA>`, `<PRIMOP>`, `<PRIMOP-APP>`, sorted attrs, `«repeated»`, depth guard) |
 | `eval-cache.cc` | `crates/nix-expr/eval_cache.blood` | 832 | `eval_cache_tests.blood` (`eval-cache-v6` `AttrType` `0..8` tags, `set_attrs` sealing + stale `Missing` purge, context strings) |
 | `eval-profiler.cc` | `crates/nix-expr/eval_profiler.blood` | 365 | `eval_profiler_tests.blood` (`FrameInfo` symbolization, folded flamegraph lines, sampling interval throttling) |
-| `get-drvs.cc` | `crates/nix-expr/get_drvs.blood` | 475 | `get_drvs_tests.blood` (`PackageInfo` extraction, `check_meta`, `outputs`/`meta.outputsToInstall`, `.drv` check) |
+| `get-drvs.cc` | `crates/nix-expr/get_drvs.blood`, `vm/packages.blood` | 475 | `get_drvs_tests.blood` (`PackageInfo` extraction, `check_meta`, `outputs`/`meta.outputsToInstall`, `.drv` check), `packages_tests.blood` (what `nix-build` finds in a value) |
 | `value/context.cc` | `crates/nix-expr/string_context.blood` | 115 | `string_context_tests.blood` (`Opaque`/`DrvDeep`/`Built`, `dynamic-derivations` gate, sorted dedup set) |
 | `nixexpr.hh` *(arena AST)* | `crates/nix-expr/ast.blood` | — | `ast_tests.blood` (`ExprId` arena, exact spans, S-expression snapshot formatter) |
 | `parser/` *(single-pass AST)* | `crates/nix-expr/parser.blood` | — | `parser_tests.blood` (precedence, lambdas, `let`/`rec`/`inherit`/`with`, `${...}`, exact `line:col` spans) |
-| `eval.cc`, `primops.cc`, `primops/`, `nixexpr.cc`, `parser/`, `print.cc` | `crates/nix-expr/vm/` (`34` modules) | — | `vm/*_tests.blood` (results from `nix 2.35.6`), `scripts/lang_suite.sh`, `scripts/nixpkgs_parity.sh` |
+| `eval.cc`, `primops.cc`, `primops/`, `nixexpr.cc`, `parser/`, `print.cc` | `crates/nix-expr/vm/` (`36` modules) | — | `vm/*_tests.blood` (results from `nix 2.35.6`), `scripts/lang_suite.sh`, `scripts/nixpkgs_parity.sh` |
 | `libfetchers`, `libflake`, `installable-flake.cc` | `crates/nix-expr/vm/{flakeref,registry,inputs,downloads,far_repos,mounts,flake,lockfile,command}.blood`, `crates/nix-fetchers/{git_source,git_attributes,unpack,zip_reader,tree_cache,remote}.blood` | — | a `*_tests.blood` for each (results from `nix 2.35.6`) |
 | `eval.cc` *(interface)* | `crates/nix-expr/thunk_eval.blood` | — | `thunk_eval_tests.blood` (lazy attrs/lists/let, mutual recursion, blackhole `InfiniteRecursion`, memoization, real lazy `tryEval`) |
 
-### 6.6 — `libcmd` / `nix` CLI *(3 CLIs live)*
+### 6.6 — `libcmd` / `nix` CLI *(4 CLIs live)*
 - `bloody-nix-hash` (`file`, `path`, `convert`; zero C FFI, `13/13` vs `nix 2.35.6`)
 - `bloody-nix-eval` (`--expr`, `--file`, `--flake`, `--json`, `--version` and the options of `nix-instantiate`; zero C FFI, lazy `nix_expr.vm`, `118` builtins, verified vs `nix eval` & `250/250` diff fuzz)
+- `bloody-nix-build` (what `nix-build` and `nix-instantiate` do, with a store of its own: `-A`, `--expr`, `--flake`, `--check`, `--dry-run`, `--instantiate`, `-k`, `-K`, `-j` and all settings; compared with `nix-build 2.35.6` in [spec/builds.md](../spec/builds.md))
+- `nix_cmd` is what the two have in common: options, `nix.conf`, and downloads with `curl` and `git`
 - `bloody-nix-store` (`ping`, `is-valid`, `path-info [--json]`, `query-valid-paths [--substitute]`, `nar-hash [--type]`, `fetch-cache`, `daemon`; live `nix-daemon` RPC v1.38 + Blood-native server + signed cache pull)
 
 ---
@@ -281,11 +292,12 @@ Goal: **vanilla BloodyOS** — rewrite only the Nix, minimal `nixpkgs`, and NixO
 - **B.8 Flakes and downloads *(done)*:** `getFlake`, `--flake`, `fetchTree`, `fetchGit`, `fetchTarball` and `fetchurl` with registries, lock files and a cache, in pure and restricted evaluations too. Design: [architecture](architecture.md#flakes-and-downloads), what is missing: [spec](../spec/syntax.md#5-known-differences).
 - **Exit gate:** `bloody-nix-eval` evaluates `lib/{trivial,lists,attrsets}.nix`, `.drv` ATerm goldens, `tests/lang/` (`9` suites), and `250/250` `scripts/diff_fuzz.py` cases vs `nix 2.35.6` *(met)*.
 
-### Phase C — Sandboxed Linux Builder (`crates/nix-builder`) *(C.1–C.3 done)*
+### Phase C — Sandboxed Linux Builder (`crates/nix-builder`) *(C.1–C.4 done)*
 - **C.1 Env & namespace plan:** `build_env.blood` (deterministic `HOME`/`TZ`/`SOURCE_DATE_EPOCH`/`PATH`/`TMPDIR`/`NIX_BUILD_CORES`, `__structuredAttrs` `.attrs.json`, FOD vs hermetic vs builtin classification) and `sandbox_plan.blood` (`CLONE_NEW*` bitmasks, read-only `/nix/store` binds, writable `/build`, minimal `/proc` & `/dev`, `uid_map`/`gid_map`, `pivot_root` plan, offline-vs-FOD network gate).
 - **C.2 Verification & atomic promotion:** `output_scanner.blood` (reuses `nix_util.fs_nar`, `nix_store.path_references.scan_bytes`, `nix_store.content_address`, and `nix_store_os.posix_fs_canonicalise` for FOD hash checks, runtime ref scanning, `0444`/`0555` + `mtime=1`, and idempotent atomic store rename).
 - **C.3 Local hermetic builder:** `local_builder.blood` (scrubbed deterministic env, staged output remapping, `.attrs.json`, log capture, ref scanning, atomic store promotion).
-- **Exit gate:** Multi-step derivation (`step1 -> step2`) built twice into independent stores with bit-for-bit identical NAR hash/size and retained runtime reference *(met in `local_builder_tests.blood`)*.
+- **C.4 Builds from nixpkgs:** `bloody-nix-build` writes the derivations of an evaluation with everything that they need, fetches from binary caches what they have, builds the rest in the sandbox of Nix, and registers it. New are `nix_cmd`, `nix_expr.vm.{objects,packages}`, `nix_store.{derivation_options,structured_attrs}`, `nix_store_os.{local_store,plan,substitute,realise,build_job,build_log,fetch_url}`, `nix_builder.{environment,linux_sandbox}` and `nix_util_os.store_files`. Design: [architecture](architecture.md#builds), results and what is missing: [spec](../spec/builds.md), speed: [benchmarks](benchmarks.md#builds-2026-12-31--blood-0026-vs-nix-2356).
+- **Exit gate:** Multi-step derivation (`step1 -> step2`) built twice into independent stores with bit-for-bit identical NAR hash/size and retained runtime reference *(met in `local_builder_tests.blood`)*. `hello` from its source and whole NixOS systems give the same stores as `nix-build` *(met: `scripts/build_parity.py`)*.
 
 ### Phase D — Fetchers, Lockfiles & Binary Cache (`crates/nix-fetchers`) *(D.1–D.4 done)*
 - **D.1 Lockfiles:** `lockfile.blood` (`bloody.lock` v1 reader/writer + stock Nix `flake.lock` v7 reader with SRI `narHash` validation).
@@ -385,4 +397,4 @@ Explicitly scoped to **complete Nix language parity** + **working Blood-only bas
 
 ### Deferred
 - Non-Linux platform backends (`darwin/` `140`, `freebsd/` `125`, `windows/` `1,805`).
-- Building `nixpkgs` (`100k+` packages). Evaluating it works, see B.7. Missing for that: import from derivation, the references of store paths, and writing a `.drv` with everything it depends on: `bloody-nix-store build <file.nix>` leaves `inputDrvs` empty.
+- For `nixpkgs`, which `bloody-nix-build` can build (C.4): import from derivation, content-addressed derivations, builds on other machines, and the store of the machine itself. `bloody-nix-store build <file.nix>` is older and leaves `inputDrvs` empty.

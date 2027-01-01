@@ -43,6 +43,7 @@ bloody-nix/
 │   ├── bootstrap_check.sh
 │   ├── test_hooks.py
 │   ├── verify_stamp.py
+│   ├── build_parity.py
 │   ├── build_rootfs.sh
 │   ├── release_artifacts.sh
 │   ├── sync_stats.py
@@ -56,6 +57,7 @@ bloody-nix/
 │   ├── cleanup.sh
 │   └── bench.sh
 ├── spec/
+│   ├── builds.md
 │   ├── syntax.md
 │   └── store-paths.md
 ├── lib/
@@ -77,11 +79,15 @@ bloody-nix/
 │   ├── benchmarks.md
 │   └── roadmap.md
 └── crates/
+    ├── bloody-nix-build/
+    │   ├── package.blood
+    │   ├── build.blood
+    │   ├── instantiate.blood
+    │   ├── main.blood
+    │   └── *_tests.blood
     ├── bloody-nix-eval/
     │   ├── package.blood
     │   ├── main.blood
-    │   ├── options.blood
-    │   ├── remote.blood
     │   └── *_tests.blood
     ├── bloody-nix-store/
     │   ├── package.blood
@@ -110,9 +116,18 @@ bloody-nix/
     ├── bloody-nix-hash/
     │   ├── package.blood
     │   └── main.blood
+    ├── nix-cmd/
+    │   ├── package.blood
+    │   ├── evaluation.blood
+    │   ├── options.blood
+    │   ├── remote.blood
+    │   ├── settings.blood
+    │   └── *_tests.blood
     ├── nix-builder/
     │   ├── package.blood
     │   ├── build_env.blood
+    │   ├── environment.blood
+    │   ├── linux_sandbox.blood
     │   ├── local_builder.blood
     │   ├── output_scanner.blood
     │   ├── sandbox_plan.blood
@@ -180,6 +195,8 @@ bloody-nix/
     │       ├── lists.blood
     │       ├── lockfile.blood
     │       ├── mounts.blood
+    │       ├── objects.blood
+    │       ├── packages.blood
     │       ├── parser.blood
     │       ├── paths.blood
     │       ├── prims.blood
@@ -248,13 +265,20 @@ bloody-nix/
     │   └── *_tests.blood
     ├── nix-store-os/
     │   ├── package.blood
+    │   ├── build_job.blood
+    │   ├── build_log.blood
     │   ├── eval_cache_sqlite.blood
+    │   ├── fetch_url.blood
+    │   ├── local_store.blood
     │   ├── mmap_index.blood
     │   ├── nar_info_disk_cache_sqlite.blood
     │   ├── optimise_store.blood
     │   ├── path_locks.blood
+    │   ├── plan.blood
+    │   ├── realise.blood
     │   ├── sqlite_helpers.blood
     │   ├── sqlite_store.blood
+    │   ├── substitute.blood
     │   ├── uds_remote_store.blood
     │   ├── daemon_server.blood
     │   └── *_tests.blood
@@ -270,6 +294,7 @@ bloody-nix/
     │   ├── posix_fs_canonicalise.blood
     │   ├── processes_os.blood
     │   ├── signals_os.blood
+    │   ├── store_files.blood
     │   ├── stream_descriptor.blood
     │   ├── users.blood
     │   └── *_tests.blood
@@ -367,7 +392,7 @@ bloody-nix/
 
 ## The evaluator: `nix_expr.vm`
 
-`bloody-nix-eval`, `bloody-nix-store build` and `bloody-switch` evaluate Nix with the modules in `crates/nix-expr/vm/`. The older `lexer`, `parser`, `ast` and `eval_core` next to them are only used by tests.
+`bloody-nix-eval`, `bloody-nix-build`, `bloody-nix-store build` and `bloody-switch` evaluate Nix with the modules in `crates/nix-expr/vm/`. The older `lexer`, `parser`, `ast` and `eval_core` next to them are only used by tests.
 
 | Step | Modules | What happens |
 |---|---|---|
@@ -376,15 +401,16 @@ bloody-nix/
 | Evaluate | `eval`, `prims`, `lists`, `strings`, `regex`, `convert`, `files`, `derivation` | `eval` runs a node, `force` evaluates a cell of the heap and stores the value there |
 | Fetch | `flakeref`, `registry`, `inputs`, `downloads`, `far_repos`, `mounts`, `flake`, `lockfile`, `command` | [Flakes](#flakes-and-downloads), `fetchTree` and the like |
 | Show | `print`, `unparse`, `session`, `value` | Values, expressions and errors in the words of Nix |
+| Build | `packages`, `objects` | Which derivations a value has, and how to make what they need, for [builds](#builds) |
 
 - **Values** are 64-bit words in one growing array (`heap`). Small integers, closures and unevaluated expressions fit in the word, so a binding, an argument or a list element costs 8 bytes. Nothing is freed before the evaluation ends. For a package or a NixOS system that still takes less memory than Nix with its collector ([benchmarks](benchmarks.md)).
 - **Identity.** Nix compares the addresses of values before their contents, so that `let f = x: x; in [ f ] == [ f ]` is true. Lists, sets and functions therefore stay in the cell they were made in, and copies refer to it.
 - **Laziness.** `<CODE>` and `«thunk»` show what has not been evaluated. Functions, `{ }` and constants such as `builtins.true` could be made at once, but Nix does it when something needs them, so they are unevaluated cells too (`LATE` in `code`).
 - **Order.** The attributes of a set are in the order in which their names were first seen, not in alphabetical order. A program can notice that through `builtins.deepSeq` and which error comes first, so `symbols` has the names that Nix makes at the start.
 - **Errors.** A value that failed keeps its error, as since Nix 2.34. The text is only made when something needs it.
-- **Files and the store.** Nothing is written to the store, like in `nix-instantiate --eval`: `store`, `derivation` and `files` compute what the paths would be, and reading one that is not there is an error, not `false` from `pathExists`. `paths` resolves symbolic links itself, because the messages of Nix depend on it.
-- **Settings.** The evaluator itself reads neither `nix.conf` nor the environment: `crates/bloody-nix-eval/options.blood` does, and sets what matters here (`Vm.set_search_path`, `set_store_dir`, `set_system`, `override_flake`, `Vm.fetch` and some other fields).
-- **Limits.** Function calls can nest 10,000 deep, as in Nix, or as `--max-call-depth` says. `bloody-nix-eval` evaluates on a thread of its own with a stack of 1 GiB, of which only the used part takes memory.
+- **Files and the store.** Nothing is written to the store, like in `nix-instantiate --eval`: `store`, `derivation` and `files` compute what the paths would be, and reading one that is not there is an error, not `false` from `pathExists`. A program that builds something calls `Vm.keep_objects` first. Then `objects` remembers how to make the files for these paths, and the program writes those that it needs. `paths` resolves symbolic links itself, because the messages of Nix depend on it.
+- **Settings.** The evaluator itself reads neither `nix.conf` nor the environment: `crates/nix-cmd/settings.blood` does, and sets what matters here (`Vm.set_search_path`, `set_store_dir`, `set_system`, `override_flake`, `Vm.fetch` and some other fields).
+- **Limits.** Function calls can nest 10,000 deep, as in Nix, or as `--max-call-depth` says. `bloody-nix-eval` and `bloody-nix-build` evaluate on a thread of their own with a stack of 1 GiB, of which only the used part takes memory.
 
 What differs from Nix 2.35.6 on purpose is in [spec/syntax.md](../spec/syntax.md#5-known-differences).
 
@@ -401,11 +427,34 @@ What differs from Nix 2.35.6 on purpose is in [spec/syntax.md](../spec/syntax.md
 
 - **Nothing is copied.** Nix copies every input to its store. Here a directory on this machine stays where it is, and what was downloaded stays in the cache: `mounts` leads the store path there. So flakes work without a store that can be written.
 - **Git.** `nix_fetchers.git_source` reads the index and the commits of a repository itself. Of a work tree, only the files that Git knows count, and `mounts` hides the others. `git_attributes` says what has `export-ignore`. It follows libgit2, which Nix uses and which does not always agree with `git archive`. Whether a work tree is dirty follows libgit2 too, and not `git status`: submodules never count, and a file with another size than in the index always does.
-- **Other machines.** The evaluator asks the service `nix_fetchers.remote.Remote` for what is not on this machine, and a program decides what is behind it. For `bloody-nix-eval` these are the programs `curl` and `git` (`crates/bloody-nix-eval/remote.blood`), so nothing in this repository has to know about TLS. `curl` gets its options through a pipe, because everybody on a machine can see the arguments of a program and a URL can have a password. The other programs and the tests use `Remote.None`, which refuses.
+- **Other machines.** The evaluator asks the service `nix_fetchers.remote.Remote` for what is not on this machine, and a program decides what is behind it. For `bloody-nix-eval` and `bloody-nix-build` these are the programs `curl` and `git` (`crates/nix-cmd/remote.blood`), so nothing in this repository has to know about TLS. `curl` gets its options through a pipe, because everybody on a machine can see the arguments of a program and a URL can have a password. The other programs and the tests use `Remote.None`, which refuses.
 - **Cache.** `nix_fetchers.tree_cache` keeps the files by their hash, what is known about an input, and copies of repositories. It is in `~/.cache/bloody-nix`, or where `$XDG_CACHE_HOME` says, and all of it can be deleted. Nix has another one with paths in its store, and neither reads that of the other.
 - **Archives.** `nix_fetchers.unpack` reads tar files, compressed or not, and `zip_reader` zip files. The hash of an archive's files is in lock files, so they have to be exactly those that libarchive gives to Nix. It has rules for everything that two programs could understand differently: a name that comes twice, headers in an unusual order, a directory at the end of a zip file that says something else than the headers in front of the files, or no directory because the name of the archive does not end with `.zip`. Nothing is written outside of the directory, and a damaged archive is an error instead of a part of the files.
 - **Pure and restricted evaluation.** `mounts` also knows which paths can be read then: inputs, and what something allowed before.
 - **Lock files** are only read. If one is missing or does not fit to the `flake.nix`, the missing inputs are looked up and the result is forgotten afterwards, with the warning that Nix has for `--no-write-lock-file`.
+
+## Builds
+
+`bloody-nix-build` does what `nix-build` does, with a store of its own. [spec/builds.md](../spec/builds.md) says how well, and what differs.
+
+| Step | Modules | What happens |
+|---|---|---|
+| Evaluate | `nix_cmd`, `nix_expr.vm` | Options and settings say what to evaluate, and `Vm.packages` finds the derivations in the value |
+| Write | `bloody_nix_build.instantiate`, `nix_expr.vm.objects` | The derivations get into the store with everything that they need: other derivations, sources and texts |
+| Plan | `nix_store_os.plan` | What binary caches have, and what is left to build |
+| Fetch | `nix_store_os.substitute` | Store paths come from binary caches, after a look at their signatures and hashes |
+| Build | `nix_store_os.realise`, `build_job`, `build_log`, `fetch_url` | One job for each derivation, those first that others need, and several next to each other |
+| Run | `nix_builder.environment`, `linux_sandbox` | The builder gets its variables, its files and a sandbox |
+| Register | `nix_store_os.realise`, `local_store`, `nix_util_os.store_files` | The outputs are compared with the rules of the derivation, and get into the store and its database |
+
+- **The store** is a directory with the layout and the database of Nix, so Nix can use it too, with `--store 'local?root=<dir>'`. The store of the machine itself is refused: nobody should trust it to a program as young as this one. While `bloody-nix-build` uses a store it holds the lock `db/big-lock`, for which Nix waits.
+- **One thread uses the database.** A job knows everything from the start, and gives back what it has made. Something is registered when its files are complete, so a program that is killed can leave files that nobody knows, but no path in the database without its files.
+- **Only what is needed.** Nix writes every derivation that an evaluation sees. Here, those get into the store that the result needs.
+- **The sandbox** is that of Nix, but Blood has no calls for namespaces and mounts, and this repository has no C. So the programs of util-linux do that part: `unshare`, `nsenter`, `mount`, `umount`, `pivot_root`, `setpriv`, `setsid`, `setarch` and `prlimit`. Between them the program starts itself again, with `__sandbox` as its first argument. Each step becomes the next one, until the builder is process 1 of its own namespaces. Nobody has to be root for that. If the program dies, so does everything in the sandbox.
+- **Older parts.** `bloody-nix-store build` and the daemon still use `build_env`, `sandbox_plan`, `sandbox_runner` and `local_builder`, which came first and know less: no filter for system calls, no time limits, no rules for outputs, and only a part of `__structuredAttrs`.
+- **Binary caches** are asked for all store paths at once that are equally far from the result, because each question takes its time. The files come through the service `Remote`, as for [flakes](#flakes-and-downloads). A NAR is unpacked straight from memory to files, without a tree in between.
+- **`builtin:fetchurl`**, with which nixpkgs starts from nothing, is a build without a builder: `fetch_url` downloads the file. It sees no more of the machine than a builder.
+- **Words.** The plan, the errors, the exit codes and the log files are those of Nix.
 
 ## Conventions
 
@@ -458,8 +507,8 @@ What differs from Nix 2.35.6 on purpose is in [spec/syntax.md](../spec/syntax.md
 | `nar_cache` | On-disk `.ls`/`.nar` JSON cache + `Sync` | In-memory `Hash -> NarAccessor` cache (`get_or_insert<E>`, `insert_nar_bytes`) |
 | `logging` / `tee-logger` | Global `logger` ptr, `Activity` RAII, `ProgressBar` TTY, `handleJSONLogMessage` | Exact `ActivityType`/`ResultType` wire IDs, `@nix` JSON encoders, `MemoryLogger`, `TeeLogger` (stdout to first logger only) |
 | `args` | Virtual `Args`/`MultiCommand`/`RootArgs` dispatch, `glob`, `ifstream` shebang | Exact `parse_shebang_content` state machine, `expand_compound_flags`, `Completion`, `needs_completion` |
-| `compression` | `bzip2`, streaming `CompressionSink` | Pure-Blood `std.compress.gzip` + `std.compress.zstd` + `pkg/brotli` + `pkg/xz` (zero FFI) with `max_out` limit; others fail `UnsupportedAlgo` |
-| `bzip2` | `libbz2` C FFI | Only unpacks, block by block, for `nix_fetchers.unpack`. "Randomised" blocks, which nothing has written since 1997, are refused |
+| `compression` | Compressing with `bzip2`, streaming `CompressionSink` | Pure-Blood `std.compress.gzip` + `std.compress.zstd` + `pkg/brotli` + `pkg/xz` (zero FFI) with `max_out` limit; `bzip2` is only unpacked; others fail `UnsupportedAlgo` |
+| `bzip2` | `libbz2` C FFI | Only unpacks, block by block, for `nix_fetchers.unpack` and `compression`. "Randomised" blocks, which nothing has written since 1997, are refused |
 | `fs_sink` | `*at`-FD traversal, `fchmod`, `RestoreSinkHooks`, `preallocate-contents`, virtual vtables | Zero-FFI `std.sys.Fs` (`OpenHow.CreateNew`, `create_dir_mode`, `symlink`, `sync`), `RegularFileSink`, `NullFileSystemObjectSink`, `MemorySink` |
 | `file_descriptor` | `retryOnBlock`/`poll`, `fcntl`, `Pipe`/`SelfPipe`, `dupDescriptor`, `closeExtraFDs`, `copy_file_range`, `pty` `EIO` (deferred to Phase 6.2) | Zero-FFI `std.sys.Fs` (`read_full`, binary-safe `read_line`, `write_full`/`write_line`, `drain_fd`, `read_file`, 64 KiB `copy_fd_range`, `open_null_fd`, `sync_descriptor`) + shared `error.io_kind_label` |
 | `file_system` | `chmod`/`chmodIfNeeded`/`chown`, `getcwd` fallback, `setWriteTime`, `O_TMPFILE`/`mkstemp`/`getpid`, `AutoDelete` RAII | Zero-FFI `std.sys.Fs` (`base_name_of`, `is_in_dir`, `canon_path` w/ symlink limit 1024, `abs_path`, `replace_symlink`, `recursive_sync`, `copy_file`, `delete_path`) |

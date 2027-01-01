@@ -23,8 +23,9 @@
 
 ## Highlights
 
-- **226 modules · 619 / 619 library tests** across 7 library crates (`nix_util`, `nix_util_os`, `nix_store`, `nix_store_os`, `nix_expr`, `nix_builder`, `nix_fetchers`), all `118` builtins of Nix 2.35.6, and zero C FFI in the pure crates.
+- **242 modules · 720 / 720 library tests** across 8 library crates (`nix_util`, `nix_util_os`, `nix_store`, `nix_store_os`, `nix_expr`, `nix_builder`, `nix_fetchers`, `nix_cmd`), all `118` builtins of Nix 2.35.6, and zero C FFI in the pure crates.
 - **Evaluates real nixpkgs** — all 93,816 packages of nixpkgs 27.05pre, Python, Haskell and the other sets included, and three NixOS systems get the same `drvPath` as from `nix 2.35.6`, in less than half the time ([benchmarks](docs/benchmarks.md)). Flakes, lock files and downloads work as in Nix, import from derivation is still missing ([what differs](spec/syntax.md#5-known-differences)).
+- **Builds real packages** — `bloody-nix-build` fetches from binary caches and builds in the sandbox of Nix. `hello` from its source and whole NixOS systems give the same stores as from `nix-build 2.35.6`, down to every file and every row of the database, in half to three quarters of the time ([benchmarks](docs/benchmarks.md)). It has a store of its own and does not touch the one of the machine ([what differs](spec/builds.md)).
 - **Verified parity** vs `nix 2.35.6` — 20-op Blood-native `nix-daemon` RPC (`worker_protocol 1.38`, incl. kernel-sandboxed `BuildDerivation`), pure-Blood `bsqlite` DBs + checksum-verified `std.MmapTable` index, `gzip`/`zstd`/`brotli`/`xz` compression, exact NAR/SRI hashes, and `diff_fuzz.py` parity.
 - **Vanilla BloodyOS** — only the Nix, minimal `nixpkgs`, and NixOS layers needed to boot a declarative, reproducible base OS in Blood (`20M` WSL2 tarball, QEMU Linux `6.18.68` in `~3s`, stdin-pipelined zero-FFI `bloody-coreutils`, kernel `unshare`+`pivot_root` sandbox builder, `bloody-init` live control socket, **6/6 bit-for-bit** double-bootstrap on Blood `0.0.26`).
 
@@ -46,7 +47,7 @@ Median of `30` runs (`10` for Nix rebuild baseline) on NixOS-WSL (`--release --l
 | Phase | Scope | Status |
 |---|---|---|
 | Phase 1–5 | `libutil` foundations, CI, SHA-256/NAR, benchmarks, `bloody-nix-hash` | Complete |
-| Phase 6 | 6.1–6.6 `nix_util` (`85`) · `nix_util_os` (`12`) · `nix_store` (`46`) · `nix_store_os` (`9`) · `nix_expr` (`57`) · `nix_builder` (`5`) · `nix_fetchers` (`12`) · `bloody-nix-eval` | 226 modules · 619 / 619 tests |
+| Phase 6 | 6.1–6.6 `nix_util` (`85`) · `nix_util_os` (`13`) · `nix_store` (`46`) · `nix_store_os` (`16`) · `nix_expr` (`59`) · `nix_builder` (`7`) · `nix_fetchers` (`12`) · `nix_cmd` (`4`) · `bloody-nix-eval` · `bloody-nix-build` | 242 modules · 720 / 720 tests |
 | Phase A–F | Store/DBs/daemon RPC, lazy eval, builder, fetchers, `bloody-switch`, `bloody-init`, `build_rootfs.sh` | Complete |
 | Phase G | `tests/os/run.sh`, WSL2 + QEMU Linux `6.18.68` boot, `scripts/bootstrap_check.sh` | Complete (6/6 bit-for-bit self-hosting) |
 | Phase H | Minimal userland, `fetch-cache`, 13-op `daemon_server`, 29-cmd zero-FFI `bloody-coreutils` | Complete |
@@ -89,7 +90,7 @@ See [Getting Started](docs/getting-started.md) for the full CLI list, WSL2 smoke
 - [Getting Started](docs/getting-started.md) — setup, packages & CLIs, WSL2 & QEMU boot guides
 - [Roadmap](docs/roadmap.md) — phase breakdown, upstream C++ inventory, and remaining work
 - [Architecture](docs/architecture.md) — layout, conventions, and intentional C++ differences
-- [Specs](spec/syntax.md) — Nix syntax/builtins and [store path / NAR / `.drv` rules](spec/store-paths.md)
+- [Specs](spec/syntax.md) — Nix syntax/builtins, [store path / NAR / `.drv` rules](spec/store-paths.md) and [builds](spec/builds.md)
 - [Testing](tests/README.md) · [Benchmarks](docs/benchmarks.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)
 
 ## License

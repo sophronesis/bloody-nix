@@ -81,7 +81,7 @@ How the evaluator works is in [docs/architecture.md](../docs/architecture.md#the
 
 Not there yet:
 
-- Nothing is written to the store, as in `nix-instantiate --eval`, but here not with `--read-write-mode` either.
+- `bloody-nix-eval` writes nothing to the store, as `nix-instantiate --eval`, but not with `--read-write-mode` either. `bloody-nix-build --instantiate` writes derivations and what they need ([builds](builds.md)).
 - Import from derivation, unless the result is in the store already, and importing a `.drv` file.
 - The references of a store path, which only the database of the store knows. Nix adds those that a text in the store mentions to its context: here, there is a warning when that could be the case. It also has them in the name of a copy that `path` or `filterSource` make of a built package. Sources have no references.
 - `--show-trace`: the message is that of Nix, and so are the frames for functions, attributes, files and `addErrorContext`. For the operand of an operator or a builtin, Nix adds a frame such as "while evaluating a branch condition", and here the error has the place of that operand.

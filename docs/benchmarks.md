@@ -16,6 +16,21 @@ Wall time and peak memory for a `drvPath`, median of 11 runs (3 for NixOS) after
 - `--opt 3`, `--lto thin` and `BLOOD_CPU=native` gain nothing here. A build with `--pgo` takes 9% off the user time of the NixOS server.
 - Small expressions take 1.9 ms, nearly all of it to start the program (`nix-instantiate`: 20 ms).
 
+## Builds (`2026-12-31` · `blood 0.0.26` vs `nix 2.35.6`)
+
+Wall time from an empty store, in turn with Nix, on the same machine and with the same nixpkgs. The first three are the median of 7 runs, the others of 3. What binary caches have comes from one in a local directory, so no network counts. In the end both stores are the same.
+
+| | `nix-build` | `bloody-nix-build` | Ratio |
+|---|---:|---:|---:|
+| 1 build that writes a line to a file | 101 ms | **55 ms** | **1.8× faster** |
+| 100 of them, one at a time | **1.01 s** | 1.74 s | 0.6× |
+| 400 of them, 16 at a time | 3.97 s | **1.73 s** | **2.3× faster** |
+| `hello` from its source | 17.7 s | **13.3 s** | **1.3× faster** |
+| NixOS container (349 paths from the cache, 167 builds) | 17.8 s | **11.5 s** | **1.5× faster** |
+| NixOS machine | 26.9 s | **13.9 s** | **1.9× faster** |
+
+Nix makes the sandbox of a build with system calls, and `bloody-nix-build` with a dozen small programs, one after the other ([why](architecture.md#builds)). That takes 17 ms for each build and 10 ms in Nix, as long as nothing happens at the same time.
+
 ## Fresh Snapshot (`2026-12-30` · `blood 0.0.26` vs `nix 2.36.1+1` · `clang 23.1.7` · `--release --lto thin`)
 
 Measured on NixOS-WSL (`30×` median for CLIs/coreutils/no-ops, `10×` for `build` and Nix rebuild baseline; startup + execution):
