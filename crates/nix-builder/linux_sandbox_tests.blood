@@ -1,0 +1,177 @@
+namespace nix_builder.linux_sandbox
+
+// Tests for `nix_builder.linux_sandbox`: the filter, and what the steps are told. Whether a builder can get out
+// is a question for real builds.
+
+// ---- the filter ----
+
+/// What the kernel answers to a system call with a filter.
+priv fn verdict(filter: [u8], arch: u32, nr: u32, second: u32, third: u32) -> str {
+    let word: u32 = 0
+    let at: u64 = 0
+    // The kernel only takes programs that go forward, so this ends.
+    while (at + 1) * 8 <= filter.len() {
+        let i = filter[at * 8..at * 8 + 8]
+        let code = i[0].to_u32() | (i[1].to_u32() << 8)
+        let (yes, no) = (i[2].to_u64(), i[3].to_u64())
+        let k = i[4].to_u32() | (i[5].to_u32() << 8) | (i[6].to_u32() << 16) | (i[7].to_u32() << 24)
+        at += 1
+        match code {
+            0x20 => word = match k { 0 => nr, 4 => arch, 24 => second, 32 => third, _ => return "reads something else" }
+            0x15 => at += if word == k { yes } else { no }
+            0x45 => at += if (word & k) != 0 { yes } else { no }
+            0x54 => word = word & k
+            0x06 => return match k {
+                0x7fff_0000 => "yes"
+                0x0005_0001 => "EPERM"
+                0x0005_005f => "ENOTSUP"
+                0x8000_0000 => "killed"
+                _ => "something else"
+            }
+            _ => return "unknown instruction"
+        }
+    }
+    "no answer"
+}
+
+priv const X86_64: u32 = 0xC000_003E
+priv const I386: u32 = 0x4000_0003
+priv const AARCH64: u32 = 0xC000_00B7
+priv const ARM: u32 = 0x4000_0028
+
+test "linux_sandbox: no setuid files, and no extended attributes" {
+    // The numbers are from the tables of the kernel.
+    let kinds = [
+        // chmod, fchmod, fchmodat, fchmodat2, setxattr, flistxattr, and two that have nothing to do with it.
+        (std.os.CpuArch.X86_64, X86_64, 90u32, 91u32, 268u32, 188u32, 196u32, 0u32, 257u32),
+        (std.os.CpuArch.X86_64, I386, 15, 94, 306, 226, 234, 3, 295),
+        (std.os.CpuArch.Aarch64, ARM, 15, 94, 333, 226, 234, 3, 322),
+    ]
+    for (cpu, arch, chmod, fchmod, fchmodat, first, last, read, openat) in kinds {
+        let f = filter_for(known_calls(cpu))
+        let filter = f.view_of()
+        for nr in [chmod, fchmod] {
+            assert verdict(filter, arch, nr, 0o755, 0) == "yes"
+            assert verdict(filter, arch, nr, 0o1777, 0o6000) == "yes"
+            for mode in [0o4755u32, 0o2755, 0o6000, 0o10_4644] { assert verdict(filter, arch, nr, mode, 0) == "EPERM" }
+        }
+        for nr in [fchmodat, 452] {
+            assert verdict(filter, arch, nr, 0o6000, 0o755) == "yes"
+            for mode in [0o4755u32, 0o2755, 0o6000] { assert verdict(filter, arch, nr, 0, mode) == "EPERM" }
+        }
+        for nr in first..last + 1 { assert verdict(filter, arch, nr, 0, 0) == "ENOTSUP" }
+        for nr in [first - 1, last + 1, read, openat, 1000] { assert verdict(filter, arch, nr, 0o6000, 0o6000) == "yes" }
+    }
+}
+
+test "linux_sandbox: the filter knows all that a processor can run" {
+    let x86 = filter_for(known_calls(.X86_64))
+    // Programs for x32 set one bit in the number of every call.
+    assert verdict(x86.view_of(), X86_64, 0x4000_0000 | 90, 0o4755, 0) == "EPERM"
+    assert verdict(x86.view_of(), X86_64, 0x4000_0000 | 90, 0o755, 0) == "yes"
+    assert verdict(x86.view_of(), X86_64, 0x4000_0000 | 191, 0, 0) == "ENOTSUP"
+    let arm = filter_for(known_calls(.Aarch64))
+    assert verdict(arm.view_of(), AARCH64, 52, 0o4755, 0) == "EPERM"
+    assert verdict(arm.view_of(), AARCH64, 53, 0, 0o4755) == "EPERM"
+    assert verdict(arm.view_of(), AARCH64, 53, 0o4755, 0o755) == "yes"
+    for nr in 5..14u32 { assert verdict(arm.view_of(), AARCH64, nr, 0, 0) == "ENOTSUP" }
+    // `openat` on x86 has another meaning here.
+    assert verdict(arm.view_of(), AARCH64, 257, 0, 0) == "yes"
+    for (filter, arch) in [(x86, AARCH64), (arm, X86_64)] { assert verdict(filter.view_of(), arch, 0, 0, 0) == "killed" }
+}
+
+// ---- the steps ----
+
+priv fn tools() -> Tools {
+    Tools {
+        helper: "/self", unshare: "/u/unshare", nsenter: "/u/nsenter", setpriv: "/u/setpriv", setsid: "/u/setsid", setarch: "/u/setarch",
+        prlimit: "/u/prlimit", mount: "/u/mount", umount: "/u/umount", pivot_root: "/u/pivot_root", rm: "/u/rm", chmod: "/u/chmod",
+        shell: "", hostname: "/u/hostname", filters: true, warnings: [],
+    }
+}
+
+priv fn request(dir: str) -> Request {
+    let start = nix_builder.environment.Start {
+        program: "/bin/sh", argv: ["sh", "-c", "echo $$out\nexit"], env: [("A", "1 = 1"), ("out", "/nix/store/x")], files: [(".attrs.json", "{}")],
+    }
+    Request { dir: dir.clone(), start: start, store_dir: "/nix/store", paths: [], platform: "x86_64-linux", network: false, kvm: false, shm_size: "50%" }
+}
+
+test "linux_sandbox: the programs that become the builder" {
+    let (t, r) = (tools(), request("/d"))
+    let first = "/u/setpriv --pdeathsig KILL /u/unshare --user --map-root-user --mount --propagation private --uts --ipc --pid"
+    let second = "/u/prlimit --core=0: -- /u/setpriv --no-new-privs"
+    let last = "-- /u/unshare --user --map-user=1000 --map-group=100 --wd /d/root/build -- /self __sandbox start /d"
+    assert std.text.join(first_steps(t, r), " ") == "$first --net --fork --kill-child -- /self __sandbox init /d"
+    assert std.text.join(second_steps(t, r), " ") == "/u/setsid /u/setarch --addr-no-randomize -- $second --seccomp-filter /d/filter $last"
+    // A download may use the network of the machine.
+    r.network = true
+    assert std.text.join(first_steps(t, r), " ") == "$first --fork --kill-child -- /self __sandbox init /d"
+    t.filters = false
+    for (platform, kernel) in [("i686-linux", "i686 "), ("armv7l-linux", "armv7l "), ("armv6l-linux", "armv7l "), ("aarch64-linux", "")] {
+        r.platform = platform.clone()
+        assert std.text.join(second_steps(t, r), " ") == "/u/setsid /u/setarch $kernel--addr-no-randomize -- $second $last"
+    }
+    t.shell = "/bin/sh"
+    assert first_steps(t, r)[0..5] == ["/bin/sh", "-c", "umask 022; exec \"$$@\"", "sh", "/u/setpriv"]
+}
+
+test "linux_sandbox: the root of a builder" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let dir = "/tmp/bloody_nix_linux_sandbox"
+        remove(tools(), dir)?
+        for d in ["$dir/input/a dir", "$dir/machine"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.Fs.write("$dir/machine/file", std.bytes.of_str("x"))?
+        std.sys.Fs.symlink("a dir/there", "$dir/input/link")?
+        let r = request("$dir/build")
+        r.paths = [("$dir/input/a dir", "/nix/store/a dir"), ("$dir/input/link", "/nix/store/link"), ("$dir/machine/file", "/bin/sh")]
+        make_root(tools(), r)?
+
+        let root = "$dir/build/root"
+        let mounts = std.sys.Fs.read_text("$dir/build/fstab")?
+        for line in [
+            "$root $root none bind 0 0", "$dir/build/build $root/build none bind 0 0", "none $root/proc proc defaults 0 0",
+            "none $root/dev/shm tmpfs size=50% 0 0", "/dev/null $root/dev/null none bind 0 0",
+            // Only `ro` keeps a builder from its inputs.
+            "$dir/input/a\\040dir $root/nix/store/a\\040dir none bind,ro,nosuid 0 0", "$dir/machine/file $root/bin/sh none bind,ro,nosuid 0 0",
+        ] { assert std.text.contains(mounts, "$line\n") }
+        // A mount would follow a link.
+        assert !std.text.contains(mounts, "link")
+        assert std.sys.Fs.read_link("$root/nix/store/link")? == "a dir/there"
+        assert !std.text.contains(mounts, "/etc/")
+        assert !std.text.contains(mounts, "kvm")
+
+        assert std.sys.Fs.read_text("$root/etc/hosts")? == "127.0.0.1 localhost\n::1 localhost\n"
+        assert std.sys.Fs.read_text("$root/etc/group")? == "root:x:0:\nnixbld:!:100:\nnogroup:x:65534:\n"
+        assert (std.sys.Fs.lstat("$root/etc")?.mode & 0o7777) == 0o555
+        assert (std.sys.Fs.lstat("$root/tmp")?.mode & 0o7777) == 0o1777
+        assert (std.sys.Fs.lstat("$root/nix/store")?.mode & 0o7777) == 0o1775
+        assert (std.sys.Fs.lstat("$dir/build/build")?.mode & 0o7777) == 0o700
+        assert std.sys.Fs.read_text("$dir/build/build/.attrs.json")? == "{}"
+
+        // The notes for the steps, which nothing in a derivation can confuse.
+        assert notes("$dir/build/start")? == ["/bin/sh", "3", "sh", "-c", "echo $$out\nexit", "A=1 = 1", "out=/nix/store/x"]
+        let init = notes("$dir/build/init")?
+        assert init[0..4] == ["/u/mount", "/u/hostname", "loopback", "/u/setsid"]
+        // `etc` is closed, that is no problem.
+        remove(tools(), "$dir/build")?
+        assert std.sys.Fs.list(dir)?.len() == 2
+        remove(tools(), dir)?
+        assert !std.sys.Fs.exists(dir)?
+    }
+}
+
+test "linux_sandbox: paths in a table of mounts" {
+    assert escaped("/a/b") == "/a/b"
+    assert escaped("/a b\tc\\d\ne") == "/a\\040b\\011c\\134d\\012e"
+}
+
+test "linux_sandbox: the steps are not for users" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Stdio.Capture } {
+        for (args, said) in [(["init"].to_vec(), "'__sandbox' is not for users"), (["other", "x"].to_vec(), "unknown step 'other'")] {
+            assert step(args) == 1
+            assert std.sys.Stdio.Capture.stderr_text()? == "error: $said\n"
+            std.sys.Stdio.Capture.clear_stderr()
+        }
+    }
+}

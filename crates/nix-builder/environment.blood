@@ -1,0 +1,100 @@
+namespace nix_builder.environment
+
+// What a builder starts with, for every derivation that nixpkgs has: variables, files and arguments.
+// `DerivationBuilderImpl::initEnv` in `src/libstore/unix/build/derivation-builder.cc`, and
+// `src/libstore/build/derivation-env-desugar.cc`.
+
+/// What to know about a build besides its derivation.
+pub struct Setting {
+    pub store_dir: str
+    /// How many processors the builder may use.
+    pub cores: u64
+    /// The names of the outputs and their store paths.
+    pub outputs: Vec<(str, str)>
+    /// What goes to the names in `exportReferencesGraph`.
+    pub graphs: Vec<(str, Vec<nix_store.structured_attrs.PathFacts>)>
+    /// The variables of this program, for `impureEnvVars`.
+    pub ambient: std.sys.EnvMap
+}
+
+/// What a builder starts with.
+pub struct Start {
+    pub program: str
+    /// The arguments. The first one is the name of the program.
+    pub argv: Vec<str>
+    /// The variables in the order of their names.
+    pub env: Vec<(str, str)>
+    /// The names and contents of files in the directory of the build.
+    pub files: Vec<(str, str)>
+}
+
+/// The text that stands for the path of an output as long as nobody knows it: `placeholder`.
+pub fn placeholder(output: str) -> str {
+    "/${nix_util.hash.hash_str(.SHA256, "nix-output:$output").to_str(.Nix32, false)}"
+}
+
+pub fn prepare(
+    drv: nix_store.derivations.Derivation, options: nix_store.derivation_options.Options, s: Setting,
+) -> Start fails { nix_store.derivation_options.BadOption } {
+    let build_dir = nix_builder.build_env.DEFAULT_BUILD_TOP
+    let env: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let files: Vec<(str, str)> = []
+    let _ = env.insert("PATH", nix_builder.build_env.DEFAULT_PATH.clone())
+    let _ = env.insert("HOME", nix_builder.build_env.DEFAULT_HOME.clone())
+    let _ = env.insert("NIX_STORE", s.store_dir.clone())
+    let _ = env.insert("NIX_BUILD_CORES", "${s.cores}")
+    if options.structured {
+        let json = nix_store.derivation_options.env_value(drv, nix_store.derivation_options.JSON_VAR) ?? "{}"
+        let attrs = nix_store.structured_attrs.prepare(json, s.outputs, s.graphs)?
+        files.push((".attrs.sh", nix_store.structured_attrs.to_shell(attrs)?))
+        files.push((".attrs.json", nix_store.structured_attrs.to_json(attrs)))
+        let _ = env.insert("NIX_ATTRS_SH_FILE", "$build_dir/.attrs.sh")
+        let _ = env.insert("NIX_ATTRS_JSON_FILE", "$build_dir/.attrs.json")
+    } else {
+        for (name, value) in drv.env {
+            if options.pass_as_file.contains(name) {
+                let file = ".attr-${nix_util.hash.hash_str(.SHA256, name).to_str(.Nix32, false)}"
+                files.push((file.clone(), value.clone()))
+                let _ = env.insert("${name}Path", "$build_dir/$file")
+            } else {
+                let _ = env.insert(name.clone(), value.clone())
+            }
+        }
+        for (file, facts) in s.graphs { files.push((file.clone(), graph_text(facts))) }
+    }
+    for name in ["NIX_BUILD_TOP", "TMPDIR", "TEMPDIR", "TMP", "TEMP", "PWD"] { let _ = env.insert(name.clone(), build_dir.clone()) }
+    if drv.is_fixed() {
+        let _ = env.insert("NIX_OUTPUT_CHECKED", "1")
+        for name in options.impure_env_vars { let _ = env.insert(name.clone(), s.ambient.get(name) ?? "") }
+    }
+    let _ = env.insert("NIX_LOG_FD", "2")
+    let _ = env.insert("TERM", nix_builder.build_env.DEFAULT_TERM.clone())
+
+    let filled: Vec<(str, str)> = [(placeholder(name), path.clone()) for (name, path) in s.outputs]
+    let slash = std.bytes.rfind_byte(drv.builder, '/')
+    let argv: Vec<str> = [if slash is .Some(at) { drv.builder[at + 1..drv.builder.len()].clone() } else { drv.builder.clone() }]
+    for a in drv.args { argv.push(fill(filled, a)) }
+    Start {
+        program: drv.builder.clone(),
+        argv: argv,
+        env: [(name.clone(), fill(filled, value)) for (name, value) in env.entries_cloned()],
+        files: [(name.clone(), fill(filled, text)) for (name, text) in files],
+    }
+}
+
+/// Puts the paths of the outputs in place of what stands for them.
+priv fn fill(paths: [(str, str)], text: str) -> str {
+    let out = text.clone()
+    for (from, to) in paths { if std.text.contains(out, from) { out = std.text.replace(out, from, to) } }
+    out
+}
+
+/// Store paths and what they refer to: `makeValidityRegistration` without hashes.
+priv fn graph_text(facts: [nix_store.structured_attrs.PathFacts]) -> str {
+    let out: Vec<str> = []
+    for f in facts {
+        out.push("${f.path}\n\n${f.references.len()}\n")
+        for r in f.references { out.push("$r\n") }
+    }
+    std.text.join(out, "")
+}

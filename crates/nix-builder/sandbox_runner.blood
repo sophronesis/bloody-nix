@@ -73,7 +73,8 @@ priv fn is_exec_path(candidate: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn find_host_tool(name: str, ep: nix_util.executable_path.ExecutablePath) -> Option<str> needs { std.sys.Fs } {
+/// Finds a program of the host, and never one of the setuid wrappers of NixOS if there is another one.
+pub fn find_host_tool(name: str, ep: nix_util.executable_path.ExecutablePath) -> Option<str> needs { std.sys.Fs } {
     // Prefer NixOS real util-linux/coreutils binaries over `/run/wrappers/bin`
     // setuid wrappers (which cannot execute inside `pivot_root`).
     let nixos_bin = nix_util.fs_nar.join_path("/run/current-system/sw/bin", name)

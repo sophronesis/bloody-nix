@@ -1,0 +1,182 @@
+namespace nix_builder.environment
+
+// Tests for `nix_builder.environment`. What a builder has to start with is what builders of Nix 2.35.6 have printed.
+
+/// The variables as a shell prints them.
+priv fn shown(env: [(str, str)]) -> str { std.text.join(["$name='$value'\n" for (name, value) in env], "") }
+
+priv fn setting(outputs: [(str, str)]) -> Setting fails { std.Malformed } {
+    Setting {
+        store_dir: "/nix/store",
+        cores: 4,
+        outputs: [(name.clone(), path.clone()) for (name, path) in outputs],
+        graphs: [],
+        ambient: std.sys.EnvMap.from([("MY_VAR", "of the caller"), ("HOME", "/home/me")])?,
+    }
+}
+
+priv fn start_of(text: str, name: str, s: Setting) -> Start fails {
+    nix_store.derivations.DerivationError, nix_store.derivation_options.BadOption
+} {
+    let drv = nix_store.derivations.parse(nix_store.store_dir_config.default_config(), text, name)?
+    prepare(drv, nix_store.derivation_options.parse(drv)?, s)?
+}
+
+test "environment: a derivation with variables" {
+    let s = setting([("dev", "/nix/store/yiylmxc54crip5rxhqn9p8ml8ipvyycb-plain-dev"), ("out", "/nix/store/0x2db2pgnvzmxndqksr2dm8ywad79biy-plain")])?
+    let src = nix_store.structured_attrs.PathFacts {
+        path: "/nix/store/0bxkg0zprhk1nf3yxl5ivl9bjhzi48z3-src",
+        nar_hash: "sha256:1z73s65gd36y98kc7f1z53m0pylm34gvgddr7wigj4bv4g3gc2g7",
+        nar_size: 120,
+        closure_size: 120,
+        references: [],
+        ca: .Some("text:sha256:1lf969yddshzhld7sr1vbagr07bnygg99lgl6gk5kxcnp4z9wbcq"),
+    }
+    let top = nix_store.structured_attrs.PathFacts {
+        path: "/nix/store/38brridlnqf9jmp5zxr98rcvb71d2ry9-top",
+        nar_hash: "sha256:1p17vmq43l5lm09gqwbgkcdgkpvbcmfd5wqpp93nymwy19rpwxpz",
+        nar_size: 256,
+        closure_size: 496,
+        references: ["/nix/store/0bxkg0zprhk1nf3yxl5ivl9bjhzi48z3-src", "/nix/store/38brridlnqf9jmp5zxr98rcvb71d2ry9-top", "/nix/store/z4asv3j07d89ywjf8fxkn7sg6mf5s9q5-dep"],
+        ca: .None,
+    }
+    let dep = nix_store.structured_attrs.PathFacts {
+        path: "/nix/store/z4asv3j07d89ywjf8fxkn7sg6mf5s9q5-dep",
+        nar_hash: "sha256:00kjynz8n03652qccs76ivsvark3pr3dfr6w1ba3x7bx83kcknvv",
+        nar_size: 120,
+        closure_size: 120,
+        references: [],
+        ca: .None,
+    }
+    s.graphs = [("one", [src.clone(), top, dep]), ("two", [src])]
+    let start = start_of(r#"Derive([("dev","/nix/store/yiylmxc54crip5rxhqn9p8ml8ipvyycb-plain-dev","",""),("out","/nix/store/0x2db2pgnvzmxndqksr2dm8ywad79biy-plain","","")],[("/nix/store/b0bkw94q386ssf6iwwvhfxkzrdp7bbig-top.drv",["out"])],["/nix/store/0bxkg0zprhk1nf3yxl5ivl9bjhzi48z3-src"],"x86_64-linux","/bin/sh",["-c","export -p; echo args: \"$0\" \"$@\"; exit 3","zero","/02qcpld1y6xhs5gz9bchpxaw0xdhmsp5dv88lh25r2ss44kh8dxz/bin","x y",""],[("HOME","/h"),("NIX_BUILD_CORES","99"),("NIX_STORE","/elsewhere"),("PATH","/mine"),("TERM","vt100"),("TMP","/other"),("a","x y"),("b","1 two 1  "),("big","text /1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9"),("builder","/bin/sh"),("dev","/nix/store/yiylmxc54crip5rxhqn9p8ml8ipvyycb-plain-dev"),("exportReferencesGraph","one /nix/store/38brridlnqf9jmp5zxr98rcvb71d2ry9-top two /nix/store/0bxkg0zprhk1nf3yxl5ivl9bjhzi48z3-src"),("name","plain"),("out","/nix/store/0x2db2pgnvzmxndqksr2dm8ywad79biy-plain"),("outputs","out dev"),("passAsFile","big"),("ph","/02qcpld1y6xhs5gz9bchpxaw0xdhmsp5dv88lh25r2ss44kh8dxz"),("system","x86_64-linux")])"#, "plain", s)?
+    assert start.program == "/bin/sh"
+    assert start.argv.len() == 7
+    assert start.argv[0] == "sh"
+    assert std.text.join(start.argv.view_of()[3..7].to_vec(), " ") == "zero /nix/store/yiylmxc54crip5rxhqn9p8ml8ipvyycb-plain-dev/bin x y "
+    assert shown(start.env) == r#"HOME='/h'
+NIX_BUILD_CORES='99'
+NIX_BUILD_TOP='/build'
+NIX_LOG_FD='2'
+NIX_STORE='/elsewhere'
+PATH='/mine'
+PWD='/build'
+TEMP='/build'
+TEMPDIR='/build'
+TERM='xterm-256color'
+TMP='/build'
+TMPDIR='/build'
+a='x y'
+b='1 two 1  '
+bigPath='/build/.attr-1lak0mvllw8rv9i9ygkglvhqsq19qi9ynl4bi7gbf69ab5nzw89a'
+builder='/bin/sh'
+dev='/nix/store/yiylmxc54crip5rxhqn9p8ml8ipvyycb-plain-dev'
+exportReferencesGraph='one /nix/store/38brridlnqf9jmp5zxr98rcvb71d2ry9-top two /nix/store/0bxkg0zprhk1nf3yxl5ivl9bjhzi48z3-src'
+name='plain'
+out='/nix/store/0x2db2pgnvzmxndqksr2dm8ywad79biy-plain'
+outputs='out dev'
+passAsFile='big'
+ph='/nix/store/yiylmxc54crip5rxhqn9p8ml8ipvyycb-plain-dev'
+system='x86_64-linux'
+"#
+    assert start.files.len() == 3
+    assert start.files[0].0 == ".attr-1lak0mvllw8rv9i9ygkglvhqsq19qi9ynl4bi7gbf69ab5nzw89a"
+    assert start.files[0].1 == "text /nix/store/0x2db2pgnvzmxndqksr2dm8ywad79biy-plain"
+    assert start.files[1].0 == "one"
+    assert start.files[1].1 == r#"/nix/store/0bxkg0zprhk1nf3yxl5ivl9bjhzi48z3-src
+
+0
+/nix/store/38brridlnqf9jmp5zxr98rcvb71d2ry9-top
+
+3
+/nix/store/0bxkg0zprhk1nf3yxl5ivl9bjhzi48z3-src
+/nix/store/38brridlnqf9jmp5zxr98rcvb71d2ry9-top
+/nix/store/z4asv3j07d89ywjf8fxkn7sg6mf5s9q5-dep
+/nix/store/z4asv3j07d89ywjf8fxkn7sg6mf5s9q5-dep
+
+0
+"#
+    assert start.files[2].0 == "two"
+    assert start.files[2].1 == r#"/nix/store/0bxkg0zprhk1nf3yxl5ivl9bjhzi48z3-src
+
+0
+"#
+}
+
+test "environment: a derivation with structured attributes" {
+    let start = start_of(r#"Derive([("dev","/nix/store/5s9qy3jz4l5bcyjs3hwhin1kgqbghpgh-attrs-dev","",""),("out","/nix/store/dv0yiz25gp1gcfxg19hrj4nl9bbfwn5m-attrs","","")],[],[],"x86_64-linux","/bin/sh",["-c","export -p; echo args: \"$0\" \"$@\"; exit 3"],[("__json","{\"9lives\":1,\"_ok9\":\"yes\",\"big\":4294967297,\"builder\":\"/bin/sh\",\"deep\":{\"a\":{\"b\":1}},\"empty\":\"\",\"half\":1.5,\"huge\":9007199254740993,\"lines\":\"a\\nb\\tc\",\"list\":[1,\"two\",true,false,null],\"mixed\":[1,[2]],\"n\":42,\"name\":\"attrs\",\"neg\":-7,\"no\":false,\"none\":[],\"nothing\":null,\"obj\":{\"a\":1,\"b\":\"x\",\"c d\":\"e'f\"},\"odd-name\":1,\"outputs\":[\"out\",\"dev\"],\"ph\":\"/02qcpld1y6xhs5gz9bchpxaw0xdhmsp5dv88lh25r2ss44kh8dxz\",\"system\":\"x86_64-linux\",\"text\":\"it's \\\"x\\\" \\\\ $y\",\"tiny\":1e-30,\"unicode\":\"ä€😀\",\"whole\":2.0,\"yes\":true}"),("dev","/nix/store/5s9qy3jz4l5bcyjs3hwhin1kgqbghpgh-attrs-dev"),("out","/nix/store/dv0yiz25gp1gcfxg19hrj4nl9bbfwn5m-attrs")])"#, "attrs", setting([("dev", "/nix/store/5s9qy3jz4l5bcyjs3hwhin1kgqbghpgh-attrs-dev"), ("out", "/nix/store/dv0yiz25gp1gcfxg19hrj4nl9bbfwn5m-attrs")])?)?
+    assert shown(start.env) == r#"HOME='/homeless-shelter'
+NIX_ATTRS_JSON_FILE='/build/.attrs.json'
+NIX_ATTRS_SH_FILE='/build/.attrs.sh'
+NIX_BUILD_CORES='4'
+NIX_BUILD_TOP='/build'
+NIX_LOG_FD='2'
+NIX_STORE='/nix/store'
+PATH='/path-not-set'
+PWD='/build'
+TEMP='/build'
+TEMPDIR='/build'
+TERM='xterm-256color'
+TMP='/build'
+TMPDIR='/build'
+"#
+    assert start.files.len() == 2
+    assert start.files[0].0 == ".attrs.sh"
+    assert start.files[0].1 == r#"declare _ok9='yes'
+declare big=1
+declare builder='/bin/sh'
+declare empty=''
+declare huge=1
+declare lines='a
+b	c'
+declare -a list=(1 'two' 1  '' )
+declare n=42
+declare name='attrs'
+declare neg=-7
+declare no=
+declare -a none=()
+declare nothing=''
+declare -A obj=(['a']=1 ['b']='x' ['c d']='e'\''f' )
+declare -A outputs=(['dev']='/nix/store/5s9qy3jz4l5bcyjs3hwhin1kgqbghpgh-attrs-dev' ['out']='/nix/store/dv0yiz25gp1gcfxg19hrj4nl9bbfwn5m-attrs' )
+declare ph='/nix/store/5s9qy3jz4l5bcyjs3hwhin1kgqbghpgh-attrs-dev'
+declare system='x86_64-linux'
+declare text='it'\''s "x" \ $y'
+declare unicode='ä€😀'
+declare whole=2
+declare yes=1
+"#
+    assert start.files[1].0 == ".attrs.json"
+    assert start.files[1].1 == r#"{"9lives":1,"_ok9":"yes","big":4294967297,"builder":"/bin/sh","deep":{"a":{"b":1}},"empty":"","half":1.5,"huge":9007199254740993,"lines":"a\nb\tc","list":[1,"two",true,false,null],"mixed":[1,[2]],"n":42,"name":"attrs","neg":-7,"no":false,"none":[],"nothing":null,"obj":{"a":1,"b":"x","c d":"e'f"},"odd-name":1,"outputs":{"dev":"/nix/store/5s9qy3jz4l5bcyjs3hwhin1kgqbghpgh-attrs-dev","out":"/nix/store/dv0yiz25gp1gcfxg19hrj4nl9bbfwn5m-attrs"},"ph":"/nix/store/5s9qy3jz4l5bcyjs3hwhin1kgqbghpgh-attrs-dev","system":"x86_64-linux","text":"it's \"x\" \\ $y","tiny":1e-30,"unicode":"ä€😀","whole":2.0,"yes":true}"#
+}
+
+test "environment: a derivation with a fixed output sees variables of the caller" {
+    let start = start_of(r#"Derive([("out","/nix/store/6d1hby0aacgwa2jg1dw7xhnqc9ywf9bj-fixed","sha256","e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")],[],[],"x86_64-linux","/bin/sh",["-c","export -p; echo args: \"$0\" \"$@\"; exit 3"],[("MY_VAR","of the derivation"),("builder","/bin/sh"),("impureEnvVars","MY_VAR NOT_SET out"),("name","fixed"),("out","/nix/store/6d1hby0aacgwa2jg1dw7xhnqc9ywf9bj-fixed"),("outputHash","sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="),("system","x86_64-linux")])"#, "fixed", setting([("out", "/nix/store/6d1hby0aacgwa2jg1dw7xhnqc9ywf9bj-fixed")])?)?
+    assert shown(start.env) == r#"HOME='/homeless-shelter'
+MY_VAR='of the caller'
+NIX_BUILD_CORES='4'
+NIX_BUILD_TOP='/build'
+NIX_LOG_FD='2'
+NIX_OUTPUT_CHECKED='1'
+NIX_STORE='/nix/store'
+NOT_SET=''
+PATH='/path-not-set'
+PWD='/build'
+TEMP='/build'
+TEMPDIR='/build'
+TERM='xterm-256color'
+TMP='/build'
+TMPDIR='/build'
+builder='/bin/sh'
+impureEnvVars='MY_VAR NOT_SET out'
+name='fixed'
+out=''
+outputHash='sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='
+system='x86_64-linux'
+"#
+    assert start.files.is_empty()
+}
+
+test "environment: the placeholder of an output" {
+    assert placeholder("out") == "/1rz4g4znpzjwh1xymhjpm42vipw92pr73vdgl6xs1hycac8kf2n9"
+    assert placeholder("dev") == "/02qcpld1y6xhs5gz9bchpxaw0xdhmsp5dv88lh25r2ss44kh8dxz"
+}

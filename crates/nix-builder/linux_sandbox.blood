@@ -1,0 +1,671 @@
+namespace nix_builder.linux_sandbox
+
+// The sandbox in which Nix runs a builder on Linux: `ChrootLinuxDerivationBuilder` in
+// `src/libstore/linux/build/linux-derivation-builder.cc`. A builder sees its inputs, a store for its
+// outputs and a directory for its work, and nothing else of the machine.
+//
+// Blood has no calls for namespaces and mounts, so the programs of util-linux do that, and this program
+// starts itself again for the steps between them. Each step becomes the next one, until the builder is
+// process 1 of its own namespaces:
+//
+//     setpriv, unshare                                   the user becomes root in new namespaces
+//     this program: __sandbox init                       mounts, host name, network
+//     setsid, setarch, prlimit, setpriv, unshare         limits, and a user that is not root
+//     this program: __sandbox start                      waits for the last step from outside: a new root
+//     the builder
+//
+// If this program dies, the first `unshare` dies with it, and then everything in the sandbox.
+
+/// What a sandbox needs from the machine.
+pub bundle Host = { std.os.Libc, std.sys.Fs, std.sys.Process }
+
+/// Why there is no sandbox, or why it stopped to work.
+@derive(Eq, Show)
+pub struct SandboxProblem { pub message: str }
+
+/// The first argument of this program when it is one of the steps.
+pub const HELPER: str = "__sandbox"
+
+/// What Nix lets a builder know about its user, and what `id` shows.
+priv const USER_ID: str = "1000"
+priv const GROUP_ID: str = "100"
+
+/// What the last step writes when everything is ready, as in Nix. What comes before it is not from the builder.
+priv const READY: str = "\u{2}\n"
+
+/// The programs that make a sandbox.
+pub struct Tools {
+    priv helper: str
+    priv unshare: str
+    priv nsenter: str
+    priv setpriv: str
+    priv setsid: str
+    priv setarch: str
+    priv prlimit: str
+    priv mount: str
+    priv umount: str
+    priv pivot_root: str
+    priv rm: str
+    priv chmod: str
+    /// The shell that sets the mask for new files, if somebody has changed it.
+    priv shell: str
+    /// Not a part of util-linux, so it can be missing.
+    priv hostname: str
+    /// Whether `setpriv` can load a filter for system calls.
+    priv filters: bool
+    /// What is not as in Nix because a program cannot do it.
+    pub warnings: Vec<str>
+}
+
+/// A builder, and what it may see.
+pub struct Request {
+    /// A directory for everything that belongs to this build. There is none yet.
+    pub dir: str
+    pub start: nix_builder.environment.Start
+    pub store_dir: str
+    /// What the builder sees of the machine: where it is, and where the builder finds it.
+    pub paths: Vec<(str, str)>
+    /// The system of the derivation.
+    pub platform: str
+    /// Whether the builder may use the network.
+    pub network: bool
+    pub kvm: bool
+    /// The size of `/dev/shm`.
+    pub shm_size: str
+}
+
+/// How long a builder may take, in nanoseconds. Zero stands for as long as it wants.
+pub struct Limits {
+    pub total_ns: u64
+    pub silent_ns: u64
+}
+
+/// How a builder ended.
+@derive(Eq, Show)
+pub enum End {
+    Exit { status: std.sys.Exit }
+    /// It took too long.
+    Late
+    /// It has not said anything for too long.
+    Silent
+    /// Nobody wants to hear more.
+    Stopped
+}
+
+// ---- the programs ----
+
+/// Finds them. `filter` says whether builders may not use some system calls.
+pub fn find_tools(filter: bool) -> Tools needs { Host, std.sys.Env } fails { SandboxProblem } {
+    let ep = nix_util.executable_path.load()
+    let helper = std.sys.Process.self_path() catch { e => fail io_problem("finding this program", e) }
+    let setpriv = need("setpriv", ep)?
+    let help = said_by(setpriv, ["--help"])?
+    let mask = std.sys.Fs.read("/proc/self/status") catch { e => fail io_problem("reading", e) }
+    let status = std.text.from_utf8_lossy(mask)
+    let t = Tools {
+        helper: helper,
+        unshare: need("unshare", ep)?,
+        nsenter: need("nsenter", ep)?,
+        setpriv: setpriv,
+        setsid: need("setsid", ep)?,
+        setarch: need("setarch", ep)?,
+        prlimit: need("prlimit", ep)?,
+        mount: need("mount", ep)?,
+        umount: need("umount", ep)?,
+        pivot_root: need("pivot_root", ep)?,
+        rm: need("rm", ep)?,
+        chmod: need("chmod", ep)?,
+        shell: if std.text.contains(status, "\nUmask:\t0022\n") { "" } else { need("sh", ep)? },
+        hostname: nix_builder.sandbox_runner.find_host_tool("hostname", ep) ?? "",
+        filters: filter && std.text.contains(help, "--seccomp-filter"),
+        warnings: [],
+    }
+    if t.hostname == "" { t.warnings.push("there is no program 'hostname', so builders can see the name of this machine") }
+    if filter && !t.filters { t.warnings.push("'${t.setpriv}' cannot filter system calls, so builders can make setuid files") }
+    t
+}
+
+priv fn need(name: str, ep: nix_util.executable_path.ExecutablePath) -> str needs { std.sys.Fs } fails { SandboxProblem } {
+    nix_builder.sandbox_runner.find_host_tool(name, ep) ?? fail SandboxProblem {
+        message: "the program '$name' is necessary for builds, but it is not there",
+    }
+}
+
+priv fn io_problem(doing: str, e: std.sys.IoError) -> SandboxProblem {
+    SandboxProblem { message: "$doing \"${e.path}\": ${e.kind.message()}" }
+}
+
+priv fn files_problem(e: nix_util_os.store_files.FilesError) -> SandboxProblem { SandboxProblem { message: e.message.clone() } }
+
+/// Runs a program to its end. If it works, the result is what it said.
+priv fn said_by(program: str, args: [str]) -> str needs { std.sys.Process } fails { SandboxProblem } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail io_problem("starting", e) }
+    let text = "${out.stdout}${out.stderr}"
+    if !nix_util.processes.status_ok(out.status) {
+        fail SandboxProblem { message: "'$program' ${nix_util.processes.status_to_string(out.status)}: ${text.trim()}" }
+    }
+    text
+}
+
+/// Removes what a build has left. A builder can take every permission from its files. Then this happens as
+/// the root of a new user namespace, for whom permissions do not matter.
+pub fn remove(t: Tools, dir: str) needs { Host } fails { SandboxProblem } {
+    let gone = try {
+        // The only directory that `make_root` closes.
+        let etc = "$dir/root/etc"
+        if std.sys.Fs.exists(etc)? { nix_util_os.store_files.set_mode(etc, 0o755)? }
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        nix_util_os.store_files.FilesError { .. } => false
+    }
+    if gone { return }
+    let _ = said_by(t.unshare, ["--user", "--map-root-user", "--", t.rm.clone(), "-rf", "--", dir.clone()])?
+}
+
+/// Lets the user read a file or a directory whose permissions say no.
+pub fn make_readable(t: Tools, path: str) needs { Host } fails { SandboxProblem } {
+    let st = std.sys.Fs.lstat(path) catch { e => fail io_problem("getting attributes of path", e) }
+    let _ = said_by(t.chmod, [if st.kind is .Dir { "u+rwx" } else { "u+rw" }, "--", path.clone()])?
+}
+
+// ---- files for the root and the steps ----
+
+/// Lines for `mount --all --fstab`.
+priv struct Mounts { lines: Vec<str> }
+
+priv fn Mounts.add(mut m: Mounts, from: str, to: str, kind: str, options: str) {
+    m.lines.push("${escaped(from)} ${escaped(to)} $kind $options 0 0\n")
+}
+
+/// A path for a line in which spaces separate the fields.
+priv fn escaped(path: str) -> str {
+    let out = std.text.replace(path, "\\", "\\134")
+    out = std.text.replace(out, " ", "\\040")
+    out = std.text.replace(out, "\t", "\\011")
+    std.text.replace(out, "\n", "\\012")
+}
+
+priv fn make_dir(path: str, mode: u32) needs { Host } fails { SandboxProblem } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail io_problem("creating directory", e) }
+    nix_util_os.store_files.set_mode(path, mode) catch { e => fail files_problem(e) }
+}
+
+priv fn make_file(path: str, contents: [u8]) needs { Host } fails { SandboxProblem } {
+    nix_util_os.store_files.write_file(path, contents, 0o644) catch { e => fail files_problem(e) }
+}
+
+priv fn make_link(to: str, path: str) needs { Host } fails { SandboxProblem } {
+    std.sys.Fs.symlink(to, path) catch { e => fail io_problem("creating symlink", e) }
+}
+
+/// Lets something of the machine appear in the root. A link is copied, because a mount would follow it.
+priv fn show(
+    mut m: Mounts, root: str, from: str, to: str, options: str,
+) needs { Host } fails { SandboxProblem } {
+    let st = std.sys.Fs.lstat(from) catch { e => fail io_problem("getting attributes of path", e) }
+    let place = "$root$to"
+    let cut = std.bytes.rfind_byte(place, '/') ?? 0
+    std.sys.Fs.make_dir_all(place[0..cut]) catch { e => fail io_problem("creating directory", e) }
+    match st.kind {
+        .Symlink => {
+            let target = std.sys.Fs.read_link(from) catch { e => fail io_problem("reading symbolic link", e) }
+            make_link(target, place)?
+            return
+        }
+        .Dir => std.sys.Fs.make_dir_all(place) catch { e => fail io_problem("creating directory", e) }
+        _ => make_file(place, "")?
+    }
+    m.add(from, place, "none", options)
+}
+
+/// Makes the directory of a build: the new root, and notes for the steps.
+priv fn make_root(t: Tools, r: Request) needs { Host } fails { SandboxProblem } {
+    let root = "${r.dir}/root"
+    let m = Mounts { lines: [] }
+    make_dir(r.dir, 0o755)?
+    make_dir(root, 0o750)?
+    make_dir("${r.dir}/build", 0o700)?
+    make_dir("$root/tmp", 0o1777)?
+    std.sys.Fs.make_dir_all("$root${r.store_dir}") catch { e => fail io_problem("creating directory", e) }
+    make_dir("$root${r.store_dir}", 0o1775)?
+    for dir in ["build", "proc", "dev/shm", "dev/pts", "etc", "old"] { make_dir("$root/$dir", 0o755)? }
+    // `pivot_root` wants the new root to be a mount.
+    m.add(root, root, "none", "bind")
+    m.add("${r.dir}/build", "$root/build", "none", "bind")
+    m.add("none", "$root/proc", "proc", "defaults")
+    m.add("none", "$root/dev/shm", "tmpfs", "size=${r.shm_size}")
+    m.add("none", "$root/dev/pts", "devpts", "newinstance,mode=0620,ptmxmode=0666")
+    for name in ["full", "null", "random", "tty", "urandom", "zero"] { show(mut m, root, "/dev/$name", "/dev/$name", "bind")? }
+    if r.kvm && is_there("/dev/kvm")? { show(mut m, root, "/dev/kvm", "/dev/kvm", "bind")? }
+    make_link("/proc/self/fd", "$root/dev/fd")?
+    make_link("/proc/self/fd/0", "$root/dev/stdin")?
+    make_link("/proc/self/fd/1", "$root/dev/stdout")?
+    make_link("/proc/self/fd/2", "$root/dev/stderr")?
+    make_link("/dev/pts/ptmx", "$root/dev/ptmx")?
+
+    make_file("$root/etc/passwd", """
+        root:x:0:0:Nix build user:/build:/noshell
+        nixbld:x:$USER_ID:$GROUP_ID:Nix build user:/build:/noshell
+        nobody:x:65534:65534:Nobody:/:/noshell
+
+        """)?
+    make_file("$root/etc/group", "root:x:0:\nnixbld:!:$GROUP_ID:\nnogroup:x:65534:\n")?
+    if r.network {
+        make_file("$root/etc/nsswitch.conf", "hosts: files dns\nservices: files\n")?
+        for file in ["/etc/resolv.conf", "/etc/services", "/etc/hosts"] {
+            if !is_there(file)? { continue }
+            let real = std.sys.Fs.resolve(file) catch { e => fail io_problem("resolving", e) }
+            show(mut m, root, real, file, "bind,ro")?
+        }
+    } else {
+        make_file("$root/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n")?
+    }
+    // The files belong to the user of this program, and so does the builder: only `ro` protects them.
+    for (from, to) in r.paths { show(mut m, root, from, to, "bind,ro,nosuid")? }
+    nix_util_os.store_files.set_mode("$root/etc", 0o555) catch { e => fail files_problem(e) }
+
+    for (name, text) in r.start.files { make_file("${r.dir}/build/$name", text)? }
+    make_file("${r.dir}/fstab", std.text.join(m.lines, ""))?
+    if t.filters { make_file("${r.dir}/filter", system_call_filter().view_of())? }
+    let first: Vec<str> = [t.mount.clone(), t.hostname.clone(), if r.network { "" } else { "loopback" }]
+    first.append_move(second_steps(t, r))
+    make_file("${r.dir}/init", std.text.join(first, "\0"))?
+    let last: Vec<str> = [r.start.program.clone(), "${r.start.argv.len()}"]
+    for a in r.start.argv { last.push(a.clone()) }
+    for (name, value) in r.start.env { last.push("$name=$value") }
+    make_file("${r.dir}/start", std.text.join(last, "\0"))?
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } fails { SandboxProblem } {
+    std.sys.Fs.exists(path) catch { e => fail io_problem("getting status of", e) }
+}
+
+/// What starts `init`, and becomes process 1 with it.
+priv fn first_steps(t: Tools, r: Request) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.shell != "" { out.append_move([t.shell.clone(), "-c", "umask 022; exec \"$$@\"", "sh"]) }
+    out.append_move([t.setpriv.clone(), "--pdeathsig", "KILL"])
+    out.append_move([
+        t.unshare.clone(), "--user", "--map-root-user", "--mount", "--propagation", "private", "--uts", "--ipc", "--pid",
+    ])
+    if !r.network { out.push("--net") }
+    out.append_move(["--fork", "--kill-child", "--", t.helper.clone(), HELPER.clone(), "init", r.dir.clone()])
+    out
+}
+
+/// What `init` becomes.
+priv fn second_steps(t: Tools, r: Request) -> Vec<str> {
+    let out: Vec<str> = [t.setsid.clone(), t.setarch.clone()]
+    // Builders for 32 bits ask the kernel what it is.
+    match r.platform {
+        "i686-linux" => out.push("i686")
+        "armv7l-linux" | "armv6l-linux" | "armv5tel-linux" => out.push("armv7l")
+        _ => {}
+    }
+    out.append_move(["--addr-no-randomize", "--", t.prlimit.clone(), "--core=0:", "--", t.setpriv.clone(), "--no-new-privs"])
+    if t.filters { out.append_move(["--seccomp-filter", "${r.dir}/filter"]) }
+    out.append_move([
+        "--", t.unshare.clone(), "--user", "--map-user=$USER_ID", "--map-group=$GROUP_ID", "--wd", "${r.dir}/root/build",
+        "--", t.helper.clone(), HELPER.clone(), "start", r.dir.clone(),
+    ])
+    out
+}
+
+// ---- the filter ----
+
+/// The numbers of system calls on one kind of processor.
+priv struct Calls {
+    /// What the kernel calls this kind.
+    audit_arch: u32
+    /// Bits of a number that do not matter.
+    mask: u32
+    /// Calls with permissions as their second argument.
+    mode_second: Vec<u32>
+    /// Calls with permissions as their third argument.
+    mode_third: Vec<u32>
+    /// Calls for extended attributes, which a NAR does not have.
+    attributes: Vec<u32>
+}
+
+priv fn known_calls(arch: std.os.CpuArch) -> Vec<Calls> {
+    match arch {
+        .Aarch64 => [
+            Calls { audit_arch: 0xC000_00B7, mask: 0, mode_second: [52], mode_third: [53, 452], attributes: [5, 6, 7, 8, 9, 10, 11, 12, 13] }
+            Calls { audit_arch: 0x4000_0028, mask: 0, mode_second: [15, 94], mode_third: [333, 452], attributes: [226, 227, 228, 229, 230, 231, 232, 233, 234] }
+        ]
+        _ => [
+            // The calls of x32 have the same numbers and one more bit.
+            Calls { audit_arch: 0xC000_003E, mask: 0xBFFF_FFFF, mode_second: [90, 91], mode_third: [268, 452], attributes: [188, 189, 190, 191, 192, 193, 194, 195, 196] }
+            Calls { audit_arch: 0x4000_0003, mask: 0, mode_second: [15, 94], mode_third: [306, 452], attributes: [226, 227, 228, 229, 230, 231, 232, 233, 234] }
+        ]
+    }
+}
+
+/// One instruction for the kernel: what to do, how many to skip if the answer is yes or no, and a number.
+priv fn instruction(mut out: std.bytes.Bytes, code: u16, yes: u64, no: u64, k: u32) {
+    out.push_byte((code & 0xff).to_u8())
+    out.push_byte((code >> 8).to_u8())
+    out.push_byte(yes.to_u8())
+    out.push_byte(no.to_u8())
+    for i in 0..4u32 { out.push_byte(((k >> (8 * i)) & 0xff).to_u8()) }
+}
+
+/// The program that says for each system call whether a builder may use it: no setuid and setgid files, and
+/// no extended attributes. `setupSeccomp` in Nix.
+priv fn system_call_filter() -> std.bytes.Bytes { filter_for(known_calls(std.os.host_cpu())) }
+
+priv fn filter_for(kinds: Vec<Calls>) -> std.bytes.Bytes {
+    // Load a word, compare, compare bits, keep bits, end with an answer.
+    let load: u16 = 0x20
+    let equal: u16 = 0x15
+    let has_bits: u16 = 0x45
+    let keep: u16 = 0x54
+    let answer: u16 = 0x06
+    let allow: u32 = 0x7fff_0000
+    let not_permitted: u32 = 0x0005_0001
+    let not_supported: u32 = 0x0005_005f
+
+    let out = std.bytes.Bytes.new()
+    instruction(mut out, load, 0, 0, 4)
+    for c in kinds {
+        let block = std.bytes.Bytes.new()
+        instruction(mut block, load, 0, 0, 0)
+        if c.mask != 0 { instruction(mut block, keep, 0, 0, c.mask) }
+        // After these comparisons come: allow, refuse attributes, look at the second argument, look at the third.
+        let left = c.attributes.len() + c.mode_second.len() + c.mode_third.len()
+        for nr in c.attributes { left -= 1; instruction(mut block, equal, left + 1, 0, nr) }
+        for nr in c.mode_second { left -= 1; instruction(mut block, equal, left + 2, 0, nr) }
+        for nr in c.mode_third { left -= 1; instruction(mut block, equal, left + 6, 0, nr) }
+        instruction(mut block, answer, 0, 0, allow)
+        instruction(mut block, answer, 0, 0, not_supported)
+        for argument in [24u32, 32] {
+            instruction(mut block, load, 0, 0, argument)
+            instruction(mut block, has_bits, 0, 1, 0o6000)
+            instruction(mut block, answer, 0, 0, not_permitted)
+            instruction(mut block, answer, 0, 0, allow)
+        }
+        instruction(mut out, equal, 0, block.len() / 8, c.audit_arch)
+        out.push_bytes(block.view_of())
+    }
+    // Calls for another kind of processor end the program.
+    instruction(mut out, answer, 0, 0, 0x8000_0000)
+    out
+}
+
+// ---- the terminal ----
+
+/// A terminal for what the builder says, as Nix has one: some programs talk in another way to a pipe.
+priv linear struct Terminal {
+    /// The end from which this program reads.
+    ours: std.os.Fd
+    /// The name of the other end.
+    name: str
+}
+
+priv const TIOCGPTN: u64 = 0x8004_5430
+priv const TIOCSPTLCK: u64 = 0x4004_5431
+priv const TCGETS: u64 = 0x5401
+priv const TCSETS: u64 = 0x5402
+/// From `asm/fcntl.h`: opening a terminal does not make it the one of this program.
+priv const O_NOCTTY: i32 = 0x100
+
+priv fn code_problem(doing: str, e: std.os.Errno) -> SandboxProblem { SandboxProblem { message: "$doing: ${e.message()}" } }
+
+priv fn open_terminal() -> Terminal needs { Host } fails { SandboxProblem } {
+    let flags = std.os.O_RDWR | O_NOCTTY | std.os.O_CLOEXEC
+    let ours = std.os.open("/dev/ptmx", flags, 0) catch { e => fail code_problem("opening pseudoterminal master", e) }
+    let ready: Result<str, std.os.Errno> = try {
+        let raw = ours.borrow().raw_fd()
+        let value = std.os.SockValue { bytes: [0; 128] }
+        let _ = std.os.Libc.ioctl(raw, TIOCSPTLCK, mut value)?
+        let _ = std.os.Libc.ioctl(raw, TIOCGPTN, mut value)?
+        let name = "/dev/pts/${value.load_u32_le(0)}"
+        let theirs = std.os.open(name, flags, 0)?
+        let raw_mode: Result<(), std.os.Errno> = try { .Ok(make_raw(theirs.borrow().raw_fd())?) } catch { e => .Err(e) }
+        std.os.close(move theirs)?
+        match raw_mode {
+            .Ok(_) => .Ok(name)
+            .Err(e) => .Err(e)
+        }
+    } catch { e => .Err(e) }
+    match ready {
+        .Ok(name) => Terminal { ours: move ours, name: name }
+        .Err(e) => {
+            std.sys.close_quiet(move ours)
+            fail code_problem("setting up pseudoterminal", e)
+        }
+    }
+}
+
+/// `cfmakeraw`: every byte comes out as it went in.
+priv fn make_raw(raw: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let t = std.os.SockValue { bytes: [0; 128] }
+    let _ = std.os.Libc.ioctl(raw, TCGETS, mut t)?
+    // IGNBRK, BRKINT, PARMRK, ISTRIP, INLCR, IGNCR, ICRNL, IXON
+    t.put_u32_le(0, t.load_u32_le(0) & 0xffff_fa14)
+    // OPOST
+    t.put_u32_le(4, t.load_u32_le(4) & 0xffff_fffe)
+    // CSIZE and PARENB, then CS8
+    t.put_u32_le(8, (t.load_u32_le(8) & 0xffff_fecf) | 0x30)
+    // ECHO, ECHONL, ICANON, ISIG, IEXTEN
+    t.put_u32_le(12, t.load_u32_le(12) & 0xffff_7fb4)
+    // VTIME and VMIN: reading waits for one byte.
+    t.bytes[17 + 5] = 0
+    t.bytes[17 + 6] = 1
+    let _ = std.os.Libc.ioctl(raw, TCSETS, mut t)?
+}
+
+// ---- running a builder ----
+
+/// Runs a builder in its sandbox. `said` gets everything that it says, and answers whether to go on. While
+/// there is nothing to hear, it gets nothing from time to time.
+pub fn run(
+    tools: Tools, r: Request, limits: Limits, said: [u8] -> bool from { said },
+) -> End needs { Host, std.sys.Clock } fails { SandboxProblem } {
+    make_root(tools, r)?
+    let terminal = open_terminal()?
+    match move terminal {
+        Terminal { ours, name } => {
+            let raw = ours.borrow().raw_fd()
+            let done: Result<End, SandboxProblem> = try {
+                let child = spawn(tools, r, name)?
+                .Ok(follow(tools, r, limits, move child, raw, said)?)
+            } catch { e => .Err(e) }
+            std.sys.close_quiet(move ours)
+            match done {
+                .Ok(end) => end
+                .Err(e) => fail e
+            }
+        }
+    }
+}
+
+priv fn spawn(tools: Tools, r: Request, move terminal: str) -> std.sys.IoChild needs { std.sys.Process } fails { SandboxProblem } {
+    let steps = first_steps(tools, r)
+    let cmd = std.sys.command(steps[0])
+    for i in 1..steps.len() { std.sys.arg(mut cmd, steps[i]) }
+    let output: std.sys.Stream = .File { path: terminal, append: true }
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: output.clone(), stderr: output, own_group: true, reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, options) catch { e => fail io_problem("starting", e) }
+}
+
+/// Lets the builder work until it ends, or until it has to end.
+priv fn follow(
+    tools: Tools, r: Request, limits: Limits, move child: std.sys.IoChild, raw: i32, said: [u8] -> bool from { said },
+) -> End needs { Host, std.sys.Clock } fails { SandboxProblem } {
+    let heard: Result<Option<End>, SandboxProblem> = try {
+        let first = wait_for_start(tools, r, mut child, raw)?
+        .Ok(if first.is_empty() || said(first) { listen(limits, raw, said)? } else { .Some(.Stopped) })
+    } catch { e => .Err(e) }
+    match heard {
+        .Ok(.None) => {
+            let status = std.sys.IoChild.wait(move child) catch { e => fail io_problem("waiting for", e) }
+            .Exit { status: status }
+        }
+        .Ok(.Some(end)) => {
+            stop(move child, raw)
+            end
+        }
+        .Err(e) => {
+            stop(move child, raw)
+            fail e
+        }
+    }
+}
+
+/// How often `said` is asked while a builder says nothing.
+priv const TICK_NS: u64 = 250_000_000
+
+/// Reads what the builder says. The result is why it has to end, or nothing if it did so by itself.
+priv fn listen(
+    limits: Limits, raw: i32, said: [u8] -> bool from { said },
+) -> Option<End> needs { Host, std.sys.Clock } fails { SandboxProblem } {
+    let begin = std.sys.Clock.now()
+    let last = begin
+    loop {
+        let now = std.sys.Clock.now()
+        let wait = TICK_NS
+        if limits.total_ns != 0 {
+            if now - begin >= limits.total_ns { return .Some(.Late) }
+            wait = std.num.min(wait, limits.total_ns - (now - begin))
+        }
+        if limits.silent_ns != 0 {
+            if now - last >= limits.silent_ns { return .Some(.Silent) }
+            wait = std.num.min(wait, limits.silent_ns - (now - last))
+        }
+        let more = std.bytes.Bytes.new()
+        match read_within(raw, mut more, wait)? {
+            .Some(0) => return .None
+            .Some(_) => {
+                last = std.sys.Clock.now()
+                if !said(more.view_of()) { return .Some(.Stopped) }
+            }
+            .None => if !said([]) { return .Some(.Stopped) }
+        }
+    }
+}
+
+/// Waits until everything inside is ready, and makes the new root the only one. The result is what came
+/// after the last message of the steps.
+priv fn wait_for_start(
+    tools: Tools, r: Request, mut child: std.sys.IoChild, raw: i32,
+) -> Vec<u8> needs { Host } fails { SandboxProblem } {
+    let text = std.bytes.Bytes.new()
+    let after: u64 = 0
+    while after == 0 {
+        // Mounting takes a second for a thousand paths.
+        let more = read_within(raw, mut text, 600_000_000_000)?
+        if more is .None { fail SandboxProblem { message: "setting up the build environment takes too long" } }
+        if more == .Some(0) {
+            fail SandboxProblem { message: "while setting up the build environment: ${std.text.from_utf8_lossy(text.view_of()).trim()}" }
+        }
+        let at = std.bytes.find(text.view_of(), 0, text.len(), READY)
+        if at < text.len() { after = at + READY.len() }
+    }
+    let inside: Vec<str> = ["--target", "${std.sys.IoChild.pid(child)}", "--user", "--preserve-credentials", "--mount"]
+    let root = "${r.dir}/root"
+    let turn = inside.clone()
+    turn.append_move(["--", tools.pivot_root.clone(), root.clone(), "$root/old"])
+    let _ = said_by(tools.nsenter, turn)?
+    // The programs are gone from the new root, so this one keeps the old root for itself.
+    let cut = inside.clone()
+    cut.append_move(["--root=/", "--", tools.umount.clone(), "--lazy", "--no-canonicalize", "/proc/${std.sys.IoChild.pid(child)}/root/old"])
+    let _ = said_by(tools.nsenter, cut)?
+    std.sys.Fs.remove("$root/old") catch { e => fail io_problem("removing", e) }
+    child.write_all("\n") catch { e => fail io_problem("talking to", e) }
+    child.close_stdin()
+    text.view_of()[after..text.len()].to_vec()
+}
+
+/// Reads what is there, or waits for something. `.Some(0)` is the end, and `.None` means that nothing came.
+priv fn read_within(raw: i32, mut into: std.bytes.Bytes, ns: u64) -> Option<u64> needs { std.os.Libc } fails { SandboxProblem } {
+    try { .Some(std.sys.read_fd_within(raw, "the builder", mut into, ns, true)?) } catch {
+        e => if e.kind is .TimedOut { .None } else { fail io_problem("reading from", e) }
+    }
+}
+
+/// Ends a builder with everything that it has started.
+priv fn stop(move child: std.sys.IoChild, raw: i32) needs { Host } {
+    std.sys.IoChild.abort(move child)
+    // Process 1 dies a moment later, and the rest with it. Then nobody has the terminal any more.
+    let rest = std.bytes.Bytes.new()
+    while true {
+        let more = read_within(raw, mut rest, 5_000_000_000) catch { SandboxProblem { .. } => return }
+        if more is .None || more == .Some(0) { return }
+        rest.clear()
+    }
+}
+
+// ---- the steps inside ----
+
+/// What this program does when its first argument is `HELPER`: `args` are those after it. It only comes
+/// back if something did not work.
+pub fn step(args: [str]) -> u8 needs { Host, std.sys.Env, std.sys.Stdio, std.sys.ProcSys } {
+    let result: Result<(), SandboxProblem> = try {
+        if args.len() != 2 { fail SandboxProblem { message: "'$HELPER' is not for users" } }
+        match args[0] {
+            "init" => init(args[1])?
+            "start" => start(args[1])?
+            other => fail SandboxProblem { message: "unknown step '$other'" }
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if result is .Err(e) { std.sys.Stdio.eprintln("error: ${e.message}") }
+    1
+}
+
+priv fn notes(file: str) -> Vec<str> needs { std.sys.Fs } fails { SandboxProblem } {
+    let data = std.sys.Fs.read(file) catch { e => fail io_problem("reading file", e) }
+    std.text.split(std.text.from_utf8_lossy(data), "\0")
+}
+
+/// The first step: process 1 in the new namespaces, and root there.
+priv fn init(dir: str) needs { Host, std.sys.Env, std.sys.ProcSys } fails { SandboxProblem } {
+    let parts = notes("$dir/init")?
+    let _ = said_by(parts[0], ["--all", "--fstab", "$dir/fstab"])?
+    if parts[1] != "" { let _ = said_by(parts[1], ["localhost"])? }
+    if parts[2] != "" { start_loopback()? }
+    let next = parts[3..parts.len()].to_vec()
+    std.sys.exec_replace(next[0], next, std.sys.Env.snapshot()) catch { e => fail code_problem("executing '${next[0]}'", e) }
+}
+
+/// A new network has one device that nobody has switched on: `lo`.
+priv fn start_loopback() needs { std.os.Libc } fails { SandboxProblem } {
+    // SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_IP
+    let fd = std.os.Libc.socket(std.os.AF_INET, 0x8_0002, 0) catch { e => fail code_problem("cannot open IP socket", e) }
+    let request = std.os.SockValue { bytes: [0; 128] }
+    request.bytes[0] = 'l'
+    request.bytes[1] = 'o'
+    // IFF_UP | IFF_LOOPBACK | IFF_RUNNING
+    request.bytes[16] = 0x49
+    // SIOCSIFFLAGS
+    let done: Result<i32, std.os.Errno> = try { .Ok(std.os.Libc.ioctl(fd, 0x8914, mut request)?) } catch { e => .Err(e) }
+    std.sys.close_raw(fd)
+    if done is .Err(e) { fail code_problem("cannot set loopback interface flags", e) }
+}
+
+/// The last step: the user of the build. It reads its notes before the root changes, and becomes the builder.
+priv fn start(dir: str) needs { Host, std.sys.Stdio, std.sys.ProcSys } fails { SandboxProblem } {
+    let parts = notes("$dir/start")?
+    let program = parts[0].clone()
+    let n = std.text.parse_u64(parts[1]) ?? 0
+    let argv = parts[2..2 + n].to_vec()
+    let env = parts[2 + n..parts.len()].to_vec()
+    let go = std.bytes.Bytes.new()
+    let got = try {
+        std.sys.Stdio.write_err_bytes(READY)?
+        std.sys.Stdio.read_in(mut go)?
+    } catch { e => fail io_problem("waiting for", e) }
+    if got == 0 { fail SandboxProblem { message: "the build was given up" } }
+    // The first free number is the one of the standard input.
+    std.sys.close_raw(0)
+    let _ = std.os.Libc.open("/dev/null", std.os.O_RDWR, 0) catch { e => fail code_problem("cannot open '/dev/null'", e) }
+    let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, 0)
+    let _ = std.sys.ProcSys.execve(program, argv, env) catch { e => fail code_problem("executing '$program'", e) }
+}
