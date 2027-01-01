@@ -52,5 +52,7 @@ test "DirFd operations: mkdir, symlink, readlink, fstatat, list_dir, and Symlink
 
         unlink_at(dir, "sym", false)?
         assert maybe_fstat_at(dir, "sym")?.is_none()
+        // Once more with the same handle: it starts at the first entry again.
+        assert list_dir(dir)?.len() == 1u64
     }
 }

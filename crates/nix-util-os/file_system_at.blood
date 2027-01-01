@@ -299,9 +299,15 @@ pub fn unlink_at(dir: std.os.DirFd, rel: str, remove_dir: bool) needs { std.os.L
     }
 }
 
-/// Lists entries inside `dir`.
+/// Lists entries inside `dir`, also those that were created after it was opened.
 pub fn list_dir(dir: std.os.DirFd) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { AtError } {
-    std.os.DirFd.list_dir(dir) catch {
+    // A second look at the same handle goes on where the first one ended, and btrfs only shows
+    // what was there when the directory was opened. So this opens it once more.
+    let again = std.os.DirFd.open_dir_at(dir, ".") catch {
+        err => { fail from_errno("openat", err, ".") }
+    }
+    defer std.os.DirFd.close_quiet(move again)
+    std.os.DirFd.list_dir(again) catch {
         err => { fail from_errno("list_dir", err, ".") }
     }
 }
