@@ -62,3 +62,19 @@ test "Derivation rejects trailing bytes, unsorted env, and invalid escapes" {
     }
     assert esc_err
 }
+
+test "Derivation.is_fixed: all outputs have a hash" {
+    let cfg = nix_store.store_dir_config.default_config()
+    let ca = nix_store.content_address.ContentAddress { method: .Flat, hash: nix_util.hash.hash_str(.SHA256, "x") }
+    let fixed = NamedOutput { name: "out", output: .CAFixed { ca: ca } }
+    let drv = Derivation { name: "x", outputs: [], input_drvs: [], input_srcs: [], platform: "", builder: "", args: [], env: [] }
+    assert !drv.is_fixed()
+    drv.outputs = [fixed.clone()]
+    assert drv.is_fixed()
+    for other in [DerivationOutput.Deferred, .CAFloating { method: .Flat, hash_algo: .SHA256 }, .Impure { method: .Flat, hash_algo: .SHA256 }] {
+        drv.outputs = [fixed.clone(), NamedOutput { name: "dev", output: other.clone() }]
+        assert !drv.is_fixed()
+    }
+    let text = "Derive([(\"out\",\"${"/nix/store/${"1".repeat(32)}-x"}\",\"\",\"\")],[],[],\"x\",\"/bin/sh\",[],[(\"out\",\"/nix/store/${"1".repeat(32)}-x\")])"
+    assert !parse(cfg, text, "x")?.is_fixed()
+}

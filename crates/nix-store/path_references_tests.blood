@@ -46,3 +46,28 @@ test "scan_bytes, scan_nar, and scan_deep locate store path hash references per 
     assert deep[0].path == "/bin" && deep[0].refs.len() == 1u64 && deep[0].refs[0] == dep_a
     assert deep[1].path == "/link" && deep[1].refs.len() == 1u64 && deep[1].refs[0] == dep_b
 }
+
+test "find_paths: which store paths some bytes refer to" {
+    let (a, b, c) = ("/nix/store/${"1".repeat(32)}-a", "/nix/store/${"abcdfghijklmnpqrsvwxyz0123456789"}-b", "/nix/store/${"3".repeat(32)}-c")
+    let all = [c.clone(), b.clone(), a.clone()]
+    assert find_paths("", all, "/nix/store") == []
+    assert find_paths("nothing", all, "/nix/store") == []
+    // Only the hash matters, wherever it is, and the result is in the order of the names.
+    assert find_paths("$b/bin $a $b", all, "/nix/store") == [a.clone(), b.clone()]
+    assert find_paths("x".repeat(1000), all, "/nix/store") == []
+    for before in 0..70u64 {
+        let text = "${"x".repeat(before)}${"1".repeat(32)}"
+        assert find_paths(text, all, "/nix/store") == [a.clone()]
+        assert find_paths("$text${"e".repeat(before)}", all, "/nix/store") == [a.clone()]
+        assert find_paths(text[0..text.len() - 1], all, "/nix/store") == []
+    }
+    // Bytes that no hash has, one after the other, and bytes that are no text.
+    let raw = std.bytes.of_str("e1u2t3o4")
+    for x in 0..256u64 { raw.push(x.to_u8()) }
+    raw.push_bytes(std.bytes.of_str("${"3".repeat(32)}"))
+    raw.push(0xff)
+    assert find_paths(raw, all, "/nix/store") == [c]
+    // Another store has other paths.
+    let mine = "/home/me/store/${"1".repeat(32)}-a"
+    assert find_paths("$a", [mine.clone()], "/home/me/store") == [mine]
+}

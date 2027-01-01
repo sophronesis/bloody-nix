@@ -1,0 +1,269 @@
+namespace nix_util_os.store_files
+
+// Files as every store has them: nobody can write to them, and all were changed one second after the
+// epoch. `unpack` makes them straight from a NAR, and `pack` makes the NAR of files. Neither builds a
+// tree of what is in the archive first, because a system has a million files.
+
+/// What went wrong, in Nix's words where it has some.
+@derive(Eq, Show)
+pub struct FilesError { pub message: str }
+
+priv fn problem(doing: str, name: [u8], code: i32) -> FilesError {
+    let why = std.os.Errno { code: code }.message()
+    FilesError { message: "$doing \"${std.text.from_utf8_lossy(name)}\": $why" }
+}
+
+priv fn bad_archive(what: str) -> FilesError { FilesError { message: "bad archive: $what" } }
+
+/// The time that everything in a store has.
+priv fn store_times() -> std.os.FileTimes {
+    let t = std.os.Timespec { sec: nix_util_os.posix_fs_canonicalise.MTIME_STORE, nsec: 0 }
+    std.os.FileTimes { access: t, modified: t }
+}
+
+// ---- from a NAR to files ----
+
+/// Makes the files of a NAR at `path`, where nothing may be yet.
+pub fn unpack(nar: [u8], path: str) needs { std.os.Libc } fails { FilesError } {
+    let at: u64 = 0
+    expect(nar, mut at, nix_util.nar.NAR_VERSION_MAGIC_1) catch { _ => fail bad_archive("input doesn't look like a Nix archive") }
+    let cut = std.bytes.rfind_byte(path, '/') ?? fail FilesError { message: "not an absolute path: \"$path\"" }
+    let above = std.os.DirFd.open_dir(if cut == 0 { "/" } else { path[0..cut].clone() }) catch {
+        e => { fail problem("opening directory", path[0..cut], e.code) }
+    }
+    let done: Result<(), FilesError> = try {
+        .Ok(unpack_node(nar, mut at, above, path[cut + 1..path.len()])?)
+    } catch { e => .Err(e) }
+    std.os.DirFd.close_quiet(move above)
+    if done is .Err(e) { fail e }
+    if at != nar.len() { fail bad_archive("something follows its end") }
+}
+
+/// Steps over the next string and says where it is.
+priv fn word(nar: [u8], mut at: u64) -> (u64, u64) fails { FilesError } {
+    if nar.len() - at < 8 { fail bad_archive("it ends too early") }
+    let n = std.bytes.load_u64_le(nar, at)
+    let from = at + 8
+    let left = nar.len() - from
+    // As with the length, the padding fills eight bytes.
+    if n > left || (8 - n % 8) % 8 > left - n { fail bad_archive("it ends too early") }
+    let end = from + n
+    at = end + (8 - n % 8) % 8
+    for i in end..at { if nar[i] != 0 { fail bad_archive("non-zero padding") } }
+    (from, end)
+}
+
+priv fn expect(nar: [u8], mut at: u64, tag: str) fails { FilesError } {
+    let (from, end) = word(nar, mut at)?
+    if std.bytes.eq(nar[from..end], tag) { return }
+    fail bad_archive("expected tag '$tag', got '${std.text.from_utf8_lossy(nar[from..std.num.min(end, from + 1024)])}'")
+}
+
+priv fn unpack_node(
+    nar: [u8], mut at: u64, dir: std.os.DirFd, name: [u8],
+) needs { std.os.Libc } fails { FilesError } {
+    expect(nar, mut at, "(")?
+    expect(nar, mut at, "type")?
+    let (from, end) = word(nar, mut at)?
+    let kind = nar[from..end]
+    if std.bytes.eq(kind, "regular") {
+        unpack_file(nar, mut at, dir, name)?
+    } else if std.bytes.eq(kind, "directory") {
+        unpack_dir(nar, mut at, dir, name)?
+    } else if std.bytes.eq(kind, "symlink") {
+        expect(nar, mut at, "target")?
+        let (a, b) = word(nar, mut at)?
+        make_link(dir, name, nar[a..b])?
+        expect(nar, mut at, ")")?
+    } else {
+        fail bad_archive("unknown file type '${std.text.from_utf8_lossy(kind)}'")
+    }
+}
+
+priv fn unpack_file(
+    nar: [u8], mut at: u64, dir: std.os.DirFd, name: [u8],
+) needs { std.os.Libc } fails { FilesError } {
+    let (a, b) = word(nar, mut at)?
+    let runs = std.bytes.eq(nar[a..b], "executable")
+    if runs {
+        let (c, d) = word(nar, mut at)?
+        if c != d { fail bad_archive("executable marker has non-empty value") }
+        expect(nar, mut at, "contents")?
+    } else if !std.bytes.eq(nar[a..b], "contents") {
+        fail bad_archive("expected tag 'contents'")
+    }
+    let (from, end) = word(nar, mut at)?
+    let mode: u32 = if runs { 0o555 } else { 0o444 }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.DirFd.open_at_bytes(dir, name, flags, mode) catch { e => fail problem("creating file", name, e.code) }
+    let done: Result<(), std.os.Errno> = try {
+        std.os.write_all(fd, nar[from..end])?
+        .Ok(finish_fd(fd.borrow().raw_fd(), mode)?)
+    } catch { e => .Err(e) }
+    std.os.close(move fd) catch { e => fail problem("writing file", name, e.code) }
+    if done is .Err(e) { fail problem("writing file", name, e.code) }
+    expect(nar, mut at, ")")?
+}
+
+/// Gives something the permissions and the time that it has in a store. The mask for new files does not
+/// matter then.
+priv fn finish_fd(raw: i32, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.fchmod(raw, mode)?
+    std.os.futimens(raw, store_times())?
+}
+
+priv fn unpack_dir(
+    nar: [u8], mut at: u64, dir: std.os.DirFd, name: [u8],
+) needs { std.os.Libc } fails { FilesError } {
+    std.os.DirFd.mkdir_at_bytes(dir, name, 0o700) catch { e => fail problem("creating directory", name, e.code) }
+    let here = std.os.DirFd.open_dir_at_nofollow_bytes(dir, name) catch { e => fail problem("opening directory", name, e.code) }
+    let done: Result<(), FilesError> = try { .Ok(unpack_entries(nar, mut at, here)?) } catch { e => .Err(e) }
+    let last: Result<(), std.os.Errno> = try { .Ok(finish_fd(std.os.DirFd.raw_fd(here), 0o555)?) } catch { e => .Err(e) }
+    std.os.DirFd.close_quiet(move here)
+    if done is .Err(e) { fail e }
+    if last is .Err(e) { fail problem("changing permissions of", name, e.code) }
+}
+
+priv fn unpack_entries(nar: [u8], mut at: u64, dir: std.os.DirFd) needs { std.os.Libc } fails { FilesError } {
+    let before: (u64, u64) = (0, 0)
+    while true {
+        let (from, end) = word(nar, mut at)?
+        if std.bytes.eq(nar[from..end], ")") { return }
+        if !std.bytes.eq(nar[from..end], "entry") { fail bad_archive("expected tag 'entry'") }
+        expect(nar, mut at, "(")?
+        expect(nar, mut at, "name")?
+        let (a, b) = word(nar, mut at)?
+        let name = nar[a..b]
+        if !is_file_name(name) { fail bad_archive("invalid file name '${std.text.from_utf8_lossy(name)}'") }
+        // No name is empty, so nothing is before the first one.
+        if !(std.bytes.cmp(nar[before.0..before.1], name) is .Less) { fail bad_archive("directory is not sorted") }
+        before = (a, b)
+        expect(nar, mut at, "node")?
+        unpack_node(nar, mut at, dir, name)?
+        expect(nar, mut at, ")")?
+    }
+}
+
+priv fn is_file_name(name: [u8]) -> bool {
+    if name.len() == 0 || std.bytes.eq(name, ".") || std.bytes.eq(name, "..") { return false }
+    for c in name { if c == '/' || c == 0 { return false } }
+    true
+}
+
+/// Blood takes the two names of a link only as text.
+priv fn make_link(dir: std.os.DirFd, name: [u8], to: [u8]) needs { std.os.Libc } fails { FilesError } {
+    let here = std.text.from_utf8_slice(name) catch { std.Malformed { .. } => fail not_text(name) }
+    let target = std.text.from_utf8_slice(to) catch { std.Malformed { .. } => fail not_text(to) }
+    std.os.symlinkat(target, dir, here) catch { e => fail problem("creating symlink", name, e.code) }
+    std.os.utimensat(dir, here, store_times(), std.os.AT_SYMLINK_NOFOLLOW) catch {
+        e => { fail problem("changing the time of", name, e.code) }
+    }
+}
+
+priv fn not_text(name: [u8]) -> FilesError {
+    FilesError { message: "'${std.text.from_utf8_lossy(name)}' is not UTF-8, which is not supported here" }
+}
+
+/// Writes a file with exactly these permissions. Unlike the functions of Blood for that, it does not wait
+/// for the disk, which takes longer than everything else that a small build does.
+pub fn write_file(path: str, contents: [u8], mode: u32) needs { std.os.Libc } fails { FilesError } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.open(path, flags, mode) catch { e => fail problem("creating file", path, e.code) }
+    let done: Result<(), std.os.Errno> = try {
+        std.os.write_all(fd, contents)?
+        .Ok(std.os.fchmod(fd.borrow().raw_fd(), mode)?)
+    } catch { e => .Err(e) }
+    std.os.close(move fd) catch { e => fail problem("writing file", path, e.code) }
+    if done is .Err(e) { fail problem("writing file", path, e.code) }
+}
+
+/// Gives a file or a directory exactly these permissions. The mask for new files does not matter then.
+pub fn set_mode(path: str, mode: u32) needs { std.os.Libc } fails { FilesError } {
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let fd = std.os.open(path, flags, 0) catch { e => fail problem("opening", path, e.code) }
+    let done: Result<(), std.os.Errno> = try { .Ok(std.os.fchmod(fd.borrow().raw_fd(), mode)?) } catch { e => .Err(e) }
+    std.os.close(move fd) catch { e => fail problem("closing", path, e.code) }
+    if done is .Err(e) { fail problem("changing permissions of", path, e.code) }
+}
+
+/// Moves something finished to its place in a store.
+pub fn move_path(from: str, to: str) needs { std.sys.Fs, std.os.Libc } fails { FilesError } {
+    let st = std.sys.Fs.lstat(from) catch { e => fail io_problem("getting status of", from, e.kind) }
+    // Nobody may write to the directory, but it has an entry for the one above, which changes now.
+    if st.kind is .Dir { set_mode(from, 0o755)? }
+    std.sys.Fs.rename(from, to) catch { e => fail io_problem("moving", from, e.kind) }
+    if !(st.kind is .Dir) { return }
+    let dir = std.os.DirFd.open_dir_nofollow(to) catch { e => fail problem("opening directory", to, e.code) }
+    let done: Result<(), std.os.Errno> = try { .Ok(finish_fd(std.os.DirFd.raw_fd(dir), 0o555)?) } catch { e => .Err(e) }
+    std.os.DirFd.close_quiet(move dir)
+    if done is .Err(e) { fail problem("changing permissions of", to, e.code) }
+}
+
+// ---- from files to a NAR ----
+
+/// The NAR of what is at `path`.
+pub fn pack(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { FilesError } {
+    let out = std.bytes.Bytes.new()
+    push_word(mut out, "nix-archive-1")
+    pack_node(mut out, path)?
+    out
+}
+
+priv fn push_word(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_u64_le(s.len())
+    out.push_bytes(s)
+    push_padding(mut out, s.len())
+}
+
+priv fn push_padding(mut out: std.bytes.Bytes, len: u64) { for _ in 0..(8 - len % 8) % 8 { out.push_byte(0) } }
+
+priv fn io_problem(doing: str, path: str, kind: std.sys.IoKind) -> FilesError {
+    FilesError { message: "$doing \"$path\": ${kind.message()}" }
+}
+
+priv fn pack_node(mut out: std.bytes.Bytes, path: str) needs { std.sys.Fs } fails { FilesError } {
+    let st = std.sys.Fs.lstat(path) catch { e => fail io_problem("getting status of", path, e.kind) }
+    push_word(mut out, "(")
+    push_word(mut out, "type")
+    match st.kind {
+        .File => {
+            push_word(mut out, "regular")
+            if (st.mode & 0o100) != 0 {
+                push_word(mut out, "executable")
+                push_word(mut out, "")
+            }
+            push_word(mut out, "contents")
+            let at = out.len()
+            out.reserve(st.len + 64)
+            out.push_u64_le(0)
+            std.sys.Fs.read_into(path, mut out) catch { e => fail io_problem("reading from file", path, e.kind) }
+            let n = out.len() - at - 8
+            out.put_u64_le(at, n)
+            push_padding(mut out, n)
+        }
+        .Symlink => {
+            let to = std.sys.Fs.read_link(path) catch { e => fail io_problem("reading symbolic link", path, e.kind) }
+            push_word(mut out, "symlink")
+            push_word(mut out, "target")
+            push_word(mut out, to)
+        }
+        .Dir => {
+            push_word(mut out, "directory")
+            let found = std.sys.Fs.list_lossless(path) catch { e => fail io_problem("opening directory", path, e.kind) }
+            if !found.invalid.is_empty() { fail not_text(found.invalid[0]) }
+            let entries = found.entries
+            entries.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+            for e in entries {
+                push_word(mut out, "entry")
+                push_word(mut out, "(")
+                push_word(mut out, "name")
+                push_word(mut out, e.name)
+                push_word(mut out, "node")
+                pack_node(mut out, "$path/${e.name}")?
+                push_word(mut out, ")")
+            }
+        }
+        .Other => fail FilesError { message: "file \"$path\" has an unsupported type" }
+    }
+    push_word(mut out, ")")
+}

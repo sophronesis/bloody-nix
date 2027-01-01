@@ -3,7 +3,7 @@ namespace nix_util.bzip2
 // Unpacks bzip2, one block after the other. The format has no standard: this follows the program
 // that made it. What programs before 1997 wrote (blocks that are "randomised") is refused.
 
-@derive(Copy)
+@derive(Copy, Eq, Show)
 pub enum Bzip2Error {
     /// The file ends too early.
     Truncated

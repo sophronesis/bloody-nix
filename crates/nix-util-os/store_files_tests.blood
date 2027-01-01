@@ -1,0 +1,246 @@
+namespace nix_util_os.store_files
+
+// Tests for `nix_util_os.store_files`.
+
+/// An empty directory for one test.
+priv fn empty_dir(name: str) -> str needs { std.os.Libc, std.sys.Fs } fails {
+    nix_util.file_system.FsError, nix_util_os.posix_fs_canonicalise.CanonicaliseError
+} {
+    let dir = "/tmp/bloody_nix_store_files_$name"
+    remove_dir(dir)?
+    nix_util.file_system.create_dirs(dir)?
+    dir
+}
+
+priv fn remove_dir(dir: str) needs { std.os.Libc, std.sys.Fs } fails {
+    nix_util.file_system.FsError, nix_util_os.posix_fs_canonicalise.CanonicaliseError
+} {
+    if !nix_util.file_system.path_exists(dir)? { return }
+    nix_util_os.posix_fs_canonicalise.make_writable_tree(dir)?
+    nix_util.file_system.delete_path(dir)?
+}
+
+priv fn file(contents: [u8], executable: bool) -> nix_util.nar.NarNode {
+    .Regular { executable: executable, contents: contents.to_vec() }
+}
+
+/// Everything that a store path can have. The names are in the order of their bytes.
+priv fn sample() -> nix_util.nar.NarNode {
+    let long: Vec<u8> = []
+    for i in 0..100000u64 { long.push((i % 251).to_u8()) }
+    .Directory {
+        entries: [
+            nix_util.nar.NarEntry { name: "A file", node: file("seven..", false) },
+            nix_util.nar.NarEntry { name: "a-link", node: .Symlink { target: "../nowhere/ä" } },
+            nix_util.nar.NarEntry {
+                name: "bin",
+                node: .Directory { entries: [nix_util.nar.NarEntry { name: "run", node: file("#!/bin/sh\n", true) }] },
+            },
+            nix_util.nar.NarEntry { name: "empty", node: file("", false) },
+            nix_util.nar.NarEntry { name: "empty-dir", node: .Directory { entries: [] } },
+            nix_util.nar.NarEntry { name: "long", node: file(long, false) },
+            nix_util.nar.NarEntry { name: "ä", node: file("eight...", true) },
+        ],
+    }
+}
+
+/// The error of `unpack`, or an empty text.
+priv fn refusal(nar: [u8], path: str) -> str needs { std.os.Libc } {
+    let done: Result<(), FilesError> = try { .Ok(unpack(nar, path)?) } catch { e => .Err(e) }
+    if done is .Err(e) { e.message } else { "" }
+}
+
+test "store files: a NAR becomes files that nobody can change, and the same NAR again" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = empty_dir("round")?
+        let nar = nix_util.nar.dump_node_archive(sample())?
+        unpack(nar, "$dir/x")?
+        assert std.bytes.eq(pack("$dir/x")?, nar)
+        assert std.bytes.eq(nix_util.fs_nar.dump_fs_path("$dir/x")?, nar)
+        for (name, mode) in [
+            ("", 0o555u16), ("/A file", 0o444), ("/bin", 0o555), ("/bin/run", 0o555), ("/empty", 0o444), ("/empty-dir", 0o555), ("/long", 0o444),
+            ("/ä", 0o555),
+        ] {
+            let st = std.sys.Fs.lstat("$dir/x$name")?
+            assert (st.mode & 0o7777) == mode
+            assert st.modified.ns == 1_000_000_000
+        }
+        assert std.sys.Fs.lstat("$dir/x/a-link")?.modified.ns == 1_000_000_000
+        assert std.sys.Fs.read_link("$dir/x/a-link")? == "../nowhere/ä"
+        remove_dir(dir)?
+    }
+}
+
+test "store files: a path can be one file or one link" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = empty_dir("single")?
+        for (name, node) in [("file", file("x", false)), ("program", file("x", true)), ("link", nix_util.nar.NarNode.Symlink { target: "file" })] {
+            let nar = nix_util.nar.dump_node_archive(node)?
+            unpack(nar, "$dir/$name")?
+            assert std.bytes.eq(pack("$dir/$name")?, nar)
+        }
+        assert std.sys.Fs.lstat("$dir/link")?.kind is .Symlink
+        remove_dir(dir)?
+    }
+}
+
+test "store files: only the bit for the owner makes a file a program" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = empty_dir("modes")?
+        write_file("$dir/f", "x", 0o644)?
+        let plain = pack("$dir/f")?
+        for (mode, executable) in [(0o400u32, false), (0o655, false), (0o611, false), (0o744, true), (0o755, true)] {
+            set_mode("$dir/f", mode)?
+            assert std.bytes.eq(pack("$dir/f")?, plain) == !executable
+        }
+        remove_dir(dir)?
+    }
+}
+
+test "store files: nothing that is there is changed" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = empty_dir("exists")?
+        write_file("$dir/f", "old", 0o644)?
+        std.sys.Fs.symlink("f", "$dir/l")?
+        let nar = nix_util.nar.dump_node_archive(file("new", false))?
+        assert refusal(nar, "$dir/f") == "creating file \"f\": File exists"
+        assert refusal(nar, "$dir/l") == "creating file \"l\": File exists"
+        assert refusal(nar, "$dir/no/f") == "opening directory \"$dir/no\": No such file or directory"
+        assert refusal(nix_util.nar.dump_node_archive(sample())?, "$dir/f") == "creating directory \"f\": File exists"
+        assert refusal(nar, "f") == "not an absolute path: \"f\""
+        assert std.sys.Fs.read_text("$dir/f")? == "old"
+        remove_dir(dir)?
+    }
+}
+
+/// An archive with these words.
+priv fn words(parts: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for p in parts { push_word(mut out, p) }
+    out
+}
+
+/// The same behind the word that every archive begins with.
+priv fn archive(parts: [str]) -> std.bytes.Bytes {
+    let out = words(["nix-archive-1"])
+    out.push_bytes(words(parts))
+    out
+}
+
+test "store files: archives that no Nix makes" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = empty_dir("bad")?
+        let n: u64 = 0
+        for (parts, want) in [
+            (["nix-archive-2"].to_vec(), "input doesn't look like a Nix archive"),
+            (["["].to_vec(), "expected tag '(', got '['"),
+            (["(", "type", "fifo"].to_vec(), "unknown file type 'fifo'"),
+            (["(", "type", "regular", ")"].to_vec(), "expected tag 'contents'"),
+            (["(", "type", "regular", "executable", "yes", "contents", "x", ")"].to_vec(), "executable marker has non-empty value"),
+            (["(", "type", "regular", "contents", "x", ")", "more"].to_vec(), "something follows its end"),
+            (["(", "type", "directory", "file"].to_vec(), "expected tag 'entry'"),
+            (["(", "type", "directory", "entry", "(", "name", "..", "node"].to_vec(), "invalid file name '..'"),
+            (["(", "type", "directory", "entry", "(", "name", ".", "node"].to_vec(), "invalid file name '.'"),
+            (["(", "type", "directory", "entry", "(", "name", "", "node"].to_vec(), "invalid file name ''"),
+            (["(", "type", "directory", "entry", "(", "name", "a/b", "node"].to_vec(), "invalid file name 'a/b'"),
+            (["(", "type", "directory", "entry", "(", "name", "/etc/passwd", "node"].to_vec(), "invalid file name '/etc/passwd'"),
+            (
+                ["(", "type", "directory", "entry", "(", "name", "b", "node", "(", "type", "symlink", "target", "/", ")", ")",
+                    "entry", "(", "name", "a", "node"].to_vec(),
+                "directory is not sorted",
+            ),
+            (
+                // A link and then something behind it, to write to another place.
+                ["(", "type", "directory", "entry", "(", "name", "a", "node", "(", "type", "symlink", "target", "/", ")", ")",
+                    "entry", "(", "name", "a", "node", "(", "type", "directory"].to_vec(),
+                "directory is not sorted",
+            ),
+        ] {
+            n += 1
+            let nar = if parts[0] == "nix-archive-2" { words(parts) } else { archive(parts) }
+            assert refusal(nar, "$dir/$n") == "bad archive: $want"
+        }
+        let padded = archive(["(", "type", "regular", "contents", "x", ")"])
+        assert refusal(padded, "$dir/good") == ""
+        let at = std.bytes.rfind_byte(padded, 'x') ?? 0
+        padded.set(at + 1, 1)
+        assert refusal(padded, "$dir/padding") == "bad archive: non-zero padding"
+        remove_dir(dir)?
+    }
+}
+
+test "store files: an archive that was cut or changed never does harm" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = empty_dir("cut")?
+        let nar = nix_util.nar.dump_node_archive(.Directory { entries: [
+            nix_util.nar.NarEntry { name: "a", node: file("text", true) },
+            nix_util.nar.NarEntry { name: "b", node: .Symlink { target: "a" } },
+        ] })?
+        for n in 0..nar.len() {
+            assert refusal(nar.view_of()[0..n], "$dir/x") != ""
+            remove_dir("$dir/x")?
+        }
+        // A changed byte is an error, or it is in a name, in the contents or in a target.
+        for i in 0..nar.len() {
+            for change in [1u8, 0x2f, 0x80, 0xff] {
+                let bytes = nar.clone()
+                bytes[i] = bytes[i] ^ change
+                if refusal(bytes, "$dir/x") == "" { assert std.bytes.eq(pack("$dir/x")?, bytes) }
+                if nix_util.file_system.is_symlink("$dir/x") ?? false { nix_util.file_system.unlink("$dir/x")? }
+                remove_dir("$dir/x")?
+            }
+        }
+        remove_dir(dir)?
+    }
+}
+
+test "store files: a length that is much too large" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = empty_dir("length")?
+        for n in [9u64, 1 << 32, 1 << 63, u64.MAX - 7, u64.MAX] {
+            let nar = archive(["(", "type", "regular", "contents"])
+            nar.push_u64_le(n)
+            nar.push_bytes("12345678")
+            assert refusal(nar, "$dir/$n") == "bad archive: it ends too early"
+        }
+        remove_dir(dir)?
+    }
+}
+
+test "store files: a directory without write permission can be moved" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = empty_dir("move")?
+        unpack(nix_util.nar.dump_node_archive(sample())?, "$dir/x")?
+        std.sys.Fs.make_dir_all("$dir/store")?
+        move_path("$dir/x", "$dir/store/y")?
+        assert !nix_util.file_system.path_exists("$dir/x")?
+        let st = std.sys.Fs.lstat("$dir/store/y")?
+        assert (st.mode & 0o7777) == 0o555
+        assert st.modified.ns == 1_000_000_000
+        write_file("$dir/f", "x", 0o444)?
+        move_path("$dir/f", "$dir/store/f")?
+        assert std.sys.Fs.read_text("$dir/store/f")? == "x"
+        let none: Result<(), FilesError> = try { .Ok(move_path("$dir/none", "$dir/store/none")?) } catch { e => .Err(e) }
+        assert none is .Err
+        remove_dir(dir)?
+    }
+}
+
+test "store files: what is written has the permissions that were asked for" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = empty_dir("write")?
+        for mode in [0o400u32, 0o444, 0o644, 0o666, 0o777] {
+            write_file("$dir/$mode", "text", mode)?
+            assert (std.sys.Fs.lstat("$dir/$mode")?.mode.to_u32() & 0o7777) == mode
+        }
+        // A longer file does not keep its end, and a link is not followed.
+        write_file("$dir/f", "a long text", 0o644)?
+        write_file("$dir/f", "short", 0o644)?
+        assert std.sys.Fs.read_text("$dir/f")? == "short"
+        std.sys.Fs.symlink("f", "$dir/l")?
+        let done: Result<(), FilesError> = try { .Ok(write_file("$dir/l", "x", 0o644)?) } catch { e => .Err(e) }
+        assert done is .Err
+        assert std.sys.Fs.read_text("$dir/f")? == "short"
+        remove_dir(dir)?
+    }
+}

@@ -79,3 +79,17 @@ test "should_ansi precedence rules" {
         assert !should_ansi(.Stderr)
     }
 }
+
+test "filter_ansi_bytes keeps what is not UTF-8" {
+    let bytes = std.bytes.of_str("a\tb")
+    bytes.push(0xff)
+    bytes.push_bytes(std.bytes.of_str("\u{1b}[31mc\u{1b}[2K\r"))
+    let wanted = std.bytes.of_str("a       b")
+    wanted.push(0xff)
+    wanted.push('c')
+    assert filter_ansi_bytes(bytes, true, 100).view_of() == wanted.view_of()
+    let colored = std.bytes.of_str("a       b")
+    colored.push(0xff)
+    colored.push_bytes(std.bytes.of_str("\u{1b}[31mc"))
+    assert filter_ansi_bytes(bytes, false, 100).view_of() == colored.view_of()
+}

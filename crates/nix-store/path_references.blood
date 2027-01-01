@@ -56,6 +56,40 @@ pub fn scan_bytes(
     out
 }
 
+/// Whether a byte can be in the hash part of a store path.
+priv fn is_hash_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z' && b != 'e' && b != 'o' && b != 'u' && b != 't')
+}
+
+/// The store paths among `paths` that `data` refers to, by name. It looks at `data` once, however many
+/// paths there are, and steps over most of it: `search` in `src/libstore/references.cc`.
+pub fn find_paths(data: [u8], paths: [str], store_dir: str) -> Vec<str> {
+    let len = nix_store.store_path.HASH_LEN
+    let start = store_dir.len() + 1
+    let left: std.Map<str, str> = std.Map.with_capacity(paths.len())
+    for p in paths { left.insert(p[start..start + len].clone(), p.clone()) }
+    let known: Vec<bool> = [is_hash_byte(b.to_u8()) for b in 0..256u64]
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i + len <= data.len() {
+        let j = len
+        while j > 0 && known[data[i + j - 1].to_u64()] { j -= 1 }
+        if j > 0 {
+            // No hash can have this byte, so the next one starts after it.
+            i += j
+            continue
+        }
+        let hash = std.text.from_utf8_lossy(data[i..i + len])
+        if left.lookup(hash) is .Some(path) {
+            out.push(path)
+            left.remove(hash)
+        }
+        i += 1
+    }
+    out.sort()
+    out
+}
+
 /// Scans the canonical NAR serialization of `node` for candidate store path references
 /// (ports `scanForReferences`).
 pub fn scan_nar(

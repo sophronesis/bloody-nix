@@ -22,7 +22,8 @@ pub fn StoreDirError.message(err: StoreDirError) -> str {
         .BadPath { err: p } => p.message()
         .NotInStore { path, store_dir } => "path '${path}' is not in the Nix store '${store_dir}'"
         .InvalidGitHashAlgo { algo } => "Git file ingestion must use SHA-1 or SHA-256 hash, got '${algo}'"
-        .FixedOutputRefsNotAllowed { name } => "fixed output derivation '${name}' is not allowed to refer to other store paths"
+        .FixedOutputRefsNotAllowed { name } =>
+            "fixed output derivation '${name}' is not allowed to refer to other store paths.\nYou may need to use the 'unsafeDiscardReferences' derivation attribute, see the manual for more details."
         .NonSha256TextHash { algo } => "text store path requires SHA-256 hash, got '${algo}'"
     }
 }

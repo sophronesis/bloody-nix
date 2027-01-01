@@ -237,8 +237,10 @@ pub fn eat_escape(bytes: [u8], pos: u64) -> u64 {
 /// and stripping `\r` and `\a`. If `filter_all` is `false`, SGR color sequences
 /// (`ESC [ ... m`) are preserved without counting toward `width`.
 /// Ports `nix::filterANSIEscapes`.
-pub fn filter_ansi_escapes(s: str, filter_all: bool, width: u64) -> str {
-    let bytes: [u8] = s
+pub fn filter_ansi_escapes(s: str, filter_all: bool, width: u64) -> str { filter_ansi_bytes(s, filter_all, width).into_str_lossy() }
+
+/// The same for output that may not be UTF-8.
+pub fn filter_ansi_bytes(bytes: [u8], filter_all: bool, width: u64) -> std.bytes.Bytes {
     let n = bytes.len()
     let out = std.bytes.Bytes.new()
     let w: u64 = 0
@@ -258,7 +260,7 @@ pub fn filter_ansi_escapes(s: str, filter_all: bool, width: u64) -> str {
             loop {
                 w = w + 1
                 if w > width {
-                    return out.into_str_lossy()
+                    return out
                 }
                 out.push_byte(' ')
                 if (w % 8) == 0 {
@@ -278,7 +280,7 @@ pub fn filter_ansi_escapes(s: str, filter_all: bool, width: u64) -> str {
             i = i + blen
         }
     }
-    out.into_str_lossy()
+    out
 }
 
 /// Default-argument helper matching `filterANSIEscapes(s, false, UINT_MAX)`.

@@ -75,6 +75,12 @@ pub fn Derivation.is_builtin(drv: Derivation) -> bool {
     drv.builder.starts_with("builtin:")
 }
 
+/// Whether the derivation has to say what comes out, before anybody has built it (ports `DerivationType::isFixed`).
+pub fn Derivation.is_fixed(drv: Derivation) -> bool {
+    for o in drv.outputs { if !(o.output is .CAFixed) { return false } }
+    !drv.outputs.is_empty()
+}
+
 /// Computes the expected output store path when known (ports `Output::path`).
 pub fn DerivationOutput.store_path(
     out: DerivationOutput,

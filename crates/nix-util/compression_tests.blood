@@ -37,6 +37,7 @@ test "decompress enforces max_out and rejects unsupported algorithms" {
         CompressionError.Gzip { .. } => false
         CompressionError.Brotli { .. } => false
         CompressionError.Xz { .. } => false
+        CompressionError.Bzip2 { .. } => false
         CompressionError.OutputTooLarge => true
     }
     assert too_big
@@ -51,6 +52,7 @@ test "decompress enforces max_out and rejects unsupported algorithms" {
         CompressionError.Gzip { .. } => false
         CompressionError.Zstd { .. } => false
         CompressionError.Xz { .. } => false
+        CompressionError.Bzip2 { .. } => false
         CompressionError.OutputTooLarge => true
     }
     assert br_too_big
@@ -65,6 +67,7 @@ test "decompress enforces max_out and rejects unsupported algorithms" {
         CompressionError.Gzip { .. } => false
         CompressionError.Zstd { .. } => false
         CompressionError.Brotli { .. } => false
+        CompressionError.Bzip2 { .. } => false
         CompressionError.OutputTooLarge => true
     }
     assert xz_too_big
@@ -78,6 +81,7 @@ test "decompress enforces max_out and rejects unsupported algorithms" {
         CompressionError.Zstd { .. } => false
         CompressionError.Brotli { .. } => false
         CompressionError.Xz { .. } => false
+        CompressionError.Bzip2 { .. } => false
         CompressionError.OutputTooLarge => false
     }
     assert unsup
@@ -95,4 +99,19 @@ test "nar compressed with zstd, brotli, and xz round-trips exact sha256 digest" 
     let xz_bytes = compress(.Xz, nar.view_of())?
     let xz_restored = decompress(.Xz, xz_bytes.view_of())?
     assert nix_util.hash.hash_bytes(.SHA256, xz_restored.view_of()) == orig_hash
+}
+
+test "decompress reads bzip2, several files in one too" {
+    // From the library of bzip2: "abc", and "def" after it.
+    let abc = nix_util.base16.decode("425a6839314159265359648cbb73000000010038002000219819846177245385090648cbb730")?
+    let def = nix_util.base16.decode("425a6839314159265359423cb0f9000000010007002000219819846177245385090423cb0f90")?
+    assert decompress(.Bzip2, abc)? == std.bytes.of_str("abc")
+    let both = abc.clone()
+    both.append_move(def)
+    assert decompress(.Bzip2, both)? == std.bytes.of_str("abcdef")
+    assert decompress_with_limit(.Bzip2, both, 6)?.len() == 6
+    for (data, limit, wanted) in [(both.clone(), 5u64, CompressionError.OutputTooLarge), (abc[0..20].to_vec(), 100, .Bzip2 { err: .Truncated })] {
+        let got: Result<Vec<u8>, CompressionError> = try { .Ok(decompress_with_limit(.Bzip2, data, limit)?) } catch { e => .Err(e) }
+        assert got == .Err(wanted)
+    }
 }

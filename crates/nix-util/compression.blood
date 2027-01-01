@@ -5,7 +5,7 @@ namespace nix_util.compression
 //
 // Uses Blood's built-in `std.compress.gzip`, `std.compress.zstd`, `pkg/brotli`, and `pkg/xz` (zero C FFI!).
 // Reuses `nix_util.compression_algo.CompressionAlgo`.
-// Deferred: `bzip2` (`nix_util.bzip2` only unpacks) and streaming `CompressionSink` wrappers.
+// Deferred: packing `bzip2` (`nix_util.bzip2` only unpacks) and streaming `CompressionSink` wrappers.
 
 pub const DEFAULT_MAX_OUT: u64 = 67_108_864
 
@@ -17,6 +17,7 @@ pub enum CompressionError {
     Zstd { err: std.compress.zstd.Error }
     Brotli { err: brotli.Error }
     Xz { err: xz.Error }
+    Bzip2 { err: nix_util.bzip2.Bzip2Error }
     OutputTooLarge
 }
 
@@ -28,6 +29,7 @@ pub fn CompressionError.message(err: CompressionError) -> str {
         .Zstd => "zstd decompression failed"
         .Brotli => "brotli decompression failed"
         .Xz => "xz decompression failed"
+        .Bzip2 { err } => err.message()
         .OutputTooLarge => "decompressed output exceeds maximum allowed size"
     }
 }
@@ -49,7 +51,7 @@ pub fn compress(algo: nix_util.compression_algo.CompressionAlgo, data: [u8]) -> 
 }
 
 /// Decompresses `data` using `algo` with explicit maximum output size `max_out`
-/// (supports `.None`, `.Gzip`, `.Zstd`, `.Brotli`, `.Xz`).
+/// (supports `.None`, `.Gzip`, `.Zstd`, `.Brotli`, `.Xz`, `.Bzip2`).
 pub fn decompress_with_limit(
     algo: nix_util.compression_algo.CompressionAlgo,
     data: [u8],
@@ -75,6 +77,15 @@ pub fn decompress_with_limit(
         }
         .Xz => xz.decompress(data, max_out) catch {
             err => { fail .Xz { err: err } }
+        }
+        .Bzip2 => {
+            let decoder = nix_util.bzip2.Decoder.new()
+            let out: Vec<u8> = []
+            loop {
+                let more = decoder.next(data, mut out) catch { err => { fail .Bzip2 { err: err } } }
+                if out.len() > max_out { fail .OutputTooLarge }
+                if !more { return out }
+            }
         }
         other => { fail .UnsupportedAlgo { algo: other } }
     }
