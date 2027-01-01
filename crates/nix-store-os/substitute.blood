@@ -1,0 +1,426 @@
+namespace nix_store_os.substitute
+
+// Binary caches: servers or directories with the contents of store paths. A cache is asked with the hash
+// in a store path. It answers with a small text that says what the path refers to and where its NAR is.
+// Many paths are asked for at once, and downloaded at once, because a system consists of thousands.
+
+/// What the functions here need: the store, other machines, and threads for what takes time.
+pub bundle Outside = { nix_store_os.local_store.Disk, nix_fetchers.remote.Remote, std.sys.Stdio, std.tasks.Tasks }
+
+/// Which caches to ask, and whom to trust: Nix's settings with these names.
+pub struct CacheSettings {
+    pub substituters: Vec<str>
+    pub trusted_public_keys: Vec<str>
+    pub require_sigs: bool
+    /// Whether to go on if a cache has a problem.
+    pub fallback: bool
+}
+
+/// What a cache has of a store path.
+@derive(Eq, Show)
+pub struct Offer {
+    pub nar: nix_store.nar_info.NarInfo
+    /// The URL of the cache.
+    pub from: str
+}
+
+priv struct Cache {
+    url: str
+    /// Those with a low number come first.
+    priority: i64
+    /// Whether to believe it without a signature.
+    trusted: bool
+    /// Whether it had a problem, so that it is not asked any more.
+    disabled: bool
+}
+
+/// The caches, and what is known about them.
+pub struct Caches {
+    priv settings: CacheSettings
+    priv keys: std.BTreeMap<str, nix_store.named_key.NamedPublicKey>
+    priv list: Vec<Cache>
+    /// Whether `list` is complete. Nobody is asked before somebody wants to know something.
+    priv connected: bool
+    /// What was asked already. Nothing is for a path that no cache has.
+    priv known: std.Map<str, Option<Offer>>
+    /// Paths and caches, with a space between them: what did not arrive although the cache should have it.
+    priv broken: std.Set<str>
+    /// The paths among them for which that means that something is wrong. A cache can lose a file, too.
+    priv failed: std.Set<str>
+    /// Where downloaded files are for a moment.
+    priv dir: str
+}
+
+/// What has to be fetched so that some paths are valid.
+@derive(Default, Show)
+pub struct Fetch {
+    /// The paths, those that others refer to first.
+    pub paths: Vec<str>
+    /// What no cache has.
+    pub missing: Vec<str>
+    pub download_size: u64
+    pub nar_size: u64
+}
+
+/// How many bytes are unpacked at the same time, and for how many paths. All of it is in memory.
+priv const BATCH_BYTES: u64 = 1 << 30
+priv const BATCH_PATHS: u64 = 100
+
+pub fn new_caches(settings: CacheSettings, places: nix_store_os.local_store.Places) -> Caches {
+    Caches {
+        settings: settings.clone(), keys: nix_store.named_key.collect_public_keys(settings.trusted_public_keys), list: [], connected: false,
+        known: std.Map.new(), broken: std.Set.new(), failed: std.Set.new(), dir: "${places.state_dir}/fetch",
+    }
+}
+
+priv fn warn(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("warning: $message") }
+
+/// Asks the caches who they are.
+priv fn Caches.connect(mut c: Caches, store_dir: str) needs { Outside } fails { nix_store_os.local_store.Problem } {
+    if c.connected { return }
+    c.connected = true
+    let requests: Vec<nix_fetchers.remote.Request> = []
+    let caches: Vec<Cache> = []
+    let own: Vec<bool> = []
+    for text in c.settings.substituters {
+        let parts = std.text.splitn(text, "?", 2)
+        let url = parts[0].clone()
+        while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+        if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("file://")) {
+            warn("ignoring the substituter '$text': only http, https and file are supported")
+            continue
+        }
+        let cache = Cache { url: url, priority: 50, trusted: false, disabled: false }
+        let has_priority = false
+        for param in std.text.split(if parts.len() > 1 { parts[1].clone() } else { "" }, "&") {
+            let pair = std.text.splitn(param, "=", 2)
+            if pair.len() < 2 { continue }
+            match pair[0] {
+                "trusted" => cache.trusted = pair[1] == "1" || pair[1] == "true"
+                "priority" => {
+                    cache.priority = std.text.parse_i64(pair[1]) ?? 50
+                    has_priority = true
+                }
+                _ => {}
+            }
+        }
+        requests.push(nix_fetchers.remote.Request {
+            url: "${cache.url}/nix-cache-info", file: "${c.dir}/info-${caches.len()}", ..nix_fetchers.remote.Request.default()
+        })
+        caches.push(cache)
+        own.push(has_priority)
+    }
+    if caches.is_empty() { return }
+    c.new_dir()?
+    let replies = nix_fetchers.remote.Remote.download_all(requests)
+    for i in 0..caches.len() {
+        if replies[i].error != "" {
+            if c.settings.fallback && !replies[i].missing { std.sys.Stdio.eprintln("disabling binary cache '${caches[i].url}'") }
+            let error = if replies[i].missing { "'${caches[i].url}' does not appear to be a binary cache" } else { replies[i].error.clone() }
+            std.sys.Stdio.eprintln(nix_store_os.build_job.laid_out("warning: ", error))
+            continue
+        }
+        let text = read_text(requests[i].file)?
+        let info = nix_store.binary_cache_store.parse_cache_info(text, store_dir) catch { e => {
+            warn(match e {
+                .StoreDirMismatch { got, .. } => "binary cache '${caches[i].url}' is for Nix stores with prefix '$got', not '$store_dir'"
+                _ => "ignoring the substituter '${caches[i].url}': ${e.message()}"
+            })
+            continue
+        } }
+        if !own[i] { caches[i].priority = info.priority ?? 50 }
+        c.list.push(caches[i].clone())
+    }
+    // The order in the settings decides between caches with the same priority.
+    c.list.sort_by { a, b => a.priority.cmp(b.priority) }
+}
+
+/// Goes on without a cache that has a problem.
+priv fn Caches.disable(mut c: Caches, url: str, problem: str) needs { std.sys.Stdio } {
+    for k in 0..c.list.len() {
+        if c.list[k].url != url || c.list[k].disabled { continue }
+        c.list[k].disabled = true
+        std.sys.Stdio.eprintln("disabling binary cache '$url'")
+        std.sys.Stdio.eprintln(nix_store_os.build_job.error_text(problem))
+    }
+}
+
+priv fn Caches.is_disabled(c: Caches, url: str) -> bool {
+    for cache in c.list { if cache.url == url { return cache.disabled } }
+    false
+}
+
+/// Makes an empty directory for downloads. Nobody else uses this store now, so what is in there is
+/// from a program that did not finish.
+priv fn Caches.new_dir(c: Caches) needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem } {
+    nix_store_os.local_store.remove_files(c.dir)?
+    std.sys.Fs.make_dir_all(c.dir) catch { e => fail nix_store_os.local_store.failed("creating directory \"${e.path}\": ${e.kind.message()}") }
+}
+
+priv fn read_text(file: str) -> str needs { std.sys.Fs } fails { nix_store_os.local_store.Problem } {
+    let data = std.sys.Fs.read(file) catch { e => fail nix_store_os.local_store.failed("reading file \"${e.path}\": ${e.kind.message()}") }
+    std.text.from_utf8_lossy(data)
+}
+
+/// Finds out what the caches have of some store paths.
+pub fn Caches.ask(
+    mut c: Caches, cfg: nix_store.store_dir_config.StoreDirConfig, paths: [str],
+) needs { Outside } fails { nix_store_os.local_store.Problem } {
+    let open: Vec<str> = []
+    for p in paths { if !c.known.contains(p) { open.push(p.clone()) } }
+    open.sort()
+    open.dedup()
+    if open.is_empty() { return }
+    c.connect(cfg.store_dir)?
+    for k in 0..c.list.len() {
+        if open.is_empty() { break }
+        let cache = c.list[k].clone()
+        if cache.disabled { continue }
+        let rest: Vec<str> = [p.clone() for p in open if c.broken.contains("$p ${cache.url}")]
+        if !rest.is_empty() { open = [p.clone() for p in open if !rest.contains(p)] }
+        let requests: Vec<nix_fetchers.remote.Request> = []
+        for i in 0..open.len() {
+            let sp = cfg.parse_store_path(open[i]) catch { e => fail nix_store_os.local_store.failed(e.message()) }
+            requests.push(nix_fetchers.remote.Request {
+                url: "${cache.url}/${nix_store.binary_cache_store.nar_info_file_for(sp)}", file: "${c.dir}/$i.narinfo",
+                ..nix_fetchers.remote.Request.default()
+            })
+        }
+        let replies = nix_fetchers.remote.Remote.download_all(requests)
+        for i in 0..open.len() {
+            let found: Option<Offer> = .None
+            if replies[i].error == "" {
+                found = c.read_offer(cfg, open[i], cache, requests[i].file)?
+            } else if !replies[i].missing {
+                if !c.settings.fallback { fail nix_store_os.local_store.failed(replies[i].error) }
+                c.disable(cache.url, replies[i].error)
+            }
+            if found.is_some() { c.known.insert(open[i].clone(), found) } else { rest.push(open[i].clone()) }
+        }
+        open = rest
+    }
+    for p in open { c.known.insert(p.clone(), .None) }
+}
+
+/// Reads what a cache says about a store path. Nothing if it is not good enough.
+priv fn Caches.read_offer(
+    c: Caches, cfg: nix_store.store_dir_config.StoreDirConfig, path: str, cache: Cache, file: str,
+) -> Option<Offer> needs { nix_store_os.local_store.Disk, std.sys.Stdio } fails { nix_store_os.local_store.Problem } {
+    let text = read_text(file)?
+    let _ = try { std.sys.Fs.remove(file)?; true } catch { std.sys.IoError { .. } => false }
+    let nar = nix_store.nar_info.parse(cfg, text, "${path[cfg.store_dir.len() + 1..cfg.store_dir.len() + 33]}.narinfo") catch {
+        e => fail nix_store_os.local_store.failed(e.message())
+    }
+    let said = cfg.print_store_path(nar.info.path)
+    if said != path {
+        warn("ignoring substitute for '$path' from '${cache.url}': it is for '$said'")
+        return .None
+    }
+    if c.settings.require_sigs && !cache.trusted && !c.is_trusted(cfg, nar.info)? {
+        warn("ignoring substitute for '$path' from '${cache.url}', as it's not signed by any of the keys in 'trusted-public-keys'")
+        return .None
+    }
+    .Some(Offer { nar: nar, from: cache.url.clone() })
+}
+
+/// Whether somebody whom the user trusts has signed this, or whether its name proves what it is.
+priv fn Caches.is_trusted(
+    c: Caches, cfg: nix_store.store_dir_config.StoreDirConfig, info: nix_store.path_info.ValidPathInfo,
+) -> bool fails { nix_store_os.local_store.Problem } {
+    if info.is_content_addressed(cfg) catch { e => fail nix_store_os.local_store.failed(e.message()) } { return true }
+    let text = info.fingerprint(cfg) catch { e => fail nix_store_os.local_store.failed(e.message()) }
+    for sig in info.sigs { if nix_store.named_key.verify_named_signature(std.bytes.of_str(text), sig, c.keys) { return true } }
+    false
+}
+
+/// What a cache has of a store path that was asked for before.
+pub fn Caches.offer(c: Caches, path: str) -> Option<Offer> { c.known.lookup(path) ?? .None }
+
+/// Whether a store path, or something that it refers to, could not be fetched because of a problem, and is
+/// not on offer from another cache either.
+pub fn Caches.has_failed(c: Caches, path: str) -> bool { c.failed.contains(path) && c.offer(path) is .None }
+
+/// Finds out what has to be fetched for some store paths: them, and everything that they refer to, as far
+/// as it is not valid. If no cache has a part of that, what needs it is not on offer any more.
+pub fn Caches.closure(
+    mut c: Caches, store: nix_store_os.local_store.LocalStore, roots: [str],
+) -> Fetch needs { Outside } fails { nix_store_os.local_store.Problem } {
+    let out = Fetch.default()
+    let refs: std.Map<str, Vec<str>> = std.Map.new()
+    let open: Vec<str> = []
+    for r in roots { if !store.is_valid(r) { open.push(r.clone()) } }
+    while !open.is_empty() {
+        c.ask(store.cfg, open)?
+        let next: Vec<str> = []
+        for path in open {
+            if refs.contains(path) { continue }
+            let found: Vec<str> = []
+            match c.offer(path) {
+                .None => out.missing.push(path.clone())
+                .Some(o) => {
+                    out.download_size += o.nar.file_size
+                    out.nar_size += o.nar.info.nar_size
+                    for r in o.nar.info.references {
+                        let to = store.cfg.print_store_path(r)
+                        if to != path && !store.is_valid(to) { found.push(to) }
+                    }
+                }
+            }
+            next.append_move(found.clone())
+            refs.insert(path.clone(), found)
+        }
+        open = next
+    }
+    out.missing.sort()
+    out.missing.dedup()
+    out.paths = nix_store_os.local_store.in_order(refs) catch { e => fail nix_store_os.local_store.failed("there is a cycle in the references of '${e.name}'") }
+    if out.missing.is_empty() { return out }
+    let bad: std.Set<str> = std.Set.new()
+    for p in out.missing { bad.insert(p.clone()) }
+    for p in out.paths {
+        for r in refs.lookup(p) ?? [] {
+            if !bad.contains(r) { continue }
+            bad.insert(p.clone())
+            if c.failed.contains(r) { c.failed.insert(p.clone()) }
+        }
+        if bad.contains(p) { c.known.insert(p.clone(), .None) }
+    }
+    out
+}
+
+/// Fetches store paths that `closure` has found, in its order. What does not arrive is not on offer any more
+/// from the cache that should have it, so another `closure` says what to do then.
+pub fn Caches.fetch(
+    mut c: Caches, mut store: nix_store_os.local_store.LocalStore, paths: [str],
+) needs { Outside } fails { nix_store_os.local_store.Problem } {
+    if paths.is_empty() { return }
+    c.new_dir()?
+    let from: u64 = 0
+    while from < paths.len() {
+        let end = from
+        let bytes: u64 = 0
+        while end < paths.len() && end - from < BATCH_PATHS {
+            let size = if c.offer(paths[end]) is .Some(o) { o.nar.info.nar_size } else { 0 }
+            if end > from && bytes + size > BATCH_BYTES { break }
+            bytes += size
+            end += 1
+        }
+        c.fetch_batch(mut store, paths[from..end])?
+        from = end
+    }
+}
+
+/// A store path whose NAR is downloaded.
+priv struct Parcel {
+    offer: Offer
+    path: str
+    /// The compressed NAR, and where its files belong.
+    file: str
+    real: str
+    /// Why there is no NAR, or nothing.
+    problem: str
+}
+
+priv fn Caches.fetch_batch(
+    mut c: Caches, mut store: nix_store_os.local_store.LocalStore, paths: [str],
+) needs { Outside } fails { nix_store_os.local_store.Problem } {
+    let requests: Vec<nix_fetchers.remote.Request> = []
+    let parcels: Vec<Parcel> = []
+    let comes: std.Set<str> = std.Set.new()
+    for i in 0..paths.len() {
+        let offer = c.offer(paths[i]) ?? continue
+        if c.is_disabled(offer.from) {
+            c.known.remove(paths[i])
+            continue
+        }
+        // Something that it refers to did not arrive.
+        if !store.has_all(offer.nar.info, comes) { continue }
+        comes.insert(paths[i].clone())
+        std.sys.Stdio.eprintln("copying path '${paths[i]}' from '${offer.from}'...")
+        let url = if offer.nar.url.contains("://") { offer.nar.url.clone() } else { "${offer.from}/${offer.nar.url}" }
+        let file = "${c.dir}/$i.nar"
+        requests.push(nix_fetchers.remote.Request { url: url, file: file.clone(), ..nix_fetchers.remote.Request.default() })
+        store.clear(paths[i])?
+        parcels.push(Parcel { offer: offer, path: paths[i].clone(), file: file, real: store.real(paths[i]), problem: "" })
+    }
+    let replies = nix_fetchers.remote.Remote.download_all(requests)
+    for i in 0..parcels.len() { parcels[i].problem = replies[i].error.clone() }
+    let problems = std.tasks.par_map_dynamic(parcels, 1, unpack)
+    let new: Vec<nix_store_os.sqlite_store.Registration> = []
+    let here: std.Set<str> = std.Set.new()
+    for i in 0..parcels.len() {
+        let p = parcels[i]
+        if problems[i] != "" {
+            if replies[i].missing {
+                let name = if p.offer.from.starts_with("file://") { "" } else { " '${p.offer.from}'" }
+                warn("file '${p.offer.nar.url}' does not exist in binary cache$name")
+            } else {
+                if c.settings.fallback && replies[i].error != "" {
+                    c.disable(p.offer.from, problems[i])
+                } else {
+                    std.sys.Stdio.eprintln(nix_store_os.build_job.error_text(problems[i]))
+                }
+                c.failed.insert(p.path.clone())
+            }
+            c.broken.insert("${p.path} ${p.offer.from}")
+            c.known.remove(p.path)
+        }
+        if problems[i] != "" || !store.has_all(p.offer.nar.info, here) {
+            store.clear(p.path)?
+            continue
+        }
+        here.insert(p.path.clone())
+        new.push(nix_store_os.sqlite_store.Registration { info: p.offer.nar.info.clone(), outputs: [] })
+    }
+    store.register(move new)?
+}
+
+/// Whether everything that something refers to is valid, or will be.
+priv fn nix_store_os.local_store.LocalStore.has_all(
+    s: nix_store_os.local_store.LocalStore, info: nix_store.path_info.ValidPathInfo, more: std.Set<str>,
+) -> bool {
+    for r in info.references {
+        let path = s.cfg.print_store_path(r)
+        if r != info.path && !s.is_valid(path) && !more.contains(path) { return false }
+    }
+    true
+}
+
+/// Unpacks a store path after a look at whether it is what the cache has promised. The result is what is
+/// wrong, or nothing.
+priv fn unpack(p: Parcel) -> str needs { nix_store_os.local_store.Disk } {
+    if p.problem != "" { return p.problem.clone() }
+    let info = p.offer.nar.info
+    let packed = std.sys.Fs.read(p.file) catch { e => return "reading file \"${e.path}\": ${e.kind.message()}" }
+    let _ = try { std.sys.Fs.remove(p.file)?; true } catch { std.sys.IoError { .. } => false }
+    let nar = nix_util.compression.decompress_with_limit(p.offer.nar.compression, packed, info.nar_size) catch {
+        e => return "the NAR of '${p.path}' from '${p.offer.from}' cannot be unpacked: ${e.message()}"
+    }
+    let got = nix_util.hash.hash_bytes(info.nar_hash.algo, nar)
+    if nar.len() != info.nar_size || got != info.nar_hash {
+        return "hash mismatch importing path '${p.path}';\n  specified: ${info.nar_hash.to_str(.SRI, true)}\n  got:       ${got.to_str(.SRI, true)}"
+    }
+    if info.ca is .Some(ca) {
+        let bad = wrong_contents(ca, nar)
+        if bad != "" { return "ca hash mismatch importing path '${p.path}': $bad" }
+    }
+    nix_util_os.store_files.unpack(nar, p.real) catch { e => return "${e.message} (in '${p.path}')" }
+    ""
+}
+
+/// What is wrong if a store path claims to have an address made of its contents, or nothing.
+priv fn wrong_contents(ca: nix_store.content_address.ContentAddress, nar: [u8]) -> str {
+    let got = match ca.method {
+        .Text | .Flat => {
+            let node = nix_util.nar.parse_dump(nar) catch { e => return "it is no proper NAR: ${e}" }
+            match node {
+                .Regular { contents, .. } => nix_util.hash.hash_bytes(ca.hash.algo, contents)
+                _ => return "it should be a regular file"
+            }
+        }
+        .NixArchive => nix_util.hash.hash_bytes(ca.hash.algo, nar)
+        .Git => return "git hashes are not supported"
+    }
+    if got == ca.hash { return "" }
+    "\n  specified: ${ca.hash.to_str(.Nix32, true)}\n  got:       ${got.to_str(.Nix32, true)}"
+}

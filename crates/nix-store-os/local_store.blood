@@ -1,0 +1,371 @@
+namespace nix_store_os.local_store
+
+// A store on this machine as Nix has it: files in `<root>/nix/store`, and a database in
+// `<root>/nix/var/nix/db` that says which of them are complete and what they refer to. Real Nix can use
+// the same store with `--store 'local?root=<root>'`, but not while it is open here: this takes the lock
+// that Nix needs to look at the database.
+
+/// What the functions of a store need: files, and the time for the database.
+pub bundle Disk = { std.sys.Fs, std.os.Libc, std.sys.Clock }
+
+/// Why something with a store did not work.
+@derive(Eq, Show)
+pub struct Problem { pub message: str }
+
+pub fn failed(message: str) -> Problem { Problem { message: message.clone() } }
+
+/// The version of the database, the only one that there has been since 2016.
+priv const SCHEMA: str = "10"
+
+/// Where the parts of a store are.
+@derive(Eq, Show)
+pub struct Places {
+    /// The directory in store paths, which is `/nix/store` also for a store somewhere else.
+    pub store_dir: str
+    /// Where its files are.
+    pub real_dir: str
+    pub state_dir: str
+    pub log_dir: str
+}
+
+/// The places of a store below `root`.
+pub fn places_below(root: str) -> Places {
+    Places {
+        store_dir: nix_store.store_dir_config.DEFAULT_STORE_DIR,
+        real_dir: "$root/nix/store", state_dir: "$root/nix/var/nix", log_dir: "$root/nix/var/log/nix",
+    }
+}
+
+/// Reads the address of a store: `local?root=<dir>` or only the directory. The store of the system itself
+/// is refused: nobody should trust it to a program as young as this one.
+pub fn parse_address(uri: str) -> Places fails { Problem } {
+    let r = nix_store.store_reference.parse(uri, Map.new()) catch { e => fail Problem { message: e.message() } }
+    match r.kind {
+        .Local => {}
+        .Specified { scheme, authority } => {
+            if scheme != "local" { fail Problem { message: "don't know how to open Nix store with scheme '$scheme'" } }
+            if authority != "" && !r.params.contains("root") {
+                let dir = nix_util.url.percent_decode(authority) catch { e => fail Problem { message: e.message(uri) } }
+                r.params.insert("root", dir)
+            }
+        }
+        .Auto | .Daemon => fail Problem { message: "the store '$uri' is not supported here, use 'local?root=<dir>'" }
+    }
+    let root = r.params.lookup("root") ?? ""
+    while root.ends_with("/") { root = root[0..root.len() - 1].clone() }
+    if !root.starts_with("/") {
+        fail Problem { message: "the store '$uri' has no directory of its own, use 'local?root=<dir>' with an absolute path" }
+    }
+    let p = places_below(root)
+    for (name, value) in r.params.entries() {
+        match name {
+            "root" => {}
+            "store" => p.store_dir = nix_store.store_dir_config.with_store_dir(value).store_dir
+            "real" => p.real_dir = value.clone()
+            "state" => p.state_dir = value.clone()
+            "log" => p.log_dir = value.clone()
+            _ => fail Problem { message: "unknown setting '$name' for the store '$uri'" }
+        }
+    }
+    p
+}
+
+/// An open store. Nobody else can use it before it is closed.
+pub linear struct LocalStore {
+    pub places: Places
+    pub cfg: nix_store.store_dir_config.StoreDirConfig
+    priv db: nix_store_os.sqlite_store.SqliteStore
+    priv lock: nix_store_os.path_locks.FdLock
+    /// All valid paths and their numbers in the database.
+    priv ids: std.Map<str, i64>
+    /// What somebody has asked for already: many builds have the same inputs.
+    priv infos: std.Map<str, nix_store.path_info.ValidPathInfo>
+}
+
+priv fn io_problem(doing: str, e: std.sys.IoError) -> Problem {
+    Problem { message: "$doing \"${e.path}\": ${e.kind.message()}" }
+}
+
+/// Opens a store, and makes it if there is none. If somebody else uses it, `wait` says whether to wait.
+pub fn open(places: Places, wait: bool) -> LocalStore needs { Disk } fails { Problem } {
+    let state = places.state_dir.clone()
+    for dir in [places.real_dir.clone(), "$state/db", "$state/gcroots/auto", "$state/profiles", "$state/temproots", "${places.log_dir}/drvs"] {
+        std.sys.Fs.make_dir_all(dir) catch { e => fail io_problem("creating directory", e) }
+    }
+    let lock = big_lock("$state/db/big-lock", wait)?
+    let opened: Result<(nix_store_os.sqlite_store.SqliteStore, std.Map<str, i64>), Problem> = try {
+        .Ok(open_database(state)?)
+    } catch { e => .Err(e) }
+    match move opened {
+        .Ok((db, ids)) => LocalStore {
+            cfg: nix_store.store_dir_config.with_store_dir(places.store_dir), places: places.clone(), db: move db, lock: move lock, ids: ids,
+            infos: std.Map.new(),
+        }
+        .Err(e) => {
+            nix_store_os.path_locks.FdLock.release(move lock)
+            fail e
+        }
+    }
+}
+
+priv fn big_lock(path: str, wait: bool) -> nix_store_os.path_locks.FdLock needs { Disk } fails { Problem } {
+    let fd = nix_store_os.path_locks.open_lock_file(path, true) catch { e => fail Problem { message: e.message() } }
+    match move fd {
+        .None => fail Problem { message: "opening lock file \"$path\": it does not exist" }
+        .Some(f) => {
+            let lock = nix_store_os.path_locks.acquire_fd_lock(move f, .Write, wait) catch { e => fail Problem { message: e.message() } }
+            if lock.acquired { return move lock }
+            nix_store_os.path_locks.FdLock.release(move lock)
+            fail Problem { message: "the store is used by another program (it holds a lock on \"$path\")" }
+        }
+    }
+}
+
+priv fn open_database(
+    state: str,
+) -> (nix_store_os.sqlite_store.SqliteStore, std.Map<str, i64>) needs { Disk } fails { Problem } {
+    let file = "$state/db/schema"
+    let text = ""
+    if std.sys.Fs.exists(file) catch { e => fail io_problem("getting status of", e) } {
+        let data = std.sys.Fs.read(file) catch { e => fail io_problem("reading file", e) }
+        text = std.text.from_utf8_lossy(data).trim()
+    }
+    if text != "" && text != SCHEMA { fail Problem { message: "current Nix store schema is version $text, but only $SCHEMA is supported" } }
+    let db = nix_store_os.sqlite_store.open_rw("$state/db/db.sqlite") catch { e => fail Problem { message: e.message() } }
+    let ready: Result<std.Map<str, i64>, nix_store_os.sqlite_store.SqliteStoreError> = try {
+        db.use_log()?
+        if text == "" { db.init_schema(false)? }
+        .Ok(db.valid_ids()?)
+    } catch { e => .Err(e) }
+    let why = if ready is .Err(e) { e.message() } else { "" }
+    if text == "" && why == "" { nix_util_os.store_files.write_file(file, SCHEMA, 0o644) catch { e => why = e.message.clone() } }
+    match move ready {
+        .Ok(ids) if why == "" => (move db, ids)
+        _ => {
+            db.close()
+            fail Problem { message: why }
+        }
+    }
+}
+
+pub fn LocalStore.close(move s: LocalStore) needs { Disk } {
+    match move s {
+        LocalStore { db, lock, .. } => {
+            db.close()
+            nix_store_os.path_locks.FdLock.release(move lock)
+        }
+    }
+}
+
+// ---- what is there ----
+
+/// Whether a store path is complete.
+pub fn LocalStore.is_valid(s: LocalStore, path: str) -> bool { s.ids.contains(path) }
+
+/// Where the files of a store path are.
+pub fn LocalStore.real(s: LocalStore, path: str) -> str {
+    "${s.places.real_dir}${path[s.places.store_dir.len()..path.len()]}"
+}
+
+/// What the database knows about a valid path.
+pub fn LocalStore.info(mut s: LocalStore, path: str) -> nix_store.path_info.ValidPathInfo needs { Disk } fails { Problem } {
+    if s.infos.lookup(path) is .Some(info) { return info }
+    let p = s.parse(path)?
+    let found = s.db.query_path_info(s.cfg, p) catch { e => fail Problem { message: e.message() } }
+    let info = found ?? fail Problem { message: "path '$path' is not valid" }
+    s.infos.insert(path.clone(), info.clone())
+    info
+}
+
+pub fn LocalStore.parse(s: LocalStore, path: str) -> nix_store.store_path.StorePath fails { Problem } {
+    s.cfg.parse_store_path(path) catch { e => fail Problem { message: e.message() } }
+}
+
+/// The valid paths `roots` and everything that they refer to, in no special order.
+pub fn LocalStore.closure(mut s: LocalStore, roots: [str]) -> Vec<str> needs { Disk } fails { Problem } {
+    let seen: std.Set<str> = std.Set.new()
+    let out: Vec<str> = []
+    for r in roots { if seen.insert(r.clone()) { out.push(r.clone()) } }
+    let i: u64 = 0
+    while i < out.len() {
+        for r in s.info(out[i])?.references {
+            let path = s.cfg.print_store_path(r)
+            if seen.insert(path.clone()) { out.push(path) }
+        }
+        i += 1
+    }
+    out
+}
+
+// ---- what is new ----
+
+/// Registers paths whose files are in place, all of them or none.
+pub fn LocalStore.register(mut s: LocalStore, move paths: Vec<nix_store_os.sqlite_store.Registration>) needs { Disk } fails { Problem } {
+    let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    for i in 0..paths.len() { if paths[i].info.registration_time == 0 { paths[i].info.registration_time = now } }
+    s.db.register_paths(s.cfg, paths, mut s.ids) catch { e => fail Problem { message: e.message() } }
+}
+
+/// Remembers that a path is what its derivation makes, and not only what somebody has said about it.
+pub fn LocalStore.trust(
+    mut s: LocalStore, path: str, keys: [nix_store.named_key.NamedSecretKey],
+) needs { Disk } fails { Problem } {
+    let info = s.info(path)?
+    if info.ultimate { return }
+    info.ultimate = true
+    s.sign(mut info, keys)?
+    s.db.set_ultimate(path, info.sigs) catch { e => fail Problem { message: e.message() } }
+    s.infos.insert(path.clone(), info)
+}
+
+/// Signs what is known about a path with some keys of the user.
+pub fn LocalStore.sign(
+    s: LocalStore, mut info: nix_store.path_info.ValidPathInfo, keys: [nix_store.named_key.NamedSecretKey],
+) fails { Problem } {
+    if keys.is_empty() { return }
+    let text = info.fingerprint(s.cfg) catch { e => fail Problem { message: e.message() } }
+    for key in keys {
+        let sig = key.sign_detached(std.bytes.of_str(text))
+        if !info.sigs.contains(sig) { info.sigs.push(sig) }
+    }
+    info.sigs.sort_by { a, b => a.format().cmp(b.format()) }
+}
+
+/// Reads the files with keys that somebody has named in the settings.
+pub fn read_keys(files: [str]) -> Vec<nix_store.named_key.NamedSecretKey> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<nix_store.named_key.NamedSecretKey> = []
+    for file in files {
+        let data = std.sys.Fs.read(file) catch { e => fail io_problem("opening file", e) }
+        out.push(nix_store.named_key.parse_secret_key(std.text.from_utf8_lossy(data).trim()) catch { e => fail Problem { message: e.message() } })
+    }
+    out
+}
+
+/// Removes what is left of a path that is not valid, for example because a program stopped halfway.
+pub fn LocalStore.clear(s: LocalStore, path: str) needs { Disk } fails { Problem } {
+    let real = s.real(path)
+    remove_files(real)?
+}
+
+/// Removes files that nobody may write to, if there are any.
+pub fn remove_files(path: str) needs { Disk } fails { Problem } {
+    let there = std.sys.Fs.exists(path) catch { e => fail io_problem("getting status of", e) }
+    if !there { return }
+    nix_util_os.posix_fs_canonicalise.make_writable_tree(path) catch { e => fail Problem { message: e.message() } }
+    std.sys.Fs.remove_tree(path) catch { e => fail io_problem("deleting", e) }
+}
+
+/// Writes a text to the store: a derivation, or what `toFile` made. The result is for `register`.
+pub fn LocalStore.put_text(
+    mut s: LocalStore, path: str, text: [u8], refs: Vec<str>, outputs: Vec<(str, str)>,
+) -> nix_store_os.sqlite_store.Registration needs { Disk } fails { Problem } {
+    let nar = nix_util.nar.dump_bytes(text)
+    s.put(path, nar, .Text, nix_util.hash.hash_bytes(.SHA256, text), refs, outputs)?
+}
+
+/// Writes a copy of a source to the store. A `flat` one is a file whose store path comes from its hash,
+/// and not from the one of its NAR. The result is for `register`.
+pub fn LocalStore.put_source(
+    mut s: LocalStore, path: str, nar: [u8], flat: bool,
+) -> nix_store_os.sqlite_store.Registration needs { Disk } fails { Problem } {
+    if !flat { return s.put(path, nar, .NixArchive, nix_util.hash.hash_bytes(.SHA256, nar), [], [])? }
+    let node = nix_util.nar.parse_dump(nar) catch { _ => fail Problem { message: "path '$path' has no proper NAR" } }
+    match node {
+        .Regular { contents, .. } => s.put(path, nar, .Flat, nix_util.hash.hash_bytes(.SHA256, contents), [], [])?
+        _ => fail Problem { message: "path '$path' should be a regular file" }
+    }
+}
+
+/// Writes something whose store path depends on its contents, and checks that it does.
+priv fn LocalStore.put(
+    mut s: LocalStore, path: str, nar: [u8], method: nix_store.content_address.ContentAddressMethod,
+    move hash: nix_util.hash.Hash, refs: Vec<str>, outputs: Vec<(str, str)>,
+) -> nix_store_os.sqlite_store.Registration needs { Disk } fails { Problem } {
+    let sp = s.parse(path)?
+    let references: Vec<nix_store.store_path.StorePath> = []
+    for r in refs { references.push(s.parse(r)?) }
+    let ca = nix_store.content_address.ContentAddress { method: method, hash: hash }
+    let whole: nix_store.content_address.ContentAddressWithReferences = if method is .Text {
+        .Text { hash: ca.hash.clone(), references: references.clone() }
+    } else {
+        nix_store.content_address.without_refs(ca)
+    }
+    let made = s.cfg.make_fixed_output_path_from_ca(sp.name(), whole) catch { e => fail Problem { message: e.message() } }
+    if made != sp {
+        fail Problem { message: "the contents of '$path' are not what its name says: they belong to '${s.cfg.print_store_path(made)}'" }
+    }
+    s.clear(path)?
+    nix_util_os.store_files.unpack(nar, s.real(path)) catch { e => fail Problem { message: "${e.message} (in '$path')" } }
+    nix_store_os.sqlite_store.Registration {
+        info: nix_store.path_info.ValidPathInfo {
+            path: sp, deriver: .None, nar_hash: nix_util.hash.hash_bytes(.SHA256, nar), references: references,
+            registration_time: 0, nar_size: nar.len(), ultimate: false, sigs: [], ca: .Some(ca),
+        },
+        outputs: outputs.clone(),
+    }
+}
+
+// ---- links to it ----
+
+/// Makes the link `link`, an absolute path, that leads to a store path and keeps it from being collected:
+/// `LocalFSStore::addPermRoot`.
+pub fn LocalStore.add_root(s: LocalStore, link: str, path: str) needs { Disk } fails { Problem } {
+    if link.starts_with("${s.places.store_dir}/") {
+        let why = "in the Nix store is forbidden (are you running nix-build inside the store?)"
+        fail Problem { message: "creating a garbage collector root (\"$link\") $why" }
+    }
+    let old: Option<str> = try { .Some(std.sys.Fs.read_link(link)?) } catch { std.sys.IoError { .. } => .None }
+    let is_ours = if old is .Some(to) { to.starts_with("${s.places.store_dir}/") } else { false }
+    let there = std.sys.Fs.exists(link) catch { e => fail io_problem("getting status of", e) }
+    if there && !is_ours { fail Problem { message: "cannot create symlink \"$link\"; already exists" } }
+    make_link(link, path)?
+    let name = nix_util.hash.hash_str(.SHA1, link).to_str(.Nix32, false)
+    make_link("${s.places.state_dir}/gcroots/auto/$name", link)?
+}
+
+/// Makes a link in one step, also if there is one already.
+priv fn make_link(link: str, to: str) needs { Disk } fails { Problem } {
+    let new = "$link.tmp-${std.sys.Clock.wall().ns}"
+    std.sys.Fs.symlink(to, new) catch { e => fail io_problem("creating symlink", e) }
+    std.sys.Fs.rename(new, link) catch { e => fail io_problem("renaming", e) }
+}
+
+/// Things that need each other, so that there is no order: `name` is what it began with, and `from` needs it.
+@derive(Eq, Show)
+pub struct Cycle { pub name: str, pub from: str }
+
+/// Something whose needs are looked at one after the other.
+priv struct Visit { name: str, needs: Vec<str>, at: u64 }
+
+/// The keys of `needs_of` in an order in which everything comes after what it needs. Something that is
+/// needed but not a key is left out.
+pub fn in_order(needs_of: std.Map<str, Vec<str>>) -> Vec<str> fails { Cycle } {
+    let names = needs_of.keys()
+    names.sort()
+    let out: Vec<str> = []
+    // What is in `out`, and what waits for something that it needs.
+    let done: std.Set<str> = std.Set.new()
+    let waits: std.Set<str> = std.Set.new()
+    for name in names {
+        if done.contains(name) { continue }
+        let open: Vec<Visit> = [Visit { name: name.clone(), needs: needs_of.lookup(name) ?? [], at: 0 }]
+        waits.insert(name.clone())
+        while !open.is_empty() {
+            let top = open.len() - 1
+            if open[top].at < open[top].needs.len() {
+                let next = open[top].needs[open[top].at].clone()
+                open[top].at += 1
+                if done.contains(next) || !needs_of.contains(next) { continue }
+                if !waits.insert(next.clone()) { fail Cycle { name: next, from: open[top].name.clone() } }
+                open.push(Visit { name: next.clone(), needs: needs_of.lookup(next) ?? [], at: 0 })
+            } else {
+                let me = open[top].name.clone()
+                waits.remove(me)
+                done.insert(me.clone())
+                out.push(me)
+                open.truncate(top)
+            }
+        }
+    }
+    out
+}

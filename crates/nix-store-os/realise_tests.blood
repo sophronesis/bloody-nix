@@ -1,0 +1,380 @@
+namespace nix_store_os.realise
+
+// Tests for `nix_store_os.realise`: the order, the rules and the messages, without a sandbox. The derivations are
+// those of `plan_tests.blood`: `app` needs `lib` and `tool`, `tool` needs `lib` and `compiler`, `lib` needs `compiler`.
+
+priv fn usual() -> BuildSettings {
+    let job = nix_store_os.build_job.JobSettings {
+        limits: nix_builder.linux_sandbox.Limits { total_ns: 0, silent_ns: 0 }, max_log_size: 0, show_log: false, colors: false, keep_log: false,
+        log_lines: 10, keep_failed: false, hashed_mirrors: [],
+    }
+    BuildSettings {
+        system: "x86_64-linux", extra_platforms: ["i686-linux"], system_features: ["kvm", "big-parallel"], cores: 4, max_jobs: 2, sandbox_paths: [],
+        filter_syscalls: true, shm_size: "50%", secret_key_files: [], keep_going: false, check: [], job: job, relaxed: false, ambient: std.sys.EnvMap.empty(),
+    }
+}
+
+/// An empty store in its own directory, with the derivations of `plan_tests.blood`.
+priv fn store_for(name: str) -> nix_store_os.local_store.LocalStore needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem } {
+    let dir = "/tmp/bloody_nix_realise_$name"
+    nix_store_os.local_store.remove_files(dir)?
+    let store = nix_store_os.local_store.open(nix_store_os.local_store.places_below(dir), false)?
+    let done: Result<(), nix_store_os.local_store.Problem> = try { .Ok(nix_store_os.plan.write_all(mut store)?) } catch { e => .Err(e) }
+    if done is .Err(e) {
+        store.close()
+        fail e
+    }
+    store
+}
+
+/// Removes the directory of a store. This is deferred before the store is opened, so that it runs after it is closed.
+priv fn tidy(name: str) needs { nix_store_os.local_store.Disk } {
+    let _: Result<(), nix_store_os.local_store.Problem> = try { .Ok(nix_store_os.local_store.remove_files("/tmp/bloody_nix_realise_$name")?) } catch { e => .Err(e) }
+}
+
+/// Names instead of store paths.
+priv fn short(text: str) -> str {
+    let out = text.clone()
+    for name in ["app", "lib", "tool", "compiler", "other"] {
+        out = std.text.replace(out, nix_store_os.plan.drv_of(name), "$name.drv")
+        out = std.text.replace(out, nix_store_os.substitute.path_of(name), "<$name>")
+    }
+    out
+}
+
+/// What the program has said since the last time.
+priv fn said() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let text = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    short(text)
+}
+
+/// The names of the derivations that can start, the next one first.
+priv fn ready(p: Progress) -> str {
+    let out: Vec<str> = []
+    for i in 0..p.ready.len() { out.push(short(p.ready[p.ready.len() - 1 - i])) }
+    std.text.join(out, " ")
+}
+
+test "realise: the order of builds" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        defer tidy("order")
+        let store = store_for("order")?
+        defer store.close()
+        let d = nix_store_os.plan.new_derivations()
+        let drvs: Vec<str> = [nix_store_os.plan.drv_of(n) for n in ["compiler", "lib", "tool", "app"]]
+        let p = begin(mut store, mut d, drvs)?
+        let order: Vec<str> = []
+        loop {
+            let drv = p.ready.pop() ?? break
+            order.push("${short(drv)}${if p.ready.is_empty() { "" } else { " and ${ready(p)}" }}")
+            finish_one(mut p, drv)
+        }
+        assert order == ["compiler.drv", "lib.drv", "tool.drv", "app.drv"]
+        assert p.done.len() == 4
+        // If the others are there already, then all of these can start, in the order of their names.
+        let some: Vec<str> = [nix_store_os.plan.drv_of(n) for n in ["tool", "compiler"]]
+        assert ready(begin(mut store, mut d, some)?) == "compiler.drv"
+        let same: Vec<str> = [nix_store_os.plan.derivation(mut store, n, [], [])? for n in ["c", "a", "b"]]
+        let names = begin(mut store, mut d, same)?.ready
+        assert [n[n.len() - 5..n.len() - 4].clone() for n in names] == ["c", "b", "a"]
+    }
+}
+
+test "realise: what depends on something that failed" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        defer tidy("failed")
+        let store = store_for("failed")?
+        defer store.close()
+        let d = nix_store_os.plan.new_derivations()
+        let drvs: Vec<str> = [nix_store_os.plan.drv_of(n) for n in ["compiler", "lib", "tool", "app"]]
+        let why = nix_store_os.build_job.Failure { message: "no luck", status: 100 }
+
+        // Everybody hears of it at once, or when all the others have had their turn.
+        let stops = "error: Cannot build 'app.drv'.\n       Reason: 1 dependency failed.\n       Output paths:\n         <app>\n"
+        let p = begin(mut store, mut d, drvs)?
+        let _ = p.ready.pop()?
+        finish_one(mut p, nix_store_os.plan.drv_of("compiler"))
+        let _ = p.ready.pop()?
+        fail_one(mut p, mut store, mut d, false, nix_store_os.plan.drv_of("lib"), why)?
+        assert p.status == 100
+        assert ready(p) == ""
+        let text = said()?
+        assert text.starts_with("error: no luck\n")
+        assert std.text.contains(text, stops)
+        assert std.text.contains(text, std.text.replace(stops, "app", "tool"))
+
+        let p = begin(mut store, mut d, [nix_store_os.plan.drv_of(n) for n in ["lib", "tool", "app"]])?
+        let _ = p.ready.pop()?
+        fail_one(mut p, mut store, mut d, true, nix_store_os.plan.drv_of("lib"), why)?
+        // `app` waits for both, `tool` only for one of them.
+        assert said()? == "error: no luck\n${std.text.replace(stops, "app", "tool")}${std.text.replace(stops, "1 dependency", "2 dependencies")}"
+        assert p.failed.len() == 3
+    }
+}
+
+test "realise: one number for all kinds of failures" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        defer tidy("status")
+        let store = store_for("status")?
+        defer store.close()
+        let d = nix_store_os.plan.new_derivations()
+        for (kinds, status) in [
+            ([1u8, 1], 1u8), ([100, 1], 100), ([1, 102], 102), ([100, 101], 101), ([100, 102], 102), ([101, 102], 103), ([104, 100], 108),
+        ] {
+            let p = begin(mut store, mut d, [])?
+            for k in kinds { fail_one(mut p, mut store, mut d, true, nix_store_os.plan.drv_of("other"), nix_store_os.build_job.Failure { message: "x", status: k })? }
+            assert p.status == status
+        }
+    }
+}
+
+/// Why this machine is not good for a derivation, or an empty text.
+priv fn refusal(s: BuildSettings, platform: str, builder: str, env: [(str, str)]) -> (str, u8) fails { nix_store.derivation_options.BadOption } {
+    let drv = nix_store.derivations.Derivation {
+        name: "x", outputs: [], input_drvs: [], input_srcs: [], platform: platform.clone(), builder: builder.clone(), args: [], env: env.to_vec(),
+    }
+    let options = nix_store.derivation_options.parse(drv)?
+    let done: Result<(), nix_store_os.build_job.Failure> = try { .Ok(can_build(s, "/x.drv", drv, options)?) } catch { e => .Err(e) }
+    if done is .Err(e) { (e.message.clone(), e.status) } else { ("", 0) }
+}
+
+test "realise: what this machine cannot build" {
+    let s = usual()
+    assert refusal(s, "x86_64-linux", "/bin/sh", [("requiredSystemFeatures", "kvm big-parallel")])? == ("", 0)
+    assert refusal(s, "i686-linux", "/bin/sh", [])? == ("", 0)
+    // What nix does itself works everywhere.
+    assert refusal(s, "builtin", "builtin:fetchurl", [])? == ("", 0)
+    assert refusal(s, "aarch64-linux", "/bin/sh", [])? == (
+        "Cannot build '/x.drv'.\nReason: platform mismatch\nRequired system: 'aarch64-linux'\nCurrent system: 'x86_64-linux'", 100,
+    )
+    assert refusal(s, "x86_64-linux", "/bin/sh", [("requiredSystemFeatures", "nixos-test kvm")])? == (
+        "Cannot build '/x.drv'.\nReason: missing system features\nRequired features: {kvm, nixos-test}\nAvailable features: {big-parallel, kvm}", 100,
+    )
+    assert refusal(s, "x86_64-linux", "/bin/sh", [("__noChroot", "1")])? == (
+        "derivation '/x.drv' has '__noChroot' set, but that's not allowed when 'sandbox' is 'true'", 1,
+    )
+    s.relaxed = true
+    assert refusal(s, "x86_64-linux", "/bin/sh", [("__noChroot", "1")])?.0.ends_with("but builds without a sandbox are not supported here")
+    s.max_jobs = 0
+    assert refusal(s, "aarch64-linux", "/bin/sh", [])?.0.starts_with(
+        "Cannot build '/x.drv'.\nReason: local builds are disabled (max-jobs = 0)\nHint: set 'max-jobs' to a non-zero value to enable local builds\nReason: platform mismatch",
+    )
+}
+
+test "realise: words for what every builder sees" {
+    let show: fn(Shown) -> str = { s => "${s.inside} ${s.outside} ${if s.path == "" { "-" } else { s.path.clone() }} ${s.is_optional}" }
+    assert show(read_shown("/etc/hosts", "/nix/store")) == "/etc/hosts /etc/hosts - false"
+    assert show(read_shown("/dev/kvm?", "/nix/store")) == "/dev/kvm /dev/kvm - true"
+    assert show(read_shown("/bin/sh=/nix/store/x-sh/bin/sh", "/nix/store")) == "/bin/sh /nix/store/x-sh/bin/sh /nix/store/x-sh false"
+    assert show(read_shown("/nix/store/x-sh", "/nix/store")) == "/nix/store/x-sh /nix/store/x-sh /nix/store/x-sh false"
+    assert show(read_shown("/a=/b=c?", "/nix/store")) == "/a /b=c - true"
+}
+
+/// Puts a file with some text into the store, as if somebody had built it.
+priv fn add(
+    mut store: nix_store_os.local_store.LocalStore, name: str, refs: [str],
+) -> str needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem } {
+    let path = nix_store_os.substitute.path_of(name)
+    nix_util_os.store_files.write_file(store.real(path), name, 0o444) catch { e => fail problem(e.message) }
+    let info = info_of(store, name, refs)?
+    store.register([nix_store_os.sqlite_store.Registration { info: info, outputs: [] }])?
+    path
+}
+
+priv fn info_of(
+    store: nix_store_os.local_store.LocalStore, name: str, refs: [str],
+) -> nix_store.path_info.ValidPathInfo fails { nix_store_os.local_store.Problem } {
+    let nar = nix_util.nar.dump_bytes(name)
+    nix_store.path_info.ValidPathInfo {
+        path: store.parse(nix_store_os.substitute.path_of(name))?, deriver: .None, nar_hash: nix_util.hash.hash_bytes(.SHA256, nar),
+        references: [store.parse(nix_store_os.substitute.path_of(r))? for r in refs], registration_time: 0, nar_size: nar.len(), ultimate: false, sigs: [],
+        ca: .None,
+    }
+}
+
+test "realise: what every builder sees" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        defer tidy("shown")
+        let store = store_for("shown")?
+        defer store.close()
+        let (lib, tool) = (add(mut store, "lib", [])?, add(mut store, "tool", ["lib"])?)
+        let s = usual()
+        let missing = nix_store_os.substitute.path_of("none")
+        s.sandbox_paths = ["/bin/sh=$tool/sh", "/dev/null", "/not/there?", "$missing?"]
+        // With everything that the shell needs.
+        let paths = sandbox_paths(mut store, s)?
+        std.slice.sort_by_key(mut paths) { p => p.1.clone() }
+        assert [short(to) for (_, to) in paths[0..2]] == ["/bin/sh", "/dev/null"]
+        for p in [lib.clone(), tool.clone()] { assert paths.contains((store.real(p), p.clone())) }
+        assert paths.len() == 4
+        assert [from.clone() for (from, to) in paths if to == "/bin/sh"] == ["${store.real(tool)}/sh"]
+        assert lacking(store, s) == []
+        s.sandbox_paths = ["$missing/x", "/not/there"]
+        assert lacking(store, s) == [missing.clone()]
+        let bad: Result<Vec<(str, str)>, nix_store_os.local_store.Problem> = try { .Ok(sandbox_paths(mut store, s)?) } catch { e => .Err(e) }
+        assert (if bad is .Err(e) { e.message.clone() } else { "" }).ends_with("error: getting attributes of path \"$missing/x\": No such file or directory")
+    }
+}
+
+/// What is wrong with an output `app` that refers to `lib` and to itself, if `lib` refers to `compiler`.
+priv fn verdict(
+    mut store: nix_store_os.local_store.LocalStore, checks: nix_store.derivation_options.Checks,
+) -> str needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem } {
+    let product = nix_store_os.build_job.Product { output: "out", is_old: false, info: info_of(store, "app", ["app", "lib"])?, elsewhere: "" }
+    let made = nix_store_os.build_job.Made { drv_path: nix_store_os.plan.drv_of("app"), products: [product.clone()], failure: .None }
+    let outputs = [("out", nix_store_os.substitute.path_of("app")), ("dev", nix_store_os.substitute.path_of("other"))]
+    let done: Result<(), nix_store_os.build_job.Failure> = try { .Ok(check_output(mut store, made, product, checks, outputs)?) } catch { e => .Err(e) }
+    if done is .Err(e) { short(e.message) } else { "" }
+}
+
+priv fn rule(name: str, words: [str], ignore_self: bool) -> nix_store.derivation_options.Checks {
+    let c = nix_store.derivation_options.Checks.default()
+    c.ignore_self = ignore_self
+    match name {
+        "allowed_references" => c.allowed_references = .Some(words.to_vec())
+        "disallowed_references" => c.disallowed_references = words.to_vec()
+        "allowed_requisites" => c.allowed_requisites = .Some(words.to_vec())
+        _ => c.disallowed_requisites = words.to_vec()
+    }
+    c
+}
+
+priv fn limits(size: Option<u64>, closure_size: Option<u64>) -> nix_store.derivation_options.Checks {
+    nix_store.derivation_options.Checks { max_size: size, max_closure_size: closure_size, ..nix_store.derivation_options.Checks.default() }
+}
+
+test "realise: rules for outputs" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        defer tidy("rules")
+        let store = store_for("rules")?
+        defer store.close()
+        let (compiler, lib) = (add(mut store, "compiler", [])?, add(mut store, "lib", ["compiler"])?)
+        assert verdict(mut store, nix_store.derivation_options.Checks.default())? == ""
+        let not_allowed = "output '<app>' is not allowed to refer to the following paths:"
+
+        assert verdict(mut store, rule("allowed_references", [lib.clone(), "out"], false))? == ""
+        assert verdict(mut store, rule("allowed_references", ["out"], false))? == "$not_allowed\n  <lib>"
+        assert verdict(mut store, rule("allowed_references", [], false))?.len() == not_allowed.len() + 2 * "\n  <app>".len()
+        assert verdict(mut store, rule("disallowed_references", ["dev", compiler.clone()], false))? == ""
+        assert verdict(mut store, rule("disallowed_references", [nix_builder.environment.placeholder("out")], false))? == "$not_allowed\n  <app>"
+
+        assert verdict(mut store, rule("allowed_requisites", [lib.clone(), "out"], false))? == "$not_allowed\n  <compiler>"
+        assert verdict(mut store, rule("allowed_requisites", [lib.clone(), compiler.clone()], false))? == "$not_allowed\n  <app>"
+        assert verdict(mut store, rule("allowed_requisites", [lib.clone(), compiler.clone()], true))? == ""
+        assert verdict(mut store, rule("disallowed_requisites", [compiler.clone()], false))? == "$not_allowed\n  <compiler>"
+
+        // An archive with three letters has 120 bytes, and the others are not bigger than 128.
+        assert verdict(mut store, limits(.Some(120), .None))? == ""
+        assert verdict(mut store, limits(.Some(119), .None))? == "path '<app>' is too large at 120 bytes; limit is 119 bytes"
+        assert verdict(mut store, limits(.None, .Some(368)))? == ""
+        assert verdict(mut store, limits(.None, .Some(359)))? == "closure of path '<app>' is too large at 360 bytes; limit is 359 bytes"
+
+        assert verdict(mut store, rule("allowed_references", ["lib"], false))? == "derivation 'app.drv' output check for 'out' contains output name 'lib', but this is not a valid output of this derivation. (Valid outputs are [out, dev].)"
+    }
+}
+
+test "realise: a build gets into the database" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        defer tidy("accept")
+        let store = store_for("accept")?
+        defer store.close()
+        let lib = add(mut store, "lib", [])?
+        let d = nix_store_os.plan.new_derivations()
+        let drv = d.get(store, nix_store_os.plan.drv_of("app"))?
+        let (path, info) = (nix_store_os.substitute.path_of("app"), info_of(store, "app", ["lib"])?)
+        let product = nix_store_os.build_job.Product { output: "out", is_old: false, info: info, elsewhere: "" }
+        let made = nix_store_os.build_job.Made { drv_path: nix_store_os.plan.drv_of("app"), products: [product.clone()], failure: .None }
+        // Not one that failed.
+        made.failure = .Some(nix_store_os.build_job.failed("no luck"))
+        let refused: Result<(), nix_store_os.build_job.Failure> = try { .Ok(accept(mut store, [], drv, made)?) } catch { e => .Err(e) }
+        assert (if refused is .Err(e) { e.message.clone() } else { "" }) == "no luck"
+        assert !store.is_valid(path)
+        // Only what was not promised, under another name.
+        let elsewhere = "/tmp/bloody_nix_realise_accept/elsewhere"
+        std.sys.Fs.write(elsewhere, std.bytes.of_str("other"))?
+        made.products.push(nix_store_os.build_job.Product { output: "out", is_old: false, info: info_of(store, "other", [])?, elsewhere: elsewhere.clone() })
+        let _ = try { accept(mut store, [], drv, made)?; true } catch { e => e.message == "no luck" }
+        assert !store.is_valid(path)
+        assert store.is_valid(nix_store_os.substitute.path_of("other"))
+        assert std.sys.Fs.read_text(store.real(nix_store_os.substitute.path_of("other")))? == "other"
+
+        made = nix_store_os.build_job.Made { drv_path: nix_store_os.plan.drv_of("app"), products: [product], failure: .None }
+        accept(mut store, [], drv, made)?
+        assert store.closure([path.clone()])?.len() == 2
+        assert store.info(path)?.registration_time > 0
+        // Somebody else has made `lib`. Once it has been built here, too, nobody has to trust them.
+        assert !store.info(lib)?.ultimate
+        let same = nix_store_os.build_job.Product { output: "out", is_old: true, info: info_of(store, "lib", [])?, elsewhere: "" }
+        accept(mut store, [], drv, nix_store_os.build_job.Made { drv_path: nix_store_os.plan.drv_of("app"), products: [same], failure: .None })?
+        assert store.info(lib)?.ultimate
+    }
+}
+
+test "realise: what a job needs to know" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemEnv, std.sys.SystemProcess } {
+        defer tidy("prepare")
+        let store = store_for("prepare")?
+        defer store.close()
+        let d = nix_store_os.plan.new_derivations()
+        let site = Site { settings: usual(), tools: nix_builder.linux_sandbox.find_tools(false)?, paths: [("/dev/null", "/bin/sh")], keys: [] }
+        let refused = why_not(mut store, mut d, site, "tool")
+        assert refused.starts_with("dependency '") && refused.ends_with("' of 'tool.drv' does not exist")
+        let _ = add(mut store, "compiler", [])?
+        let _ = add(mut store, "lib", ["compiler"])?
+        let job = prepare(mut store, mut d, site, nix_store_os.plan.drv_of("tool"))?
+        assert job.missing == ["out"]
+        let inputs = [short(p) for p in job.inputs]
+        inputs.sort()
+        assert inputs == ["<compiler>", "<lib>"]
+        assert [to.clone() for (_, to) in job.request.paths if !to.starts_with("/nix")] == ["/bin/sh"]
+        assert !job.request.network
+        // Only what is there can be compared.
+        site.settings.check = [nix_store_os.plan.drv_of("tool"), nix_store_os.plan.drv_of("lib")]
+        assert why_not(mut store, mut d, site, "tool").starts_with("some outputs of 'tool.drv' are not valid, so checking is not possible\nHint: ")
+        assert prepare(mut store, mut d, site, nix_store_os.plan.drv_of("lib"))?.check.len() == 1
+    }
+}
+
+/// What a thread makes of jobs when nobody wants the results any more.
+priv fn answers(site: Site, wanted: Vec<nix_store_os.build_job.Job>) -> Vec<str> needs { nix_store_os.build_job.Workshop } {
+    let jobs: std.sync.Channel<nix_store_os.build_job.Job> = std.sync.Channel.unbounded()
+    let results: std.sync.Channel<nix_store_os.build_job.Made> = std.sync.Channel.unbounded()
+    let stop = std.sync.Atomic.new(true)
+    for j in wanted { let _ = jobs.send(j.clone()) }
+    std.sync.Channel.close(jobs)
+    work_on(site, jobs, results, stop)
+    std.sync.Channel.close(results)
+    let out: Vec<str> = []
+    loop {
+        let made = results.recv() catch { std.sync.ChannelClosed { .. } => break }
+        out.push(short(if made.failure is .Some(e) { e.message.clone() } else { "" }))
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+    let _ = std.sync.Atomic.into_inner(move stop)
+    out
+}
+
+test "realise: a job that nobody wants any more gets an answer" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.SystemEnv, std.sys.SystemProcess, nix_fetchers.remote.Remote.None } {
+        defer tidy("stop")
+        let store = store_for("stop")?
+        defer store.close()
+        let d = nix_store_os.plan.new_derivations()
+        let site = Site { settings: usual(), tools: nix_builder.linux_sandbox.find_tools(false)?, paths: [], keys: [] }
+        let job = prepare(mut store, mut d, site, nix_store_os.plan.drv_of("compiler"))?
+        let text = "the build of 'compiler.drv' was given up"
+        assert answers(site, [job.clone(), job]) == [text.clone(), text]
+        // None of them has even started.
+        assert said()? == ""
+    }
+}
+
+/// Why there is no job for a derivation, or an empty text.
+priv fn why_not(
+    mut store: nix_store_os.local_store.LocalStore, mut d: nix_store_os.plan.Derivations, site: Site, name: str,
+) -> str needs { nix_store_os.local_store.Disk } {
+    let made: Result<nix_store_os.build_job.Job, nix_store_os.build_job.Failure> = try { .Ok(prepare(mut store, mut d, site, nix_store_os.plan.drv_of(name))?) } catch { e => .Err(e) }
+    if made is .Err(e) { short(e.message) } else { "" }
+}

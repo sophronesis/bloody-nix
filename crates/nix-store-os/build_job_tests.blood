@@ -1,0 +1,170 @@
+namespace nix_store_os.build_job
+
+// Tests for `nix_store_os.build_job`: messages and outputs, without a builder.
+
+test "build_job: messages" {
+    assert laid_out("error: ", "a\nb\n\nc") == "error: a\n       b\n\n       c"
+    assert laid_out("", "a\n  b") == "a\n  b"
+    assert laid_out("error: ", "\nx") == "error:\n       x"
+    assert error_text("a") == "error: a"
+    let outputs = [("out", "/nix/store/b"), ("dev", "/nix/store/a")]
+    assert cannot_build("/nix/store/x.drv", "it is late", outputs) == "Cannot build '/nix/store/x.drv'.\nReason: it is late.\nOutput paths:\n  /nix/store/a\n  /nix/store/b"
+}
+
+// ---- outputs ----
+
+priv fn tools() -> nix_builder.linux_sandbox.Tools needs { nix_builder.linux_sandbox.Host, std.sys.Env } fails { nix_builder.linux_sandbox.SandboxProblem } {
+    nix_builder.linux_sandbox.find_tools(false)?
+}
+
+/// A job in an empty directory, with the output `out` and the inputs `lib` and `tool`. No builder has run.
+priv fn job(dir: str, output: nix_store.derivations.DerivationOutput) -> Job needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem, std.sys.IoError } {
+    nix_store_os.local_store.remove_files(dir)?
+    let places = nix_store_os.local_store.places_below("$dir/root")
+    std.sys.Fs.make_dir_all(places.real_dir)?
+    std.sys.Fs.make_dir_all("$dir/build/root/nix/store")?
+    let out = nix_store_os.substitute.path_of("out")
+    let drv = nix_store.derivations.Derivation {
+        name: "out", outputs: [nix_store.derivations.NamedOutput { name: "out", output: output.clone() }], input_drvs: [], input_srcs: [],
+        platform: "x86_64-linux", builder: "/bin/sh", args: [], env: [],
+    }
+    let start = nix_builder.environment.Start { program: "/bin/sh", argv: [], env: [], files: [] }
+    let request = nix_builder.linux_sandbox.Request {
+        dir: "$dir/build", start: start, store_dir: "/nix/store", paths: [], platform: "x86_64-linux", network: false, kvm: false, shm_size: "50%",
+    }
+    Job {
+        drv_path: "${nix_store_os.substitute.path_of("out")}.drv", drv: drv, options: nix_store.derivation_options.Options.default(), places: places,
+        outputs: [("out", out)], missing: ["out"], check: [], inputs: [nix_store_os.substitute.path_of("lib"), nix_store_os.substitute.path_of("tool")],
+        request: request,
+    }
+}
+
+priv fn settings(keep_failed: bool) -> JobSettings {
+    JobSettings {
+        limits: nix_builder.linux_sandbox.Limits { total_ns: 0, silent_ns: 0 }, max_log_size: 0, show_log: false, colors: false, keep_log: false,
+        log_lines: 10, keep_failed: keep_failed, hashed_mirrors: [],
+    }
+}
+
+/// Where a builder would write its output, and what has come of it: the result, and what is wrong.
+priv fn taken(job: Job, keep_failed: bool) -> (Made, Failure) needs { Workshop, std.sys.Env } fails { nix_builder.linux_sandbox.SandboxProblem } {
+    let made = Made { drv_path: job.drv_path.clone(), products: [], failure: .None }
+    let t = tools()?
+    let done: Result<(), Failure> = try {
+        .Ok(take_output(job, settings(keep_failed), look_at(job, t, "out", job.outputs[0].1)?, mut made)?)
+    } catch { e => .Err(e) }
+    let failure = if done is .Err(e) { e.clone() } else { Failure { message: "", status: 0 } }
+    (made, failure)
+}
+
+test "build_job: an output gets to its place" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, nix_fetchers.remote.Remote.None } {
+        let dir = "/tmp/bloody_nix_build_job_place"
+        let job = job(dir, .Deferred)?
+        let (out, lib) = (nix_store_os.substitute.path_of("out"), nix_store_os.substitute.path_of("lib"))
+        let here = "$dir/build/root$out"
+        std.sys.Fs.create_dir(here)?
+        std.sys.Fs.write("$here/file", std.bytes.of_str("$out/bin needs $lib/lib"))?
+        // Nobody may write to it, and somebody else can't read it.
+        nix_util_os.store_files.set_mode("$here/file", 0o700)?
+        let (made, failure) = taken(job, false)?
+        assert failure.message == ""
+        assert made.products.len() == 1
+        let p = made.products[0].clone()
+        assert (p.output, p.is_old, p.elsewhere) == ("out", false, "")
+        let names = [r.base_name.clone() for r in p.info.references]
+        names.sort()
+        let wanted = [lib["/nix/store/".len()..lib.len()].clone(), out["/nix/store/".len()..out.len()].clone()]
+        wanted.sort()
+        assert names == wanted
+        assert !std.sys.Fs.exists(here)?
+        let real = "$dir/root$out"
+        assert (std.sys.Fs.lstat("$real/file")?.mode & 0o7777) == 0o555
+        assert (std.sys.Fs.lstat(real)?.mode & 0o7777) == 0o555
+        let nar = nix_util_os.store_files.pack(real)?
+        assert p.info.nar_size == nar.len()
+        assert p.info.nar_hash == nix_util.hash.hash_bytes(.SHA256, nar.view_of())
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "build_job: outputs that nobody wants in a store" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, nix_fetchers.remote.Remote.None } {
+        let dir = "/tmp/bloody_nix_build_job_bad"
+        let job = job(dir, .Deferred)?
+        let here = "$dir/build/root${job.outputs[0].1}"
+        assert taken(job, false)?.1.message == "builder for '${job.drv_path}' failed to produce output path for output 'out' at \"$here\""
+        std.sys.Fs.write(here, std.bytes.of_str("x"))?
+        nix_util_os.store_files.set_mode(here, 0o666)?
+        assert taken(job, false)?.1.message == "suspicious ownership or permission on \"$here\" for output 'out'; rejecting this build output"
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "build_job: a second build has to give the same" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, nix_fetchers.remote.Remote.None } {
+        let dir = "/tmp/bloody_nix_build_job_check"
+        let job = job(dir, .Deferred)?
+        let (here, real) = ("$dir/build/root${job.outputs[0].1}", "$dir/root${job.outputs[0].1}")
+        job.check = [("out", nix_util.hash.hash_bytes(.SHA256, nix_util.nar.dump_bytes("same")))]
+        std.sys.Fs.write(real, std.bytes.of_str("same"))?
+        std.sys.Fs.write(here, std.bytes.of_str("same"))?
+        let (made, failure) = taken(job, true)?
+        assert (failure.status, made.products.len(), made.products[0].is_old) == (0, 1, true)
+        std.sys.Fs.remove(here)?
+        std.sys.Fs.write(here, std.bytes.of_str("other"))?
+        let (made, failure) = taken(job, false)?
+        assert (failure.status, made.products.len()) == (104, 0)
+        assert failure.message == "derivation '${job.drv_path}' may not be deterministic: output \"$real\" differs"
+        // Then somebody can compare them.
+        let (_, failure) = taken(job, true)?
+        assert failure.message == "derivation '${job.drv_path}' may not be deterministic: output \"$real\" differs from \"$real.check\""
+        assert std.sys.Fs.read_text("$real.check")? == "other"
+        assert std.sys.Fs.read_text(real)? == "same"
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "build_job: what a derivation promises" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Stdio.Capture, nix_fetchers.remote.Remote.None } {
+        let dir = "/tmp/bloody_nix_build_job_promise"
+        let (good, other) = (nix_util.hash.hash_str(.SHA256, "good"), nix_util.hash.hash_str(.SHA256, "other"))
+        let job = job(dir, .CAFixed { ca: nix_store.content_address.ContentAddress { method: .Flat, hash: good.clone() } })?
+        let here = "$dir/build/root${job.outputs[0].1}"
+        std.sys.Fs.write(here, std.bytes.of_str("good"))?
+        let (made, failure) = taken(job, false)?
+        assert (failure.message, made.products.len()) == ("", 1)
+        assert made.products[0].info.ca is .Some(_)
+
+        // Another file is kept, but under the name that belongs to it.
+        std.sys.Fs.write(here, std.bytes.of_str("other"))?
+        let (made, failure) = taken(job, false)?
+        assert failure.status == 102
+        assert failure.message == "hash mismatch in fixed-output derivation '${job.drv_path}':\n  specified: ${good.to_str(.SRI, true)}\n     got:    ${other.to_str(.SRI, true)}"
+        assert made.products.len() == 1
+        assert std.sys.Fs.read_text(made.products[0].elsewhere)? == "other"
+        let cfg = nix_store.store_dir_config.default_config()
+        let ca = nix_store.content_address.ContentAddress { method: .Flat, hash: other }
+        let wanted = cfg.make_fixed_output_path_from_ca("out", nix_store.content_address.without_refs(ca)) catch { _ => fail nix_store_os.local_store.Problem { message: "no path" } }
+        assert made.products[0].info.path == wanted
+
+        std.sys.Fs.create_dir(here)?
+        assert taken(job, false)?.1.message.starts_with("output path \"$here\" should be a non-executable regular file")
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "build_job: how a builder failed" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let dir = "/tmp/bloody_nix_build_job_failed"
+        let job = job(dir, .Deferred)?
+        let (path, drv) = (job.outputs[0].1.clone(), job.drv_path.clone())
+        let log = nix_store_os.build_log.new_log(-1, nix_store_os.build_log.Wishes.default())
+        let text = "Cannot build '$drv'.\nReason: builder failed with exit code 3.\nOutput paths:\n  $path"
+        assert builder_failed(job, .Code { code: 3 }, log, true) == Failure { message: text, status: 100 }
+        for (number, name) in [(9u8, "signal 9 (Killed)"), (11, "signal 11 (Segmentation fault)"), (64, "signal 64")] {
+            assert std.text.contains(builder_failed(job, .Signal { number: number }, log, true).message, "Reason: builder failed due to $name.\n")
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}

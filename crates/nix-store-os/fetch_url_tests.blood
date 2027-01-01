@@ -1,0 +1,130 @@
+namespace nix_store_os.fetch_url
+
+// Tests for `nix_store_os.fetch_url`. They use the servers of `substitute_tests.blood`.
+
+/// A download of a flat file with a text. A builder sees the directory of the server `a` as `/data`.
+priv fn order(dir: str, env: [(str, str)], text: str) -> Order {
+    let hash = nix_util.hash.hash_str(.SHA256, text)
+    let ca = nix_store.content_address.ContentAddress { method: .Flat, hash: hash.clone() }
+    let drv = nix_store.derivations.Derivation {
+        name: "x", outputs: [nix_store.derivations.NamedOutput { name: "out", output: .CAFixed { ca: ca } }], input_drvs: [], input_srcs: [],
+        platform: "builtin", builder: "builtin:fetchurl", args: [], env: env.to_vec(),
+    }
+    Order { drv: drv, hash: .Some(hash), mirrors: [], path: "/nix/store/x", to: "$dir/out", file: "$dir/file", paths: [("$dir/a", "/data")] }
+}
+
+/// What is in the output, which is gone afterwards.
+priv fn output(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.lstat("$dir/out")?.mode & 0o777
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/out")?)
+    std.sys.Fs.remove("$dir/out")?
+    if (mode & 0o111) == 0 { text } else { "$text, which can be run" }
+}
+
+test "fetchurl: a file, and one that can be run" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let dir = nix_store_os.substitute.new_servers("fetch_file")?
+        std.sys.Fs.write("$dir/a/x", std.bytes.of_str("text"))?
+        provide { nix_store_os.substitute.Servers(dir) } {
+            assert fetch(order(dir, [("url", "http://a/x")], "text")) { true } == ""
+            assert output(dir)? == "text"
+            assert fetch(order(dir, [("executable", "1"), ("url", "http://a/x")], "text")) { true } == ""
+            assert output(dir)? == "text, which can be run"
+            // The hash is looked at later, with that of all other builds.
+            assert fetch(order(dir, [("url", "http://a/x")], "other text")) { true } == ""
+            assert output(dir)? == "text"
+            assert !std.sys.Fs.exists("$dir/file")?
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "fetchurl: mirrors that have files by their hash" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let dir = nix_store_os.substitute.new_servers("fetch_mirror")?
+        let o = order(dir, [("url", "http://a/x")], "text")
+        std.sys.Fs.write("$dir/a/x", std.bytes.of_str("from the url"))?
+        std.sys.Fs.make_dir_all("$dir/b/mirror/sha256")?
+        std.sys.Fs.write("$dir/b/mirror/sha256/${nix_util.hash.hash_str(.SHA256, "text").to_str(.Base16, false)}", std.bytes.of_str("from the mirror"))?
+        provide { nix_store_os.substitute.Servers(dir) } {
+            o.mirrors = ["http://a/none", "http://b/mirror/"]
+            assert fetch(o) { true } == ""
+            assert output(dir)? == "from the mirror"
+            o.mirrors = ["http://a/none/", "http://b/none"]
+            assert fetch(o) { true } == ""
+            assert output(dir)? == "from the url"
+            // What is not a flat file can only be found by its address.
+            o.mirrors = ["http://b/mirror"]
+            o.hash = .None
+            assert fetch(o) { true } == ""
+            assert output(dir)? == "from the url"
+            // Whoever wants to stop doesn't wait for the next one.
+            o.hash = .Some(nix_util.hash.hash_str(.SHA256, "text"))
+            assert fetch(o) { false } == ""
+            assert !std.sys.Fs.exists("$dir/out")?
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+/// `xz` of an archive with one file that holds `contents of x`.
+priv const PACKED: str = "/Td6WFoAAAFpIt42BMBKgAEhARYAAAAAAAAAANTIvWPgAH8AQl0ABoA2H++mzr92uhp6TyvqpFMk7aEjBHH/W7+XabrzKb4kSaRwXY8wC0coEzO9F7OzPK44gzE/NQ2MCKHqIuUBAFYzAAAA5is/pgABYoABAAAAe60zjz4wDYsCAAAAAAFZWg=="
+
+test "fetchurl: archives" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let dir = nix_store_os.substitute.new_servers("fetch_archive")?
+        std.sys.Fs.write("$dir/a/x.nar", nix_util.nar.dump_bytes("contents of x"))?
+        std.sys.Fs.write("$dir/a/x.nar.xz", nix_util.base64.decode(PACKED)?)?
+        std.sys.Fs.write("$dir/a/cut.nar", nix_util.nar.dump_bytes("contents of x")[0..100].to_vec())?
+        provide { nix_store_os.substitute.Servers(dir) } {
+            for name in ["x.nar", "x.nar.xz"] {
+                assert fetch(order(dir, [("unpack", "1"), ("url", "http://a/$name")], "")) { true } == ""
+                assert output(dir)? == "contents of x"
+            }
+            // Without the variable it stays what it is.
+            assert fetch(order(dir, [("unpack", ""), ("url", "http://a/x.nar")], "")) { true } == ""
+            assert output(dir)?.contains("nix-archive-1")
+            assert fetch(order(dir, [("unpack", "1"), ("url", "http://a/cut.nar")], "")) { true } == "bad archive: it ends too early"
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "fetchurl: what does not work" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let dir = nix_store_os.substitute.new_servers("fetch_errors")?
+        std.sys.Fs.write("$dir/a/broken", std.bytes.of_str("error HTTP error 500"))?
+        provide { nix_store_os.substitute.Servers(dir) } {
+            let missing = "unable to download 'http://a/none': HTTP error 404"
+            assert fetch(order(dir, [("url", "http://a/none")], "")) { true } == "\n… writing file \"/nix/store/x\"\n\nerror: $missing"
+            assert fetch(order(dir, [("unpack", "1"), ("url", "http://a/none")], "")) { true } == missing
+            assert fetch(order(dir, [("unpack", "1"), ("url", "http://a/broken")], "")) { true } == "unable to download 'http://a/broken': HTTP error 500"
+            assert fetch(order(dir, [("unpack", "1"), ("url", "none")], "")) { true } == "URL 'none' doesn't have a scheme"
+            assert fetch(order(dir, [], "")) { true } == "'builtin:fetchurl' needs the variable 'url'"
+            let o = order(dir, [("url", "http://a/x")], "")
+            o.drv.outputs[0].output = .Deferred
+            assert fetch(o) { true } == "'builtin:fetchurl' must be a fixed-output or impure derivation"
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "fetchurl: files of this machine, but only what a builder can see" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let dir = nix_store_os.substitute.new_servers("fetch_local")?
+        std.sys.Fs.write("$dir/a/a file", std.bytes.of_str("text"))?
+        std.sys.Fs.write("$dir/secret", std.bytes.of_str("secret"))?
+        provide { nix_store_os.substitute.Servers(dir) } {
+            for url in ["file:///data/a%20file", "FILE:///data/a%20file", "file://localhost/data/a%20file", "file:/data/a%20file"] {
+                let o = order(dir, [("unpack", "1"), ("url", url.clone())], "")
+                assert fetch(o) { true } != "" // It is no archive, but it was found.
+                assert !fetch(o) { true }.contains("unable to download")
+            }
+            for url in ["file://$dir/secret", "file:///data/../secret", "file:///data/%2e%2e/secret", "file:///database", "file:///etc/passwd", "file://other/data/a%20file"] {
+                let why = fetch(order(dir, [("unpack", "1"), ("url", url.clone())], "")) { true }
+                assert why.starts_with("unable to download '$url': Could not read a file:// file (37)")
+            }
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}

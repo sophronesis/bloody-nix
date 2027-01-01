@@ -1,0 +1,82 @@
+namespace nix_store_os.build_log
+
+// Tests for `nix_store_os.build_log`.
+
+/// Runs `parts` through a log. The result is what the user sees, the last lines, what is in the file, and whether
+/// there may be more after each part.
+priv fn logged(show: bool, colors: bool, keep: u64, max: u64, parts: [str]) -> (str, Vec<str>, str, Vec<bool>)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { std.os.Errno, std.sys.IoError, std.Malformed }
+{
+    let tmp = std.r#test.TempDir.with_prefix("bnix-build-log-")?
+    defer tmp.close_quiet()
+    let file = tmp.join("log")?
+    let fd = std.os.open(file, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 0o644)?
+    defer std.sys.close_quiet(move fd)
+    let log = new_log(fd.borrow().raw_fd(), Wishes { show: show, colors: colors, keep: keep, max: max })
+    std.sys.Stdio.Capture.clear_stderr()
+    let more: Vec<bool> = [log.take(std.bytes.of_str(p)) for p in parts]
+    log.finish()
+    (std.sys.Stdio.Capture.stderr_text()?, log.last_lines(), std.sys.Fs.read_text(file)?, more)
+}
+
+test "build_log: lines of a builder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Stdio.Capture } {
+        // They can come in any pieces, and the last one does not have to end.
+        let (seen, tail, file, _) = logged(true, false, 0, 0, ["on", "e\ntw", "o\n\nthr", "ee"])?
+        assert seen == "one\ntwo\n\nthree\n"
+        assert tail == []
+        assert file == "one\ntwo\n\nthree"
+        // The user sees the end of a progress bar, the file has everything.
+        let (seen, _, file, _) = logged(true, false, 0, 0, ["10 %\r", "20 %\r100 %\r\nabcdef\rxy\nx\r", "\n"])?
+        assert seen == "100 %\nxy\nx\n"
+        assert file == "10 %\r20 %\r100 %\r\nabcdef\rxy\nx\r\n"
+        let (seen, _, _, _) = logged(true, false, 0, 0, ["\u{1b}[31mred\u{1b}[0m \u{1b}[2Kline\ta\n"])?
+        assert seen == "red line        a\n"
+        let (seen, _, _, _) = logged(true, true, 0, 0, ["\u{1b}[31mred\u{1b}[0m \u{1b}[2Kline\n"])?
+        assert seen == "\u{1b}[31mred\u{1b}[0m line\n"
+    }
+}
+
+test "build_log: the last lines for the message" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Stdio.Capture } {
+        let text = std.text.join(["$i\n" for i in 0..100], "")
+        let (seen, tail, _, _) = logged(false, false, 3, 0, [text])?
+        assert seen == ""
+        assert tail == ["97", "98", "99"]
+        assert logged(false, false, 3, 0, ["a\nb"])?.1 == ["a", "b"]
+        assert logged(false, false, 0, 0, ["a\nb"])?.1 == []
+    }
+}
+
+test "build_log: a builder that says too much" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Stdio.Capture } {
+        assert logged(false, false, 1, 4, ["12", "34", "", "5"])?.3 == [true, true, true, false]
+        assert logged(false, false, 1, 0, ["12", "345678"])?.3 == [true, true]
+    }
+}
+
+test "build_log: notes for nix" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Stdio.Capture } {
+        let quiet = [
+            r#"@nix {"action":"setPhase","phase":"buildPhase"}"#, r#"@nix {"action":"msg","level":4,"msg":"for people who look for bugs"}"#,
+            r#"@nix {"action":"start","id":1,"type":0,"text":"x"}"#, r#"@nix {"action":"stop","id":1}"#, r#"@nix {"action":"something new"}"#,
+        ]
+        for line in quiet {
+            let (seen, tail, file, _) = logged(true, false, 5, 0, ["$line\n"])?
+            assert (seen, tail.len()) == ("", 0)
+            assert file == "$line\n"
+        }
+        // What is for the user is also shown if they do not want to see the builders.
+        for show in [true, false] {
+            assert logged(show, false, 5, 0, [r#"@nix {"action":"msg","level":3,"msg":"hello"}"#])?.0 == "hello\n"
+        }
+        // One that nobody understands is a line like any other.
+        for line in ["@nix {", "@nix 1", r#"@nix {"action":1}"#, r#"@nix {"action":"msg","level":0}"#] {
+            let (seen, tail, _, _) = logged(false, false, 5, 0, [line.clone()])?
+            assert seen.starts_with("bad JSON log message from the derivation builder: ")
+            assert tail == [line.clone()]
+        }
+        assert logged(true, false, 0, 0, ["@nixos\n"])?.0 == "@nixos\n"
+    }
+}

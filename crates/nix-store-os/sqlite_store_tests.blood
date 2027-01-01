@@ -84,3 +84,89 @@ test "sqlite_store executes Nix schema.sql, handles refs/self-refs, and persists
         verify_self_ref_delete(db_path, cfg, app)?
     }
 }
+
+test "sqlite_store registers paths that refer to each other, all of them or none" {
+    provide { std.sys.SystemFs } {
+        let cfg = nix_store.store_dir_config.default_config()
+        let lib = nix_store.store_path.parse("11111111111111111111111111111111-lib")?
+        let app = nix_store.store_path.parse("22222222222222222222222222222222-app")?
+        let drv = nix_store.store_path.parse("33333333333333333333333333333333-app.drv")?
+        let s = open_memory_rw()?
+        defer s.close()
+        s.init_schema(true)?
+        let ids = s.valid_ids()?
+        assert ids.is_empty()
+
+        // The first one refers to the second one, and to itself.
+        let paths: Vec<Registration> = [
+            Registration { info: make_info(app, [app.clone(), lib.clone()]), outputs: [] }
+            Registration { info: make_info(lib, []), outputs: [] }
+            Registration { info: make_info(drv, []), outputs: [("dev", cfg.print_store_path(lib)), ("out", cfg.print_store_path(app))] }
+        ]
+        s.register_paths(cfg, paths, mut ids)?
+        assert ids.len() == 3
+        assert ids == s.valid_ids()?
+        assert (s.query_path_info(cfg, app)? ?? make_info(lib, [])) == make_info(app, [lib.clone(), app.clone()])
+        assert s.query_drv_outputs(cfg, drv)?.get_cloned("dev") == .Some(cfg.print_store_path(lib))
+
+        // Something is missing here, so the other new one is not there either.
+        let new = nix_store.store_path.parse("44444444444444444444444444444444-new")?
+        let bad = nix_store.store_path.parse("55555555555555555555555555555555-bad")?
+        let none = nix_store.store_path.parse("66666666666666666666666666666666-none")?
+        let refused: Result<(), SqliteStoreError> = try {
+            .Ok(s.register_paths(cfg, [Registration { info: make_info(new, [lib.clone()]), outputs: [] }, Registration { info: make_info(bad, [none.clone()]), outputs: [] }], mut ids)?)
+        } catch { e => .Err(e) }
+        assert refused is .Err(.MissingRow { path }) && path == cfg.print_store_path(none)
+        assert !s.is_valid(cfg, new)?
+        assert ids.len() == 3
+        // Nobody can register something twice.
+        let twice: Result<(), SqliteStoreError> = try { .Ok(s.register_paths(cfg, [Registration { info: make_info(lib, []), outputs: [] }], mut ids)?) } catch { e => .Err(e) }
+        assert twice is .Err(_)
+        assert s.is_valid(cfg, lib)?
+    }
+}
+
+test "sqlite_store marks a path as built here" {
+    provide { std.sys.SystemFs } {
+        let cfg = nix_store.store_dir_config.default_config()
+        let lib = nix_store.store_path.parse("11111111111111111111111111111111-lib")?
+        let s = open_memory_rw()?
+        defer s.close()
+        s.init_schema(true)?
+        let ids = s.valid_ids()?
+        let info = make_info(lib, [])
+        info.ultimate = false
+        s.register_paths(cfg, [Registration { info: info.clone(), outputs: [] }], mut ids)?
+        assert (s.query_path_info(cfg, lib)? ?? make_info(lib, [])) == info
+        s.set_ultimate(cfg.print_store_path(lib), [])?
+        assert (s.query_path_info(cfg, lib)? ?? info.clone()) == make_info(lib, [])
+    }
+}
+
+test "sqlite_store keeps a log next to the database" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let cfg = nix_store.store_dir_config.default_config()
+        let lib = nix_store.store_path.parse("11111111111111111111111111111111-lib")?
+        let tmp = std.r#test.TempDir.with_prefix("bnix-sqlite-log-")?
+        defer tmp.close_quiet()
+        let path = tmp.join("db.sqlite")?
+        let has_log = write_with_log(path, cfg, lib)?
+        assert has_log
+        let again = open_ro(path)?
+        let there = again.is_valid(cfg, lib) ?? false
+        again.close()
+        assert there
+    }
+}
+
+/// Registers a path. The result is whether there was a log then.
+priv fn write_with_log(
+    path: str, cfg: nix_store.store_dir_config.StoreDirConfig, lib: nix_store.store_path.StorePath,
+) -> bool needs { std.sys.Fs } fails { SqliteStoreError, std.sys.IoError } {
+    let s = open_rw(path)?
+    defer s.close()
+    s.init_schema(true)?
+    s.use_log()?
+    let _ = s.register_path(cfg, make_info(lib, []))?
+    std.sys.Fs.exists("$path-wal")?
+}

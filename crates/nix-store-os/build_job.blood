@@ -1,0 +1,406 @@
+namespace nix_store_os.build_job
+
+// One derivation on its way through the sandbox: `DerivationBuilderImpl` in
+// `src/libstore/unix/build/derivation-builder.cc`. A job knows everything that its build needs and never looks
+// at the database, so that several of them can run next to each other in threads.
+
+/// What a job needs from the machine.
+pub bundle Workshop = { nix_builder.linux_sandbox.Host, nix_fetchers.remote.Remote, std.sys.Clock, std.sys.Stdio }
+
+/// What is the same for all jobs: Nix's settings with these names.
+pub struct JobSettings {
+    pub limits: nix_builder.linux_sandbox.Limits
+    /// How much a builder may say, in bytes. Zero stands for as much as it wants.
+    pub max_log_size: u64
+    /// Whether the user sees what the builders say.
+    pub show_log: bool
+    /// Whether they may use colors.
+    pub colors: bool
+    /// Whether there is a file with it.
+    pub keep_log: bool
+    /// How much of it is in the message about a failed build, if the user has not seen it.
+    pub log_lines: u64
+    pub keep_failed: bool
+    /// Servers that have files by their hash.
+    pub hashed_mirrors: Vec<str>
+}
+
+pub struct Job {
+    pub drv_path: str
+    pub drv: nix_store.derivations.Derivation
+    pub options: nix_store.derivation_options.Options
+    pub places: nix_store_os.local_store.Places
+    /// The names of all outputs, and their store paths.
+    pub outputs: Vec<(str, str)>
+    /// The names of those that are not in the store.
+    pub missing: Vec<str>
+    /// The outputs in the store and the hashes of their NARs, if the build only checks them.
+    pub check: Vec<(str, nix_util.hash.Hash)>
+    /// All store paths that the builder can see.
+    pub inputs: Vec<str>
+    pub request: nix_builder.linux_sandbox.Request
+}
+
+/// An output that a build has made. Its files are in the store, but the database does not know it yet.
+@derive(Eq, Show)
+pub struct Product {
+    pub output: str
+    /// Whether it was in the store before, and this build only shows that it is right.
+    pub is_old: bool
+    pub info: nix_store.path_info.ValidPathInfo
+    /// Where the files are instead, if the output is not what the derivation has promised.
+    pub elsewhere: str
+}
+
+/// Why a build did not work.
+@derive(Eq, Show)
+pub struct Failure {
+    pub message: str
+    /// What the program ends with: 100 for a build that failed, 101 for one that took too long, 102 for a
+    /// wrong hash, 104 for an output that is different each time, and 1 for everything else.
+    pub status: u8
+}
+
+/// What a job has come to.
+pub struct Made {
+    pub drv_path: str
+    pub products: Vec<Product>
+    pub failure: Option<Failure>
+}
+
+pub fn failed(message: str) -> Failure { Failure { message: message.clone(), status: 1 } }
+
+priv fn from_sandbox(e: nix_builder.linux_sandbox.SandboxProblem) -> Failure { failed(e.message) }
+priv fn from_files(e: nix_util_os.store_files.FilesError) -> Failure { failed(e.message) }
+
+/// An error as Nix shows it.
+pub fn error_text(message: str) -> str { laid_out("error: ", message) }
+
+/// A message with something in front of it, and everything after the first line below its first letter.
+pub fn laid_out(kind: str, message: str) -> str {
+    let lines = std.text.split("$kind$message", "\n")
+    let out = lines[0].trim_end()
+    for i in 1..lines.len() { out = "$out\n${"${" ".repeat(kind.len())}${lines[i]}".trim_end()}" }
+    out
+}
+
+/// Why a derivation is not built, with the outputs that will be missing.
+pub fn cannot_build(drv_path: str, reason: str, outputs: [(str, str)]) -> str {
+    let paths: Vec<str> = [path.clone() for (_, path) in outputs]
+    paths.sort()
+    "Cannot build '$drv_path'.\nReason: $reason.\nOutput paths:${std.text.join(["\n  $p" for p in paths], "")}"
+}
+
+// ---- the build ----
+
+/// Where the files of a store path are, or will be.
+priv fn Job.real(job: Job, path: str) -> str { "${job.places.real_dir}${path[job.places.store_dir.len()..path.len()]}" }
+
+/// Builds the derivation. `stop` says that nobody wants the result any more.
+pub fn Job.work(
+    job: Job, tools: nix_builder.linux_sandbox.Tools, settings: JobSettings, stop: std.sync.Atomic<bool>,
+) -> Made needs { Workshop } {
+    let made = Made { drv_path: job.drv_path.clone(), products: [], failure: .None }
+    if stop.load(.Relaxed) {
+        made.failure = .Some(job.given_up())
+        return made
+    }
+    let done: Result<(), Failure> = try { .Ok(job.build(tools, settings, stop, mut made)?) } catch { e => .Err(e) }
+    if done is .Err(e) { made.failure = .Some(e.clone()) }
+    if settings.keep_failed && made.failure.is_some() && !job.drv.is_builtin() { job.keep_directory() }
+    let gone: Result<(), nix_builder.linux_sandbox.SandboxProblem> = try {
+        .Ok(nix_builder.linux_sandbox.remove(tools, job.request.dir)?)
+    } catch { e => .Err(e) }
+    if gone is .Err(e) { std.sys.Stdio.eprintln("warning: ${e.message}") }
+    made
+}
+
+priv fn Job.given_up(job: Job) -> Failure { failed("the build of '${job.drv_path}' was given up") }
+
+/// Keeps the directory in which a build has failed, so that the user can look at it.
+priv fn Job.keep_directory(job: Job) needs { Workshop } {
+    let above = "${job.places.state_dir}/builds"
+    let name = job.drv_path[job.places.store_dir.len() + 1..job.drv_path.len()]
+    let kept = try {
+        std.sys.Fs.make_dir_all(above)?
+        let n: u64 = 0
+        while std.sys.Fs.exists("$above/$name-$n")? { n += 1 }
+        std.sys.Fs.create_dir("$above/$name-$n")?
+        std.sys.Fs.rename("${job.request.dir}/build", "$above/$name-$n/build")?
+        "note: keeping build directory \"$above/$name-$n/build\""
+    } catch { e => "warning: cannot keep the build directory: \"${e.path}\": ${e.kind.message()}" }
+    std.sys.Stdio.eprintln(kept)
+}
+
+priv fn Job.build(
+    job: Job, tools: nix_builder.linux_sandbox.Tools, settings: JobSettings, stop: std.sync.Atomic<bool>, mut made: Made,
+) needs { Workshop } fails { Failure } {
+    // What a program has left that did not finish.
+    nix_builder.linux_sandbox.remove(tools, job.request.dir) catch { e => fail from_sandbox(e) }
+    std.sys.Stdio.eprintln(if job.check.is_empty() { "building '${job.drv_path}'..." } else { "checking outputs of '${job.drv_path}'..." })
+    let file = job.log_file(settings.keep_log)?
+    let log = nix_store_os.build_log.new_log(file.borrow().raw_fd(), nix_store_os.build_log.Wishes {
+        show: settings.show_log, colors: settings.colors, keep: if settings.show_log { 0 } else { settings.log_lines }, max: settings.max_log_size,
+    })
+    let end: Result<nix_builder.linux_sandbox.End, nix_builder.linux_sandbox.SandboxProblem> = if job.drv.is_builtin() {
+        .Ok(job.run_builtin(settings, mut log, stop))
+    } else { try {
+        .Ok(nix_builder.linux_sandbox.run(tools, job.request, settings.limits, { bytes => log.take(bytes) && !stop.load(.Relaxed) })?)
+    } catch { e => .Err(e) } }
+    log.finish()
+    std.os.close(move file) catch { e => if log.problem.is_empty() { log.problem = "writing the log of the build: ${e.message()}" } }
+    let how = match end {
+        .Ok(how) => how
+        .Err(e) => fail from_sandbox(e)
+    }
+    let late = "timed out after ${settings.limits.total_ns / 1_000_000_000} seconds"
+    match how {
+        .Exit { status } => if !nix_util.processes.status_ok(status) { fail builder_failed(job, status, log, settings.keep_log) }
+        .Late => fail Failure { message: late, status: 101 }
+        .Silent => fail Failure { message: "timed out after ${settings.limits.silent_ns / 1_000_000_000} seconds", status: 101 }
+        .Stopped => {
+            if !log.problem.is_empty() { fail failed(log.problem) }
+            if stop.load(.Relaxed) { fail job.given_up() }
+            fail failed("building derivation '${job.drv_path}' killed after writing more than ${settings.max_log_size} bytes of log output")
+        }
+    }
+    // First look at all of them, because they can refer to each other.
+    let found: std.Map<str, Output> = std.Map.new()
+    for (output, path) in job.outputs {
+        if job.missing.contains(output) || !job.check.is_empty() { found.insert(output.clone(), look_at(job, tools, output, path)?) }
+    }
+    let needs: std.Map<str, Vec<str>> = std.Map.new()
+    for (name, o) in found.entries() {
+        let refs = [r.base_name.clone() for r in o.info.references]
+        needs.insert(name.clone(), [other.clone() for (other, p) in found.entries() if other != name && refs.contains(p.info.path.base_name)])
+    }
+    let order = nix_store_os.local_store.in_order(needs) catch { e =>
+        fail failed("cycle detected in build of '${job.drv_path}' in the references of output '${e.name}' from output '${e.from}'")
+    }
+    for name in order { take_output(job, settings, found.lookup(name) ?? fail failed("output '$name' is gone"), mut made)? }
+}
+
+/// Does what Nix itself can do instead of a builder.
+priv fn Job.run_builtin(
+    job: Job, settings: JobSettings, mut log: nix_store_os.build_log.Log, stop: std.sync.Atomic<bool>,
+) -> nix_builder.linux_sandbox.End needs { Workshop } {
+    let begin = std.sys.Clock.now()
+    let last = begin
+    let size: u64 = 0
+    let end: Option<nix_builder.linux_sandbox.End> = .None
+    let bad = job.builtin(settings, { => {
+        let now = std.sys.Clock.now()
+        // It says something as long as there is progress.
+        let there = try { std.sys.Fs.lstat("${job.request.dir}/download")?.len } catch { std.sys.IoError { .. } => size }
+        if there != size { last = now }
+        size = there
+        let l = settings.limits
+        if l.silent_ns != 0 && now - last >= l.silent_ns { end = .Some(.Silent) }
+        if l.total_ns != 0 && now - begin >= l.total_ns { end = .Some(.Late) }
+        if stop.load(.Relaxed) { end = .Some(.Stopped) }
+        end is .None
+    } })
+    if end is .Some(e) { return e }
+    if bad == "" { return .Exit { status: .Code { code: 0 } } }
+    let _ = log.take("${error_text(bad)}\n")
+    .Exit { status: .Code { code: 1 } }
+}
+
+/// The result is what is wrong, or nothing.
+priv fn Job.builtin(job: Job, settings: JobSettings, go_on: () -> bool from { go_on }) -> str needs { Workshop } {
+    let name = job.drv.builder[8..job.drv.builder.len()]
+    if name != "fetchurl" { return "unsupported builtin builder '$name'" }
+    let (output, path) = job.outputs[0].clone()
+    let to = "${job.request.dir}/root$path"
+    std.sys.Fs.make_dir_all(to[0..std.bytes.rfind_byte(to, '/') ?? 0]) catch { e => return "creating directory \"${e.path}\": ${e.kind.message()}" }
+    let ca = job.promised(output)
+    let hash: Option<nix_util.hash.Hash> = .None
+    if ca is .Some(c) { if c.method is .Flat || c.method is .Text { hash = .Some(c.hash.clone()) } }
+    nix_store_os.fetch_url.fetch(nix_store_os.fetch_url.Order {
+        drv: job.drv.clone(), hash: hash, mirrors: settings.hashed_mirrors.clone(), path: path, to: to, file: "${job.request.dir}/download",
+        paths: job.request.paths.clone(),
+    }, go_on)
+}
+
+/// Where Nix looks for what a builder has said.
+priv fn Job.log_path(job: Job) -> str {
+    let name = job.drv_path[job.places.store_dir.len() + 1..job.drv_path.len()]
+    "${job.places.log_dir}/drvs/${name[0..2]}/${name[2..name.len()]}"
+}
+
+/// Makes the file for what the builder says, or takes one that forgets it.
+priv fn Job.log_file(job: Job, keep: bool) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { Failure } {
+    let file = if keep { job.log_path() } else { "/dev/null" }
+    let dir = file[0..std.bytes.rfind_byte(file, '/') ?? 0]
+    std.sys.Fs.make_dir_all(dir) catch { e => fail failed("creating directory \"${e.path}\": ${e.kind.message()}") }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
+    std.os.open(file, flags, 0o644) catch { e => fail failed("creating log file \"$file\": ${e.message()}") }
+}
+
+priv fn builder_failed(job: Job, status: std.sys.Exit, log: nix_store_os.build_log.Log, has_file: bool) -> Failure {
+    let how = match status {
+        .Code { code } => "failed with exit code $code"
+        .Signal { number } => "failed due to signal $number${signal_name(number)}"
+        .Unknown => "died abnormally"
+    }
+    let text = cannot_build(job.drv_path, "builder $how", job.outputs)
+    let tail = log.last_lines()
+    if !tail.is_empty() {
+        text = "$text\nLast ${tail.len()} log lines:${std.text.join(["\n> $line" for line in tail], "")}"
+        if has_file { text = "$text\nFor the full log, see:\n  ${job.log_path()}" }
+    }
+    // A download can work the next time, so this says nothing about the derivation.
+    Failure { message: text, status: if job.drv.is_fixed() { 1 } else { 100 } }
+}
+
+priv fn signal_name(n: u8) -> str {
+    match n {
+        1 => " (Hangup)"
+        2 => " (Interrupt)"
+        3 => " (Quit)"
+        4 => " (Illegal instruction)"
+        5 => " (Trace/breakpoint trap)"
+        6 => " (Aborted)"
+        7 => " (Bus error)"
+        8 => " (Floating point exception)"
+        9 => " (Killed)"
+        11 => " (Segmentation fault)"
+        13 => " (Broken pipe)"
+        14 => " (Alarm clock)"
+        15 => " (Terminated)"
+        _ => ""
+    }
+}
+
+// ---- the outputs ----
+
+/// An output after the build, before it gets to its place.
+priv struct Output {
+    name: str
+    /// Where its files are.
+    here: str
+    info: nix_store.path_info.ValidPathInfo
+    /// The hash that it has, if the derivation has promised one.
+    got: Option<nix_util.hash.Hash>
+}
+
+/// Finds out what an output refers to, and its hashes: the first part of `registerOutputs`.
+priv fn look_at(
+    job: Job, tools: nix_builder.linux_sandbox.Tools, name: str, path: str,
+) -> Output needs { Workshop } fails { Failure } {
+    let here = "${job.request.dir}/root$path"
+    let st = std.sys.Fs.lstat(here) catch { e => {
+        if !(e.kind is .NotFound) { fail failed("getting status of \"${e.path}\": ${e.kind.message()}") }
+        fail failed("builder for '${job.drv_path}' failed to produce output path for output '$name' at \"$here\"")
+    } }
+    if !(st.kind is .Symlink) && (st.mode & 0o22) != 0 {
+        fail failed("suspicious ownership or permission on \"$here\" for output '$name'; rejecting this build output")
+    }
+    let ca = job.promised(name)
+    let is_flat = if ca is .Some(c) { c.method is .Flat || c.method is .Text } else { false }
+    if is_flat && (!(st.kind is .File) || (st.mode & 0o100) != 0) {
+        fail failed("output path \"$here\" should be a non-executable regular file since recursive hashing is not enabled (one of outputHashMode={flat,text} is true)")
+    }
+    seal(tools, here)?
+    let nar = nix_util_os.store_files.pack(here) catch { e => fail from_files(e) }
+    let refs: Vec<str> = []
+    if !job.options.discard_references.contains(name) {
+        let candidates = job.inputs.clone()
+        for (_, p) in job.outputs { candidates.push(p.clone()) }
+        refs = nix_store.path_references.find_paths(nar.view_of(), candidates, job.places.store_dir)
+    }
+    let got: Option<nix_util.hash.Hash> = .None
+    if ca is .Some(wanted) {
+        got = .Some(if is_flat {
+            let data = std.sys.Fs.read(here) catch { e => fail failed("reading file \"${e.path}\": ${e.kind.message()}") }
+            nix_util.hash.hash_bytes(wanted.hash.algo, data)
+        } else {
+            nix_util.hash.hash_bytes(wanted.hash.algo, nar.view_of())
+        })
+    }
+    let cfg = nix_store.store_dir_config.with_store_dir(job.places.store_dir)
+    let info = nix_store.path_info.ValidPathInfo {
+        path: parse(cfg, path)?, deriver: .Some(parse(cfg, job.drv_path)?), nar_hash: nix_util.hash.hash_bytes(.SHA256, nar.view_of()),
+        references: [parse(cfg, p)? for p in refs], registration_time: 0, nar_size: nar.len(), ultimate: true, sigs: [], ca: ca,
+    }
+    Output { name: name.clone(), here: here, info: info, got: got }
+}
+
+/// Compares an output with what it should be, and moves it into the store.
+priv fn take_output(job: Job, settings: JobSettings, o: Output, mut made: Made) needs { Workshop } fails { Failure } {
+    let cfg = nix_store.store_dir_config.with_store_dir(job.places.store_dir)
+    if o.got is .Some(got) && o.info.ca is .Some(wanted) { job.check_promise(cfg, o, wanted, got, mut made)? }
+    let real = job.real(cfg.print_store_path(o.info.path))
+    for (checked, hash) in job.check {
+        if checked != o.name { continue }
+        if hash == o.info.nar_hash {
+            made.products.push(Product { output: o.name.clone(), is_old: true, info: o.info.clone(), elsewhere: "" })
+            return
+        }
+        let text = "derivation '${job.drv_path}' may not be deterministic: output \"$real\" differs"
+        if settings.keep_failed {
+            nix_store_os.local_store.remove_files("$real.check") catch { e => fail failed(e.message) }
+            nix_util_os.store_files.move_path(o.here, "$real.check") catch { e => fail from_files(e) }
+            text = "$text from \"$real.check\""
+        }
+        fail Failure { message: text, status: 104 }
+    }
+    nix_store_os.local_store.remove_files(real) catch { e => fail failed(e.message) }
+    nix_util_os.store_files.move_path(o.here, real) catch { e => fail from_files(e) }
+    made.products.push(Product { output: o.name.clone(), is_old: false, info: o.info.clone(), elsewhere: "" })
+}
+
+/// The content address that a derivation has for an output before anybody has built it.
+priv fn Job.promised(job: Job, output: str) -> Option<nix_store.content_address.ContentAddress> {
+    for o in job.drv.outputs { if o.name == output && o.output is .CAFixed { ca } { return .Some(ca.clone()) } }
+    .None
+}
+
+/// A fixed output has to be what the derivation says. If it is something else, it gets the name that belongs to
+/// it, as in Nix: nobody has to download it again after a correction of the derivation.
+priv fn Job.check_promise(
+    job: Job, cfg: nix_store.store_dir_config.StoreDirConfig, o: Output, wanted: nix_store.content_address.ContentAddress,
+    got: nix_util.hash.Hash, mut made: Made,
+) needs { Workshop } fails { Failure } {
+    let refs = [cfg.print_store_path(r) for r in o.info.references]
+    if got == wanted.hash && refs.is_empty() { return }
+    let ca = nix_store.content_address.ContentAddress { method: wanted.method, hash: got.clone() }
+    let unreferenced = "fixed-output derivations must not reference store paths: '${job.drv_path}' references ${refs.len()} distinct paths, e.g. "
+    if refs.contains(cfg.print_store_path(o.info.path)) { fail Failure { message: "$unreferenced'${refs[0]}'", status: 102 } }
+    let whole = nix_store.content_address.without_refs(ca)
+    if whole is .FixedOutput { method, hash, .. } {
+        let others = nix_store.content_address.StoreReferences { others: o.info.references.clone(), self_ref: false }
+        whole = .FixedOutput { method: method, hash: hash.clone(), references: others }
+    }
+    let name = nix_store.store_dir_config.output_path_name(job.drv.name, o.name)
+    let path = cfg.make_fixed_output_path_from_ca(name, whole) catch { e => fail failed(e.message()) }
+    if job.check.is_empty() {
+        let place = "${job.request.dir}.${o.name}"
+        nix_store_os.local_store.remove_files(place) catch { e => fail failed(e.message) }
+        nix_util_os.store_files.move_path(o.here, place) catch { e => fail from_files(e) }
+        let info = nix_store.path_info.ValidPathInfo { path: path, ca: .Some(ca), ..o.info.clone() }
+        made.products.push(Product { output: o.name.clone(), is_old: false, info: info, elsewhere: place })
+    }
+    let why = if got == wanted.hash { "$unreferenced'${refs[0]}'" } else {
+        "hash mismatch in fixed-output derivation '${job.drv_path}':\n  specified: ${wanted.hash.to_str(.SRI, true)}\n     got:    ${got.to_str(.SRI, true)}"
+    }
+    fail Failure { message: why, status: 102 }
+}
+
+priv fn parse(cfg: nix_store.store_dir_config.StoreDirConfig, path: str) -> nix_store.store_path.StorePath fails { Failure } {
+    cfg.parse_store_path(path) catch { e => fail failed(e.message()) }
+}
+
+/// Gives files the permissions and times of a store. A builder can make files that nobody may read.
+priv fn seal(tools: nix_builder.linux_sandbox.Tools, path: str) needs { Workshop } fails { Failure } {
+    loop {
+        let denied = ""
+        nix_util_os.posix_fs_canonicalise.canonicalise_tree(path) catch { e => match e {
+            .UnsupportedFileType { path: p } => fail failed("file \"$p\" has an unsupported type")
+            .Errno { path: p, code, .. } => if code == std.os.EACCES { denied = p.clone() } else { fail failed(e.message()) }
+            .Io { err, .. } => if err.kind is .Denied { denied = err.path.clone() } else { fail failed(e.message()) }
+        } }
+        if denied == "" { return }
+        nix_builder.linux_sandbox.make_readable(tools, denied) catch { e => fail from_sandbox(e) }
+    }
+}

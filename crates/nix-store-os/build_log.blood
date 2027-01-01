@@ -1,0 +1,127 @@
+namespace nix_store_os.build_log
+
+// What a builder says: a file with all of it, lines for the user, and the end of it for the message about a failed
+// build: `src/libstore/build/build-log.cc`.
+
+/// What happens with the words of a builder.
+@derive(Default)
+pub struct Wishes {
+    /// Whether the user sees them.
+    pub show: bool
+    /// Whether they may have colors.
+    pub colors: bool
+    /// How many lines to keep for the message about a failed build.
+    pub keep: u64
+    /// How much a builder may say, in bytes. Zero stands for as much as it wants.
+    pub max: u64
+}
+
+pub struct Log {
+    /// The number of the open file for all of it.
+    priv raw: i32
+    priv wishes: Wishes
+    priv size: u64
+    /// The line that has not ended yet, and where its next byte goes.
+    priv line: Vec<u8>
+    priv at: u64
+    /// Whether the last byte was a carriage return. Before the end of a line it means nothing.
+    priv returns: bool
+    /// The last lines, and sometimes more of them than somebody wants to keep.
+    priv tail: Vec<str>
+    /// Why it cannot be written, or nothing.
+    pub problem: str
+}
+
+/// A log that goes to the open file with the number `raw`.
+pub fn new_log(raw: i32, wishes: Wishes) -> Log {
+    Log { raw: raw, wishes: wishes.clone(), size: 0, line: [], at: 0, returns: false, tail: [], problem: "" }
+}
+
+/// Takes what is new, and says whether there may be more.
+pub fn Log.take(mut l: Log, bytes: [u8]) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    if bytes.is_empty() { return true }
+    let _ = try { std.os.write_raw_all(l.raw, bytes)?; true } catch { e => {
+        l.problem = "writing the log of the build: ${e.message()}"
+        false
+    } }
+    let shown: Vec<u8> = []
+    for c in bytes {
+        if l.returns && c != '\n' { l.at = 0 }
+        l.returns = c == '\r'
+        if c == '\n' { l.end_line(mut shown) } else if c != '\r' {
+            if l.at < l.line.len() { l.line[l.at] = c } else { l.line.push(c) }
+            l.at += 1
+        }
+    }
+    say(shown)
+    l.size += bytes.len()
+    l.problem.is_empty() && (l.wishes.max == 0 || l.size <= l.wishes.max)
+}
+
+priv fn Log.end_line(mut l: Log, mut shown: Vec<u8>) {
+    let line = std.mem.take(mut l.line)
+    // What somebody has written over the beginning is all that counts.
+    line.truncate(l.at)
+    l.at = 0
+    let text = std.text.from_utf8_lossy(line)
+    if text.starts_with("@nix ") {
+        let told = read_note(text[5..text.len()].clone()) catch { e => .Bad { why: e.format() } }
+        match told {
+            .Nothing => return
+            .Say { words } => {
+                l.show_line(words, mut shown)
+                return
+            }
+            // Then it is a line like any other.
+            .Bad { why } => l.show_line("bad JSON log message from the derivation builder: $why", mut shown)
+        }
+    }
+    if l.wishes.show { l.show_line(line, mut shown) }
+    if l.wishes.keep == 0 { return }
+    if l.tail.len() == 2 * l.wishes.keep { l.tail = l.last_lines() }
+    l.tail.push(text)
+}
+
+priv fn Log.show_line(l: Log, line: [u8], mut shown: Vec<u8>) {
+    shown.append_move(std.bytes.Bytes.into_vec(nix_util.terminal.filter_ansi_bytes(line, !l.wishes.colors, 0xFFFF_FFFF_FFFF_FFFF)))
+    shown.push('\n')
+}
+
+/// What a line means that begins with `@nix`.
+priv enum Note { Nothing, Say { words: str }, Bad { why: str } }
+
+/// Reads a note for Nix, for example which phase of the build it is: `handleJSONLogMessage`.
+priv fn read_note(json: str) -> Note fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    match c.field("action")?.as_str()? {
+        "msg" => {
+            let words = c.field("msg")?.as_str()?
+            // Errors, warnings and what a user wants to know, but nothing for people who look for bugs.
+            if c.field("level")?.as_i64()? <= 3 { return .Say { words: words } }
+        }
+        "setPhase" => { let _ = c.field("phase")?.as_str()? }
+        "start" => { let _ = c.field("type")?.as_i64()? }
+        "stop" | "result" => { let _ = c.field("id")?.as_u64()? }
+        _ => {}
+    }
+    .Nothing
+}
+
+/// The last lines, as many as somebody wants to keep.
+pub fn Log.last_lines(l: Log) -> Vec<str> {
+    let n = l.tail.len()
+    l.tail[n - std.num.min(n, l.wishes.keep)..n].to_vec()
+}
+
+/// The end of what the builder says, also if it is in the middle of a line.
+pub fn Log.finish(mut l: Log) needs { std.sys.Stdio } {
+    if l.line.is_empty() { return }
+    let shown: Vec<u8> = []
+    l.end_line(mut shown)
+    say(shown)
+}
+
+priv fn say(bytes: [u8]) needs { std.sys.Stdio } {
+    if bytes.is_empty() { return }
+    let _ = try { std.sys.Stdio.write_err_bytes(bytes)?; true } catch { std.sys.IoError { .. } => false }
+}

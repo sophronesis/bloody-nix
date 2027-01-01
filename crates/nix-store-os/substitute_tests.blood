@@ -1,0 +1,330 @@
+namespace nix_store_os.substitute
+
+// Tests for `nix_store_os.substitute`.
+
+/// Other machines for tests: `http://<host>/<path>` is the file `<dir>/<host>/<path>`. If it begins with `error `, that is
+/// what the server does instead. The files of this machine can be read too.
+pub layer Servers(dir: str): nix_fetchers.remote.Remote needs { std.sys.Fs } {
+    fn available() -> bool { true }
+    fn download(request: nix_fetchers.remote.Request) -> nix_fetchers.remote.Reply { serve(dir, request) }
+    fn download_while(request: nix_fetchers.remote.Request, go_on: () -> bool) -> nix_fetchers.remote.Reply {
+        if go_on() { serve(dir, request) } else { nix_fetchers.remote.Reply { error: "interrupted", ..nix_fetchers.remote.Reply.default() } }
+    }
+    fn download_all(requests: Vec<nix_fetchers.remote.Request>) -> Vec<nix_fetchers.remote.Reply> { [serve(dir, r) for r in requests] }
+    fn git(args: Vec<str>) -> nix_fetchers.remote.GitReply { nix_fetchers.remote.GitReply { error: "no git here", output: "" } }
+    fn say(text: [u8]) -> bool { false }
+}
+
+priv fn serve(dir: str, request: nix_fetchers.remote.Request) -> nix_fetchers.remote.Reply needs { std.sys.Fs } {
+    let refused = "unable to download '${request.url}'"
+    let done: Result<str, std.sys.IoError> = try {
+        let path = request.url["http://".len()..request.url.len()].clone()
+        let local = nix_util.url.percent_decode(path) ?? ""
+        let data = std.sys.Fs.read(if request.url.starts_with("file://") { local } else { "$dir/$path" })?
+        if std.bytes.starts_with(data, "error ") {
+            .Ok(std.text.from_utf8_lossy(data)["error ".len()..data.len()].clone())
+        } else {
+            std.sys.Fs.write(request.file, data)?
+            .Ok("")
+        }
+    } catch { e => .Err(e) }
+    match done {
+        .Ok("") => nix_fetchers.remote.Reply.default()
+        .Ok(why) => nix_fetchers.remote.Reply { error: "$refused: $why", ..nix_fetchers.remote.Reply.default() }
+        .Err(_) => nix_fetchers.remote.Reply { error: "$refused: HTTP error 404", missing: true, ..nix_fetchers.remote.Reply.default() }
+    }
+}
+
+/// An empty directory for one test, with the servers `a` and `b`. `b` comes first if both have something.
+pub fn new_servers(name: str) -> str needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem, std.sys.IoError } {
+    let dir = "/tmp/bloody_nix_substitute_$name"
+    nix_store_os.local_store.remove_files(dir)?
+    for (host, priority) in [("a", "40"), ("b", "30")] {
+        std.sys.Fs.make_dir_all("$dir/$host/nar")?
+        std.sys.Fs.write("$dir/$host/nix-cache-info", std.bytes.of_str("StoreDir: /nix/store\nWantMassQuery: 1\nPriority: $priority\n"))?
+    }
+    dir
+}
+
+/// A store path that nobody has made.
+pub fn path_of(name: str) -> str {
+    "/nix/store/${nix_util.hash.hash_str(.SHA256, name).to_str(.Nix32, false)[0..32]}-$name"
+}
+
+/// Puts a file with the text `contents of <name>` into the cache on `host`.
+pub fn publish(dir: str, host: str, name: str, refs: [str]) needs { std.sys.Fs } fails { nix_store_os.local_store.Problem, std.sys.IoError } {
+    let info = facts(name, refs)?
+    let nar = nix_util.nar.dump_bytes("contents of $name")
+    std.sys.Fs.write("$dir/$host/nar/$name.nar", nar)?
+    write_info(dir, host, name, info)?
+}
+
+priv fn facts(name: str, refs: [str]) -> nix_store.path_info.ValidPathInfo fails { nix_store_os.local_store.Problem } {
+    let cfg = nix_store.store_dir_config.default_config()
+    let nar = nix_util.nar.dump_bytes("contents of $name")
+    let references: Vec<nix_store.store_path.StorePath> = []
+    for r in refs { references.push(cfg.parse_store_path(path_of(r)) catch { e => fail nix_store_os.local_store.failed(e.message()) }) }
+    nix_store.path_info.ValidPathInfo {
+        path: cfg.parse_store_path(path_of(name)) catch { e => fail nix_store_os.local_store.failed(e.message()) },
+        deriver: .None, nar_hash: nix_util.hash.hash_bytes(.SHA256, nar), references: references,
+        registration_time: 0, nar_size: nar.len(), ultimate: false, sigs: [], ca: .None,
+    }
+}
+
+priv fn write_info(
+    dir: str, host: str, name: str, info: nix_store.path_info.ValidPathInfo,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let nar = nix_store.nar_info.NarInfo { info: info.clone(), url: "nar/$name.nar", compression: .None, file_hash: .None, file_size: info.nar_size }
+    let text = nar.to_str(nix_store.store_dir_config.default_config())
+    std.sys.Fs.write("$dir/$host/${path_of(name)["/nix/store/".len()..][0..32]}.narinfo", std.bytes.of_str(text))?
+}
+
+priv fn settings(substituters: [str]) -> CacheSettings {
+    CacheSettings { substituters: substituters.to_vec(), trusted_public_keys: [], require_sigs: false, fallback: false }
+}
+
+priv fn names(paths: [str]) -> str { std.text.join([p["/nix/store/".len() + 33..p.len()].clone() for p in paths], " ") }
+
+test "substitute: a path arrives with everything that it refers to" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = new_servers("closure")?
+        publish(dir, "a", "app", ["lib", "tool", "app"])?
+        publish(dir, "a", "tool", ["lib"])?
+        publish(dir, "b", "lib", [])?
+        provide { Servers(dir) } {
+            let store = nix_store_os.local_store.open(nix_store_os.local_store.places_below(dir), false)?
+            defer store.close()
+            let c = new_caches(settings(["http://a", "http://b/"]), store.places)
+            let plan = c.closure(store, [path_of("app")])?
+            assert names(plan.paths) == "lib tool app"
+            assert plan.missing.is_empty()
+            assert plan.nar_size == 3 * 128
+            assert plan.download_size == 3 * 128
+            c.fetch(mut store, plan.paths)?
+            for name in ["app", "lib", "tool"] {
+                assert store.is_valid(path_of(name))
+                assert std.sys.Fs.read_text(store.real(path_of(name)))? == "contents of $name"
+            }
+            assert store.info(path_of("app"))?.references.len() == 3
+            assert !store.info(path_of("app"))?.ultimate
+            // There is nothing to do the second time.
+            assert c.closure(store, [path_of("app")])?.paths.is_empty()
+            let said = std.sys.Stdio.Capture.stderr_text()?
+            assert said == "copying path '${path_of("lib")}' from 'http://b'...\ncopying path '${path_of("tool")}' from 'http://a'...\ncopying path '${path_of("app")}' from 'http://a'...\n"
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+/// A new store in `dir`.
+priv fn store_in(dir: str) -> nix_store_os.local_store.LocalStore needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem } {
+    nix_store_os.local_store.open(nix_store_os.local_store.places_below(dir), false)?
+}
+
+/// What the program has said since the last time, with the name of a path instead of the path.
+priv fn said() -> str needs { std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let text = std.sys.Stdio.Capture.stderr_text()?
+    std.sys.Stdio.Capture.clear_stderr()
+    for name in ["app", "lib", "tool"] { text = std.text.replace(text, path_of(name), "<$name>") }
+    text
+}
+
+test "substitute: what refers to something that no cache has is not on offer" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = new_servers("hole")?
+        publish(dir, "a", "app", ["tool"])?
+        publish(dir, "a", "tool", ["lib"])?
+        publish(dir, "a", "other", [])?
+        provide { Servers(dir) } {
+            let store = store_in(dir)?
+            defer store.close()
+            let c = new_caches(settings(["http://a", "http://b"]), store.places)
+            let plan = c.closure(store, [path_of("app"), path_of("other")])?
+            assert names(plan.missing) == "lib"
+            assert c.offer(path_of("app")) is .None
+            assert c.offer(path_of("tool")) is .None
+            assert c.offer(path_of("other")) is .Some
+            // Nobody is to blame for a file that is not there.
+            assert !c.has_failed(path_of("app"))
+            let next = c.closure(store, [path_of("other")])?
+            assert names(next.paths) == "other"
+            assert next.missing.is_empty()
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "substitute: the cache with the lowest number comes first" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = new_servers("priority")?
+        for host in ["a", "b"] { publish(dir, host, "app", [])? }
+        provide { Servers(dir) } {
+            let store = store_in(dir)?
+            defer store.close()
+            for (list, want) in [
+                (["http://a", "http://b"], "http://b"), (["http://a?priority=10", "http://b"], "http://a"), (["http://b?priority=40", "http://a"], "http://b"),
+                (["http://a", "http://b?priority=40"], "http://a"),
+            ] {
+                let c = new_caches(settings(list), store.places)
+                c.ask(store.cfg, [path_of("app")])?
+                assert (if c.offer(path_of("app")) is .Some(o) { o.from.clone() } else { "" }) == want
+            }
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "substitute: servers that are no caches" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = new_servers("strange")?
+        publish(dir, "a", "app", [])?
+        std.sys.Fs.make_dir_all("$dir/other")?
+        std.sys.Fs.write("$dir/other/nix-cache-info", std.bytes.of_str("StoreDir: /other/store\n"))?
+        std.sys.Fs.make_dir_all("$dir/broken")?
+        std.sys.Fs.write("$dir/broken/nix-cache-info", std.bytes.of_str("error HTTP error 500"))?
+        provide { Servers(dir) } {
+            let store = store_in(dir)?
+            defer store.close()
+            let c = new_caches(settings(["ssh://c", "http://none", "http://other", "http://broken", "http://a"]), store.places)
+            c.ask(store.cfg, [path_of("app")])?
+            assert c.offer(path_of("app")) is .Some
+            assert said()? == "warning: ignoring the substituter 'ssh://c': only http, https and file are supported\nwarning: 'http://none' does not appear to be a binary cache\nwarning: binary cache 'http://other' is for Nix stores with prefix '/other/store', not '/nix/store'\nwarning: unable to download 'http://broken/nix-cache-info': HTTP error 500\n"
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+/// The key of a cache, made from a number.
+priv fn key_of(name: str) -> nix_store.named_key.NamedSecretKey fails { nix_store.named_key.NamedKeyError } {
+    nix_store.named_key.parse_secret_key("test-1:DABj0LxODljCnPlzEoNcFof+QH2a5HoyqcMxV90OFYLuvScetBBAo9cPerjOKjx/u811XucT52t9Al1eXEDVAg==")?
+}
+
+test "substitute: somebody has to have signed it" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = new_servers("signatures")?
+        let secret = key_of("test-1")?
+        publish(dir, "a", "lib", [])?
+        let info = facts("app", [])?
+        let sig = secret.sign_detached(std.bytes.of_str(info.fingerprint(nix_store.store_dir_config.default_config())?))
+        info.sigs = [sig]
+        write_info(dir, "a", "app", info)?
+        // The same signature does not count for another path.
+        let forged = facts("tool", [])?
+        forged.sigs = info.sigs.clone()
+        write_info(dir, "a", "tool", forged)?
+        provide { Servers(dir) } {
+            let store = store_in(dir)?
+            defer store.close()
+            let strict = CacheSettings { substituters: ["http://a"], trusted_public_keys: [secret.public_key().format()], require_sigs: true, fallback: false }
+            let all = [path_of("app"), path_of("lib"), path_of("tool")]
+            let c = new_caches(strict, store.places)
+            c.ask(store.cfg, all)?
+            assert [c.offer(p) is .Some for p in all] == [true, false, false].to_vec()
+            let why = "from 'http://a', as it's not signed by any of the keys in 'trusted-public-keys'"
+            let lines = std.text.lines(said()?)
+            lines.sort()
+            assert lines == ["warning: ignoring substitute for '<lib>' $why", "warning: ignoring substitute for '<tool>' $why"].to_vec()
+            // Without the key nobody is trusted, with `trusted` everybody.
+            strict.trusted_public_keys.clear()
+            let nobody = new_caches(strict, store.places)
+            nobody.ask(store.cfg, all)?
+            assert [nobody.offer(p) is .Some for p in all] == [false, false, false].to_vec()
+            strict.substituters = ["http://a?trusted=1"]
+            let everybody = new_caches(strict, store.places)
+            everybody.ask(store.cfg, all)?
+            assert [everybody.offer(p) is .Some for p in all] == [true, true, true].to_vec()
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "substitute: a lost file is fetched from another cache" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = new_servers("lost")?
+        for host in ["a", "b"] { publish(dir, host, "app", [])? }
+        std.sys.Fs.remove("$dir/b/nar/app.nar")?
+        provide { Servers(dir) } {
+            let store = store_in(dir)?
+            defer store.close()
+            let c = new_caches(settings(["http://a", "http://b"]), store.places)
+            let app = [path_of("app")]
+            c.fetch(mut store, c.closure(store, app)?.paths)?
+            assert !store.is_valid(app[0])
+            assert said()? == "copying path '<app>' from 'http://b'...\nwarning: file 'nar/app.nar' does not exist in binary cache 'http://b'\n"
+            c.fetch(mut store, c.closure(store, app)?.paths)?
+            assert store.is_valid(app[0])
+            assert said()? == "copying path '<app>' from 'http://a'...\n"
+            assert !c.has_failed(app[0])
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "substitute: a file that is not what the cache has promised" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = new_servers("forged")?
+        publish(dir, "a", "app", ["lib"])?
+        publish(dir, "a", "lib", [])?
+        std.sys.Fs.write("$dir/a/nar/lib.nar", nix_util.nar.dump_bytes("contents of LIB"))?
+        provide { Servers(dir) } {
+            let store = store_in(dir)?
+            defer store.close()
+            let c = new_caches(settings(["http://a"]), store.places)
+            c.fetch(mut store, c.closure(store, [path_of("app")])?.paths)?
+            // Neither of them is in the store, and nothing is left of their files.
+            for name in ["app", "lib"] {
+                assert !store.is_valid(path_of(name))
+                assert !std.sys.Fs.exists(store.real(path_of(name)))?
+            }
+            assert said()?.contains("error: hash mismatch importing path '<lib>';\n         specified: sha256-")
+            let next = c.closure(store, [path_of("app")])?
+            assert names(next.missing) == "lib"
+            assert c.has_failed(path_of("lib"))
+            assert c.has_failed(path_of("app"))
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "substitute: a cache with a problem stops everything, or is not asked any more" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = new_servers("problem")?
+        publish(dir, "a", "app", [])?
+        let file = "$dir/b/${path_of("app")["/nix/store/".len()..][0..32]}.narinfo"
+        std.sys.Fs.write(file, std.bytes.of_str("error HTTP error 500"))?
+        provide { Servers(dir) } {
+            let store = store_in(dir)?
+            defer store.close()
+            let s = settings(["http://a", "http://b"])
+            let c = new_caches(s, store.places)
+            let done: Result<(), nix_store_os.local_store.Problem> = try { .Ok(c.ask(store.cfg, [path_of("app")])?) } catch { e => .Err(e) }
+            let why = "unable to download 'http://b/${path_of("app")["/nix/store/".len()..][0..32]}.narinfo': HTTP error 500"
+            assert (if done is .Err(e) { e.message.clone() } else { "" }) == why
+            assert said()? == ""
+            s.fallback = true
+            let patient = new_caches(s, store.places)
+            patient.ask(store.cfg, [path_of("app"), path_of("lib")])?
+            assert said()? == "disabling binary cache 'http://b'\nerror: $why\n"
+            assert (if patient.offer(path_of("app")) is .Some(o) { o.from.clone() } else { "" }) == "http://a"
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "substitute: an answer for something else" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = new_servers("else")?
+        publish(dir, "a", "lib", [])?
+        let from = "$dir/a/${path_of("lib")["/nix/store/".len()..][0..32]}.narinfo"
+        let _ = std.sys.Fs.copy_file(from, "$dir/a/${path_of("app")["/nix/store/".len()..][0..32]}.narinfo")?
+        provide { Servers(dir) } {
+            let store = store_in(dir)?
+            defer store.close()
+            let c = new_caches(settings(["http://a"]), store.places)
+            c.ask(store.cfg, [path_of("app")])?
+            assert c.offer(path_of("app")) is .None
+            assert said()? == "warning: ignoring substitute for '<app>' from 'http://a': it is for '<lib>'\n"
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}

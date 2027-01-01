@@ -1,0 +1,159 @@
+namespace nix_store_os.plan
+
+// What has to happen before some outputs of derivations are in the store: which paths a binary cache has,
+// and which derivations have to be built. Like `Store::queryMissing`, but it looks at everything that is
+// equally far away at once, because each question to a cache takes its time.
+
+/// Some outputs of a derivation.
+@derive(Eq, Show)
+pub struct Wish {
+    pub drv: str
+    pub outputs: Vec<str>
+}
+
+/// What the plan depends on: Nix's settings with these names.
+pub struct PlanSettings {
+    pub substitute: bool
+    pub always_allow_substitutes: bool
+    /// Whether to build something if it cannot be fetched.
+    pub fallback: bool
+}
+
+/// Derivations, and the paths of their outputs.
+pub struct Derivations { priv known: std.Map<str, nix_store.derivations.Derivation> }
+
+pub struct Plan {
+    /// Derivations to build, those that others need first.
+    pub build: Vec<str>
+    pub fetch: nix_store_os.substitute.Fetch
+}
+
+pub fn new_derivations() -> Derivations { Derivations { known: std.Map.new() } }
+
+/// A derivation in the store.
+pub fn Derivations.get(
+    mut d: Derivations, store: nix_store_os.local_store.LocalStore, path: str,
+) -> nix_store.derivations.Derivation needs { std.sys.Fs } fails { nix_store_os.local_store.Problem } {
+    if d.known.lookup(path) is .Some(drv) { return drv }
+    if !store.is_valid(path) { fail nix_store_os.local_store.failed("path '$path' is required, but there is no substituter that can build it") }
+    let name = store.parse(path)?.name()
+    if !name.ends_with(".drv") { fail nix_store_os.local_store.failed("path '$path' is not a derivation") }
+    let data = std.sys.Fs.read(store.real(path)) catch { e => fail nix_store_os.local_store.failed("reading file \"${e.path}\": ${e.kind.message()}") }
+    // Nix has no rule for the bytes in a derivation, but here they are text.
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => fail nix_store_os.local_store.failed("derivation '$path' has something in it that is not UTF-8, which is not supported") }
+    let drv = nix_store.derivations.parse(store.cfg, text, name[0..name.len() - 4].clone()) catch {
+        e => fail nix_store_os.local_store.failed("error parsing derivation '$path': ${e.message()}")
+    }
+    d.known.insert(path.clone(), drv.clone())
+    drv
+}
+
+/// The store path of an output.
+pub fn output_path(
+    cfg: nix_store.store_dir_config.StoreDirConfig, drv: nix_store.derivations.Derivation, path: str, output: str,
+) -> str fails { nix_store_os.local_store.Problem } {
+    for o in drv.outputs {
+        if o.name != output { continue }
+        let found = o.output.store_path(cfg, drv.name, output) catch { e => fail nix_store_os.local_store.failed(e.message()) }
+        if found is .Some(p) { return cfg.print_store_path(p) }
+        fail nix_store_os.local_store.failed("derivation '$path' has outputs whose paths depend on what is in them, which is not supported")
+    }
+    fail nix_store_os.local_store.failed("derivation '$path' does not have output '$output'")
+}
+
+/// Finds out what is missing for some outputs.
+pub fn make_plan(
+    store: nix_store_os.local_store.LocalStore, mut caches: nix_store_os.substitute.Caches, mut derivations: Derivations,
+    settings: PlanSettings, wishes: [Wish],
+) -> Plan needs { nix_store_os.substitute.Outside } fails { nix_store_os.local_store.Problem } {
+    loop {
+        let plan = look_around(store, mut caches, mut derivations, settings, wishes)?
+        // Otherwise a cache has something, but not all that it refers to. The next plan does without that.
+        if plan.fetch.missing.is_empty() { return plan }
+    }
+}
+
+priv fn look_around(
+    store: nix_store_os.local_store.LocalStore, mut caches: nix_store_os.substitute.Caches, mut derivations: Derivations,
+    settings: PlanSettings, wishes: [Wish],
+) -> Plan needs { nix_store_os.substitute.Outside } fails { nix_store_os.local_store.Problem } {
+    let open: Vec<Wish> = wishes.to_vec()
+    // What was asked for already, and what to build with what it needs.
+    let seen: std.Set<str> = std.Set.new()
+    let build: std.Map<str, Vec<str>> = std.Map.new()
+    let fetch: Vec<str> = []
+    while !open.is_empty() {
+        // The outputs that are missing, for each wish.
+        let missing: Vec<(Wish, Vec<str>)> = []
+        let ask: Vec<str> = []
+        for wish in open {
+            let new: Vec<str> = []
+            for o in wish.outputs { if seen.insert("${wish.drv}!$o") { new.push(o.clone()) } }
+            if new.is_empty() { continue }
+            let drv = derivations.get(store, wish.drv)?
+            let paths: Vec<str> = []
+            for o in new {
+                let p = output_path(store.cfg, drv, wish.drv, o)?
+                if !store.is_valid(p) { paths.push(p) }
+            }
+            if paths.is_empty() { continue }
+            if settings.substitute && may_fetch(settings, drv, wish.drv)? { ask.append_move(paths.clone()) }
+            missing.push((wish.clone(), paths))
+        }
+        caches.ask(store.cfg, ask)?
+        let next: Vec<Wish> = []
+        for (wish, paths) in missing {
+            let drv = derivations.get(store, wish.drv)?
+            let all = settings.substitute && may_fetch(settings, drv, wish.drv)?
+            for p in paths {
+                if caches.offer(p) is .None { all = false }
+                if caches.has_failed(p) && !settings.fallback {
+                    fail nix_store_os.local_store.failed("some substitutes for the outputs of derivation '${wish.drv}' failed (usually happens due to networking issues); try '--fallback' to build derivation from source")
+                }
+            }
+            if all {
+                fetch.append_move(paths.clone())
+                continue
+            }
+            if build.contains(wish.drv) { continue }
+            let needs: Vec<str> = []
+            for input in drv.input_drvs {
+                let path = store.cfg.print_store_path(input.path)
+                needs.push(path.clone())
+                next.push(Wish { drv: path, outputs: input.outputs.clone() })
+            }
+            build.insert(wish.drv.clone(), needs)
+        }
+        open = next
+    }
+    Plan {
+        build: nix_store_os.local_store.in_order(build) catch { e => fail nix_store_os.local_store.failed("derivation '${e.name}' needs itself") },
+        fetch: caches.closure(store, fetch)?,
+    }
+}
+
+priv fn may_fetch(
+    settings: PlanSettings, drv: nix_store.derivations.Derivation, path: str,
+) -> bool fails { nix_store_os.local_store.Problem } {
+    if settings.always_allow_substitutes { return true }
+    nix_store.derivation_options.allows_substitutes(drv) catch { e => fail nix_store_os.local_store.failed("${e.message}\nwhile parsing derivation '$path'") }
+}
+
+/// Says what is going to happen, as Nix does.
+pub fn Plan.describe(plan: Plan, cfg: nix_store.store_dir_config.StoreDirConfig) -> str {
+    let out = ""
+    if plan.build.len() == 1 { out.push("this derivation will be built:\n") }
+    if plan.build.len() > 1 { out.push("these ${plan.build.len()} derivations will be built:\n") }
+    for d in plan.build { out.push("  $d\n") }
+    let n = plan.fetch.paths.len()
+    let packed = nix_util.util.render_size(plan.fetch.download_size.to_i64(), false)
+    let size = "($packed download, ${nix_util.util.render_size(plan.fetch.nar_size.to_i64(), false)} unpacked)"
+    if n == 1 { out.push("this path will be fetched $size:\n") }
+    if n > 1 { out.push("these $n paths will be fetched $size:\n") }
+    // By name, and paths with the same name by their hash.
+    let start = cfg.store_dir.len() + 1
+    let sorted = plan.fetch.paths.clone()
+    sorted.sort_by { a, b => a[start + 33..a.len()].cmp(b[start + 33..b.len()]).then(a.cmp(b)) }
+    for p in sorted { out.push("  $p\n") }
+    out
+}

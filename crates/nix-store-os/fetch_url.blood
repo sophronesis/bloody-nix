@@ -1,0 +1,98 @@
+namespace nix_store_os.fetch_url
+
+// `builtin:fetchurl`: a derivation that is a download. Nix does it itself, without a builder, so that a system
+// can start from nothing but hashes: `src/libstore/builtins/fetchurl.cc`.
+
+/// How much an unpacked archive may be. Nobody checks what a server sends before it is unpacked.
+priv const MAX_BYTES: u64 = 16 << 30
+
+pub struct Order {
+    pub drv: nix_store.derivations.Derivation
+    /// The hash of a flat file, for the mirrors that have files by their hash.
+    pub hash: Option<nix_util.hash.Hash>
+    pub mirrors: Vec<str>
+    /// The store path of the output, and where its files are until the end of the build.
+    pub path: str
+    pub to: str
+    /// Where the download is for a moment.
+    pub file: str
+    /// What a builder could see of the machine: where it is, and where a builder finds it.
+    pub paths: Vec<(str, str)>
+}
+
+pub bundle Outside = { std.sys.Fs, std.os.Libc, nix_fetchers.remote.Remote }
+
+/// Makes the output. The result is what is wrong, or nothing. `go_on` is asked all the time.
+pub fn fetch(o: Order, go_on: () -> bool from { go_on }) -> str needs { Outside } {
+    let url: Option<str> = .None
+    let (unpack, runs) = (false, false)
+    for (name, value) in o.drv.env {
+        match name {
+            "url" => url = .Some(value.clone())
+            "unpack" => unpack = value == "1"
+            "executable" => runs = value == "1"
+            _ => {}
+        }
+    }
+    if !o.drv.is_fixed() { return "'${o.drv.builder}' must be a fixed-output or impure derivation" }
+    let main = url ?? return "'${o.drv.builder}' needs the variable 'url'"
+    if o.hash is .Some(h) {
+        for mirror in o.mirrors {
+            let base = if mirror.ends_with("/") { mirror.clone() } else { "$mirror/" }
+            let from = "$base${nix_util.hash.print_hash_algo(h.algo)}/${h.to_str(.Base16, false)}"
+            // One that does not have it is no problem.
+            if o.take(from, main, unpack, go_on) == "" { return o.finish(runs) }
+            if !go_on() { return "" }
+        }
+    }
+    let bad = o.take(main, main, unpack, go_on)
+    if bad == "" { o.finish(runs) } else { bad }
+}
+
+priv fn Order.finish(o: Order, runs: bool) -> str needs { std.os.Libc } {
+    if !runs { return "" }
+    nix_util_os.store_files.set_mode(o.to, 0o755) catch { e => return e.message.clone() }
+    ""
+}
+
+/// Downloads `url`. What it is depends on the URL in the derivation, also if it is from somewhere else.
+priv fn Order.take(o: Order, url: str, main: str, unpack: bool, go_on: () -> bool from { go_on }) -> str needs { Outside } {
+    let bad = o.download(url, go_on)
+    if bad != "" { return if unpack { bad } else { "\n… writing file \"${o.path}\"\n\nerror: $bad" } }
+    if !unpack {
+        nix_util_os.store_files.move_path(o.file, o.to) catch { e => return e.message.clone() }
+        return ""
+    }
+    let packed = std.sys.Fs.read(o.file) catch { e => return "reading file \"${e.path}\": ${e.kind.message()}" }
+    let _ = try { std.sys.Fs.remove(o.file)?; true } catch { std.sys.IoError { .. } => false }
+    let kind: nix_util.compression_algo.CompressionAlgo = if main.ends_with(".xz") { .Xz } else { .None }
+    let nar = nix_util.compression.decompress_with_limit(kind, packed, MAX_BYTES) catch { e => match e {
+        .Xz { err: .OutputTooLarge } | .OutputTooLarge => return "'$url' is more than $MAX_BYTES bytes when it is unpacked"
+        _ => return "input compression not recognized"
+    } }
+    nix_util_os.store_files.unpack(nar, o.to) catch { e => return e.message.clone() }
+    ""
+}
+
+priv fn Order.download(o: Order, url: str, go_on: () -> bool from { go_on }) -> str needs { Outside } {
+    let scheme = nix_util.url.VerbatimURL.Raw { url: url.clone() }.scheme() catch { nix_util.url.BadURL { .. } => return "URL '$url' doesn't have a scheme" }
+    let from = url.clone()
+    if std.text.ascii_lower_str(scheme) == "file" {
+        // This happens outside of the sandbox, but it must not see more than somebody inside.
+        let path = nix_util.url.percent_decode(url[scheme.len() + 1..url.len()].clone()) catch { e => return e.message(url) }
+        for host in ["//localhost/", "//127.0.0.1/", "///"] {
+            if path.starts_with(host) { path = path[host.len() - 1..path.len()].clone() }
+        }
+        let real = o.outside(path) ?? return "unable to download '$url': Could not read a file:// file (37) Could not open file $path"
+        from = "file://${nix_util.url.percent_encode(real, "/")}"
+    }
+    let request = nix_fetchers.remote.Request { url: from, file: o.file.clone(), ..nix_fetchers.remote.Request.default() }
+    nix_fetchers.remote.Remote.download_while(request, go_on).error
+}
+
+/// Where a path of the sandbox is on this machine, if it is something that a builder can see.
+priv fn Order.outside(o: Order, path: str) -> Option<str> {
+    for part in std.text.split(path, "/") { if part == ".." { return .None } }
+    for (from, to) in o.paths { if path == to || path.starts_with("$to/") { return .Some("$from${path[to.len()..path.len()]}") } }
+    .None
+}

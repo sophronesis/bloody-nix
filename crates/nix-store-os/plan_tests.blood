@@ -1,0 +1,170 @@
+namespace nix_store_os.plan
+
+// Tests for `nix_store_os.plan`. They use the servers of `substitute_tests.blood`.
+
+/// Writes a derivation to a store that is only there to be planned with. Its output has the name of `path_of`.
+pub fn derivation(
+    mut store: nix_store_os.local_store.LocalStore, name: str, inputs: [str], env: [(str, str)],
+) -> str needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem } {
+    let drvs: Vec<str> = [drv_of(i) for i in inputs]
+    drvs.sort()
+    let all: Vec<(str, str)> = env.to_vec()
+    all.push(("out", nix_store_os.substitute.path_of(name)))
+    let text = "Derive([(\"out\",\"${nix_store_os.substitute.path_of(name)}\",\"\",\"\")],[${std.text.join(["(\"$d\",[\"out\"])" for d in drvs], ",")}],[],\"x86_64-linux\",\"/bin/sh\",[],[${std.text.join(["(\"$k\",\"$v\")" for (k, v) in all], ",")}])"
+    let path = drv_of(name)
+    let refs: Vec<nix_store.store_path.StorePath> = []
+    for d in drvs { refs.push(store.parse(d)?) }
+    let info = nix_store.path_info.ValidPathInfo {
+        path: store.parse(path)?, deriver: .None, nar_hash: nix_util.hash.hash_str(.SHA256, text), references: refs, registration_time: 1,
+        nar_size: 0, ultimate: true, sigs: [], ca: .None,
+    }
+    nix_util_os.store_files.write_file(store.real(path), text, 0o444) catch { e => fail nix_store_os.local_store.failed(e.message) }
+    store.register([nix_store_os.sqlite_store.Registration { info: info, outputs: [("out", nix_store_os.substitute.path_of(name))] }])?
+    path
+}
+
+pub fn drv_of(name: str) -> str { nix_store_os.substitute.path_of("$name.drv") }
+
+priv fn names(paths: [str]) -> str { std.text.join([p["/nix/store/".len() + 33..p.len()].clone() for p in paths], " ") }
+
+priv fn usual() -> PlanSettings { PlanSettings { substitute: true, always_allow_substitutes: false, fallback: false } }
+
+/// What a plan would do for one derivation: what it builds, and what it fetches.
+priv fn planned(
+    store: nix_store_os.local_store.LocalStore, settings: PlanSettings, wishes: [str],
+) -> (str, str) needs { nix_store_os.substitute.Outside } fails { nix_store_os.local_store.Problem } {
+    let c = nix_store_os.substitute.new_caches(
+        nix_store_os.substitute.CacheSettings { substituters: ["http://a", "http://b"], trusted_public_keys: [], require_sigs: false, fallback: false },
+        store.places,
+    )
+    let d = new_derivations()
+    let plan = make_plan(store, mut c, mut d, settings, [Wish { drv: drv_of(w), outputs: ["out"] } for w in wishes])?
+    (names(plan.build), names(plan.fetch.paths))
+}
+
+/// `app` needs `lib` and `tool`, and `tool` needs `lib` and `compiler`.
+pub fn write_all(mut store: nix_store_os.local_store.LocalStore) needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem } {
+    let _ = derivation(mut store, "compiler", [], [])?
+    let _ = derivation(mut store, "lib", ["compiler"], [])?
+    let _ = derivation(mut store, "tool", ["lib", "compiler"], [])?
+    let _ = derivation(mut store, "app", ["lib", "tool"], [("allowSubstitutes", "")])?
+}
+
+test "plan: what no cache has is built, in the right order" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = nix_store_os.substitute.new_servers("plan_build")?
+        provide { nix_store_os.substitute.Servers(dir) } {
+            let store = nix_store_os.local_store.open(nix_store_os.local_store.places_below(dir), false)?
+            defer store.close()
+            write_all(mut store)?
+            assert planned(store, usual(), ["app"])? == ("compiler.drv lib.drv tool.drv app.drv", "")
+            assert planned(store, usual(), ["lib", "lib", "compiler"])? == ("compiler.drv lib.drv", "")
+            assert planned(store, usual(), [])? == ("", "")
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "plan: what a cache has is fetched, and what it needs is not built" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = nix_store_os.substitute.new_servers("plan_fetch")?
+        for (name, refs) in [("app", ["tool"].to_vec()), ("tool", ["lib"].to_vec()), ("lib", [])] { nix_store_os.substitute.publish(dir, "a", name, refs)? }
+        provide { nix_store_os.substitute.Servers(dir) } {
+            let store = nix_store_os.local_store.open(nix_store_os.local_store.places_below(dir), false)?
+            defer store.close()
+            write_all(mut store)?
+            // `app` does not want to come from a cache, unless the user insists.
+            assert planned(store, usual(), ["app"])? == ("app.drv", "lib tool")
+            assert planned(store, PlanSettings { always_allow_substitutes: true, ..usual() }, ["app"])? == ("", "lib tool app")
+            assert planned(store, PlanSettings { substitute: false, ..usual() }, ["app"])? == ("compiler.drv lib.drv tool.drv app.drv", "")
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "plan: a path of which a part is missing is built" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = nix_store_os.substitute.new_servers("plan_hole")?
+        // The cache has `tool`, but not the `lib` that it refers to.
+        nix_store_os.substitute.publish(dir, "a", "tool", ["lib"])?
+        nix_store_os.substitute.publish(dir, "a", "compiler", [])?
+        provide { nix_store_os.substitute.Servers(dir) } {
+            let store = nix_store_os.local_store.open(nix_store_os.local_store.places_below(dir), false)?
+            defer store.close()
+            write_all(mut store)?
+            assert planned(store, usual(), ["app"])? == ("lib.drv tool.drv app.drv", "compiler")
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "plan: nothing happens for what is there" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = nix_store_os.substitute.new_servers("plan_there")?
+        nix_store_os.substitute.publish(dir, "a", "lib", [])?
+        provide { nix_store_os.substitute.Servers(dir) } {
+            let store = nix_store_os.local_store.open(nix_store_os.local_store.places_below(dir), false)?
+            defer store.close()
+            write_all(mut store)?
+            let settings = nix_store_os.substitute.CacheSettings { substituters: ["http://a"], trusted_public_keys: [], require_sigs: false, fallback: false }
+            let c = nix_store_os.substitute.new_caches(settings, store.places)
+            let lib = [nix_store_os.substitute.path_of("lib")]
+            c.fetch(mut store, c.closure(store, lib)?.paths)?
+            assert planned(store, usual(), ["lib"])? == ("", "")
+            assert planned(store, usual(), ["tool"])? == ("compiler.drv tool.drv", "")
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+/// The error of a plan, or an empty text.
+priv fn problem_of(
+    store: nix_store_os.local_store.LocalStore, mut c: nix_store_os.substitute.Caches, wish: Wish,
+) -> str needs { nix_store_os.substitute.Outside } {
+    let d = new_derivations()
+    let done: Result<Plan, nix_store_os.local_store.Problem> = try { .Ok(make_plan(store, mut c, mut d, usual(), [wish.clone()])?) } catch { e => .Err(e) }
+    if done is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "plan: what is refused" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let dir = nix_store_os.substitute.new_servers("plan_refused")?
+        for name in ["lib", "tool"] { nix_store_os.substitute.publish(dir, "a", name, [])? }
+        std.sys.Fs.write("$dir/a/nar/lib.nar", nix_util.nar.dump_bytes("something else"))?
+        provide { nix_store_os.substitute.Servers(dir) } {
+            let store = nix_store_os.local_store.open(nix_store_os.local_store.places_below(dir), false)?
+            defer store.close()
+            write_all(mut store)?
+            let settings = nix_store_os.substitute.CacheSettings { substituters: ["http://a"], trusted_public_keys: [], require_sigs: false, fallback: false }
+            let c = nix_store_os.substitute.new_caches(settings, store.places)
+            let (lib, tool, none) = (drv_of("lib"), drv_of("tool"), drv_of("none"))
+            assert problem_of(store, mut c, Wish { drv: none.clone(), outputs: ["out"] }) == "path '$none' is required, but there is no substituter that can build it"
+            assert problem_of(store, mut c, Wish { drv: lib.clone(), outputs: ["dev"] }) == "derivation '$lib' does not have output 'dev'"
+            // A cache that lies is no reason to build silently.
+            c.fetch(mut store, c.closure(store, [nix_store_os.substitute.path_of("lib"), nix_store_os.substitute.path_of("tool")])?.paths)?
+            assert problem_of(store, mut c, Wish { drv: tool.clone(), outputs: ["out"] }) == ""
+            assert problem_of(store, mut c, Wish { drv: lib.clone(), outputs: ["out"] }).starts_with("some substitutes for the outputs of derivation '$lib' failed")
+            let output = nix_store_os.substitute.path_of("tool")
+            assert problem_of(store, mut c, Wish { drv: output.clone(), outputs: ["out"] }) == "path '$output' is not a derivation"
+        }
+        nix_store_os.local_store.remove_files(dir)?
+    }
+}
+
+test "plan: how it is told" {
+    let cfg = nix_store.store_dir_config.default_config()
+    let a = "/nix/store/${"b".repeat(32)}-a"
+    let b = "/nix/store/${"a".repeat(32)}-b"
+    let one = "/nix/store/${"a".repeat(32)}-a"
+    let plan = Plan { build: [], fetch: nix_store_os.substitute.Fetch.default() }
+    assert plan.describe(cfg) == ""
+    plan.build = ["$b.drv"]
+    plan.fetch.paths = [a.clone()]
+    plan.fetch.download_size = 1536 * 1024
+    plan.fetch.nar_size = 3 * 1024 * 1024 + 512 * 1024
+    assert plan.describe(cfg) == "this derivation will be built:\n  $b.drv\nthis path will be fetched (1.5 MiB download, 3.5 MiB unpacked):\n  $a\n"
+    // Derivations in the order in which they are built, paths by name.
+    plan.build = ["$b.drv", "$a.drv"]
+    plan.fetch.paths = [b.clone(), a.clone(), one.clone()]
+    assert plan.describe(cfg) == "these 2 derivations will be built:\n  $b.drv\n  $a.drv\nthese 3 paths will be fetched (1.5 MiB download, 3.5 MiB unpacked):\n  $one\n  $a\n  $b\n"
+}

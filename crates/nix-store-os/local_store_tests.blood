@@ -1,0 +1,276 @@
+namespace nix_store_os.local_store
+
+// Tests for `nix_store_os.local_store`. The store paths, hashes and the signature come from Nix 2.35.6.
+
+/// An empty directory for one test.
+priv fn empty_dir(name: str) -> str needs { Disk } fails { Problem, std.sys.IoError } {
+    let dir = "/tmp/bloody_nix_local_store_$name"
+    remove_files(dir)?
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+/// What a store says when it cannot be opened, or an empty text.
+priv fn why_not(places: Places) -> str needs { Disk } {
+    let opened: Result<LocalStore, Problem> = try { .Ok(open(places, false)?) } catch { e => .Err(e) }
+    match move opened {
+        .Ok(s) => {
+            s.close()
+            ""
+        }
+        .Err(e) => e.message
+    }
+}
+
+priv fn problem_of(address: str) -> str {
+    let p: Result<Places, Problem> = try { .Ok(parse_address(address)?) } catch { e => .Err(e) }
+    if p is .Err(e) { e.message } else { "" }
+}
+
+test "local store: the address of a store" {
+    let p = parse_address("local?root=/a/b")?
+    assert p == places_below("/a/b")
+    assert p.store_dir == "/nix/store"
+    assert p.real_dir == "/a/b/nix/store"
+    assert p.state_dir == "/a/b/nix/var/nix"
+    assert p.log_dir == "/a/b/nix/var/log/nix"
+    for same in ["/a/b", "/a/b/", "local:///a/b", "local?root=/a/b//", "local://?root=/a/b", "local?root=%2Fa%2Fb"] { assert parse_address(same)? == p }
+    let other = parse_address("local?root=/a&store=/s&real=/r&state=/t&log=/l")?
+    assert other == Places { store_dir: "/s", real_dir: "/r", state_dir: "/t", log_dir: "/l" }
+}
+
+test "local store: addresses that are refused" {
+    // The store of the machine is for programs that have proved themselves.
+    for uri in ["auto", "daemon", ""] { assert problem_of(uri) == "the store '$uri' is not supported here, use 'local?root=<dir>'" }
+    for uri in ["local", "local?root=", "local?root=a/b", "local?root=/"] {
+        assert problem_of(uri) == "the store '$uri' has no directory of its own, use 'local?root=<dir>' with an absolute path"
+    }
+    assert problem_of("ssh://host") == "don't know how to open Nix store with scheme 'ssh'"
+    assert problem_of("https://example.org") == "don't know how to open Nix store with scheme 'https'"
+    assert problem_of("local?root=/a&trusted=1") == "unknown setting 'trusted' for the store 'local?root=/a&trusted=1'"
+}
+
+test "local store: only one program at a time" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let dir = empty_dir("lock")?
+        let places = places_below(dir)
+        let s = open(places, false)?
+        let second = why_not(places)
+        s.close()
+        assert second == "the store is used by another program (it holds a lock on \"$dir/nix/var/nix/db/big-lock\")"
+        assert why_not(places) == ""
+        assert std.sys.Fs.read_text("$dir/nix/var/nix/db/schema")? == "10"
+        std.sys.Fs.write("$dir/nix/var/nix/db/schema", ["9".byte(0)])?
+        assert why_not(places) == "current Nix store schema is version 9, but only 10 is supported"
+        remove_files(dir)?
+    }
+}
+
+priv const SRC: str = "/nix/store/0bxkg0zprhk1nf3yxl5ivl9bjhzi48z3-src"
+priv const X: str = "/nix/store/lfngsssysp6h1v4ccqg23c52s9sjl779-x"
+priv const REFS: str = "/nix/store/l67wyi7jibllvkgpffh80lpmz87qsa8p-refs"
+
+/// A store with three texts, of which one refers to the others.
+priv fn with_texts(name: str) -> LocalStore needs { Disk } fails { Problem, std.sys.IoError } {
+    let s = open(places_below(empty_dir(name)?), false)?
+    let done: Result<(), Problem> = try {
+        let a = s.put_text(SRC, "text", [], [])?
+        let b = s.put_text(X, "y", [], [])?
+        let c = s.put_text(REFS, "see $SRC and $X", [SRC.clone(), X.clone()], [])?
+        .Ok(s.register([a, b, c])?)
+    } catch { e => .Err(e) }
+    if done is .Err(e) {
+        s.close()
+        fail e
+    }
+    move s
+}
+
+test "local store: texts and what they refer to" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let s = with_texts("texts")?
+        defer s.close()
+        assert s.is_valid(REFS)
+        assert !s.is_valid("/nix/store/0bxkg0zprhk1nf3yxl5ivl9bjhzi48z3-other")
+        let info = s.info(REFS)?
+        assert info.nar_hash.to_str(.SRI, true) == "sha256-ukXjbcjo7G9DT5gYQJHQ6EGkSQM6I72VhNr4Rvc6SUE="
+        assert info.nar_size == 216
+        assert [s.cfg.print_store_path(r) for r in info.references] == [SRC.clone(), X.clone()]
+        assert !info.ultimate
+        assert info.registration_time > 1700000000
+        assert info.ca is .Some(ca) && ca.render() == "text:sha256:12dmzc780ksl0j3hs5vv4iacfwvj74ka3fky6hmbk933z9dzdbhs"
+        assert s.real(SRC) == "/tmp/bloody_nix_local_store_texts$SRC"
+        assert std.sys.Fs.read_text(s.real(SRC))? == "text"
+        assert (std.sys.Fs.lstat(s.real(SRC))?.mode & 0o7777) == 0o444
+        let all = s.closure([REFS.clone()])?
+        all.sort()
+        assert all == [SRC.clone(), REFS.clone(), X.clone()].to_vec()
+        assert s.closure([SRC.clone(), SRC.clone()])? == [SRC.clone()].to_vec()
+        remove_files("/tmp/bloody_nix_local_store_texts")?
+    }
+}
+
+priv fn first_look() -> nix_store.path_info.ValidPathInfo needs { Disk } fails { Problem, std.sys.IoError } {
+    let s = with_texts("again")?
+    defer s.close()
+    s.info(REFS)?
+}
+
+test "local store: a store is still the same after it was closed" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let before = first_look()?
+        let s = open(places_below("/tmp/bloody_nix_local_store_again"), false)?
+        defer s.close()
+        assert s.is_valid(X)
+        assert s.info(REFS)? == before
+        remove_files("/tmp/bloody_nix_local_store_again")?
+    }
+}
+
+/// The error of something that has to fail.
+priv fn error_of(done: Result<nix_store_os.sqlite_store.Registration, Problem>) -> str { if done is .Err(e) { e.message.clone() } else { "" } }
+
+test "local store: sources, and contents that do not belong to their name" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let s = open(places_below(empty_dir("sources")?), false)?
+        defer s.close()
+        let tree = nix_util.nar.dump_node_archive(.Directory { entries: [
+            nix_util.nar.NarEntry { name: "f", node: nix_util.nar.NarNode.Regular { executable: false, contents: std.bytes.of_str("hello") } },
+            nix_util.nar.NarEntry { name: "sub", node: nix_util.nar.NarNode.Directory { entries: [
+                nix_util.nar.NarEntry { name: "y", node: nix_util.nar.NarNode.Regular { executable: true, contents: std.bytes.of_str("x") } },
+            ] } },
+        ] })?
+        let hello = nix_util.nar.dump_bytes("hello")
+        let a = s.put_source("/nix/store/izafs5mpj49ja1klaqvbil7fav09q66b-tree", tree, false)?
+        let b = s.put_source("/nix/store/55rlr5xql78vj5r1xpimlfvz0jzzlxn9-flat", hello, true)?
+        let c = s.put_source("/nix/store/2a768cx9r0c4i1anz8zibc09cah43qgc-file", hello, false)?
+        assert a.info.nar_hash.to_str(.SRI, true) == "sha256-HESUGb+1k03720Ew/g2Y0jcStTjH+LfekEZrSxRX6GE="
+        assert a.info.nar_size == 680
+        assert a.info.ca is .Some(ca) && ca.render() == "fixed:r:sha256:0qg8awa4nss6j3gbgy6772si4dyjk06zwc21vgxlv4xmpwcr8i0w"
+        assert b.info.ca is .Some(ca) && ca.render() == "fixed:sha256:094qif9n4cq4fdg459qzbhg1c6wywawwaaivx0k0x8xhbyx4vwic"
+        assert c.info.ca is .Some(ca) && ca.render() == "fixed:r:sha256:0sg9f58l1jj88w6pdrfdpj5x9b1zrwszk84j81zvby36q9whhhqa"
+        s.register([a, b, c])?
+        assert std.sys.Fs.read_text(s.real("/nix/store/izafs5mpj49ja1klaqvbil7fav09q66b-tree/f"))? == "hello"
+
+        let wrong: Result<nix_store_os.sqlite_store.Registration, Problem> = try { .Ok(s.put_text(SRC, "another text", [], [])?) } catch { e => .Err(e) }
+        assert error_of(wrong).starts_with("the contents of '$SRC' are not what its name says: they belong to '/nix/store/")
+        assert !std.sys.Fs.exists(s.real(SRC))?
+        let folder: Result<nix_store_os.sqlite_store.Registration, Problem> = try { .Ok(s.put_source(SRC, tree, true)?) } catch { e => .Err(e) }
+        assert error_of(folder) == "path '$SRC' should be a regular file"
+        let junk: Result<nix_store_os.sqlite_store.Registration, Problem> = try { .Ok(s.put_source(SRC, "junk", true)?) } catch { e => .Err(e) }
+        assert error_of(junk) == "path '$SRC' has no proper NAR"
+        remove_files("/tmp/bloody_nix_local_store_sources")?
+    }
+}
+
+test "local store: all new paths are registered, or none" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let s = open(places_below(empty_dir("none")?), false)?
+        defer s.close()
+        let a = s.put_text(SRC, "text", [], [])?
+        let c = s.put_text(REFS, "see $SRC and $X", [SRC.clone(), X.clone()], [])?
+        // `X` is missing.
+        let done: Result<(), Problem> = try { .Ok(s.register([a.clone(), c])?) } catch { e => .Err(e) }
+        assert done is .Err
+        assert !s.is_valid(SRC)
+        assert !s.is_valid(REFS)
+        s.register([a])?
+        assert s.is_valid(SRC)
+        // Files that nobody has registered are only in the way.
+        assert std.sys.Fs.exists(s.real(REFS))?
+        s.clear(REFS)?
+        assert !std.sys.Fs.exists(s.real(REFS))?
+        s.clear(REFS)?
+        remove_files("/tmp/bloody_nix_local_store_none")?
+    }
+}
+
+// A key that was made for this test, and what `nix store sign` made of it.
+priv const SECRET: str = "test-1:DABj0LxODljCnPlzEoNcFof+QH2a5HoyqcMxV90OFYLuvScetBBAo9cPerjOKjx/u811XucT52t9Al1eXEDVAg=="
+priv const SIGNATURE: str = "test-1:5gDWW8ibu38vizhgESKKswvD/kwBOODdPxm+MpjPAQED2oxWASblOPzCp3MwddZRe9qvVMUfTynxCeZyj22qDw=="
+
+test "local store: what was built here is trusted and signed" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let s = with_texts("signed")?
+        defer s.close()
+        let file = "/tmp/bloody_nix_local_store_signed/key"
+        nix_util_os.store_files.write_file(file, "$SECRET\n", 0o600)?
+        let keys = read_keys([file.clone()])?
+        assert keys.len() == 1
+        s.trust(SRC, keys)?
+        let info = s.info(SRC)?
+        assert info.ultimate
+        assert [sig.format() for sig in info.sigs] == [SIGNATURE.clone()]
+        // Once is enough.
+        s.trust(SRC, keys)?
+        assert s.info(SRC)? == info
+        s.trust(X, [])?
+        assert s.info(X)?.ultimate
+        assert s.info(X)?.sigs.is_empty()
+        assert !s.info(REFS)?.ultimate
+        // The database knows it too.
+        s.infos.clear()
+        assert s.info(SRC)? == info
+
+        nix_util_os.store_files.write_file(file, "no key", 0o600)?
+        let bad: Result<Vec<nix_store.named_key.NamedSecretKey>, Problem> = try { .Ok(read_keys([file.clone()])?) } catch { e => .Err(e) }
+        assert bad is .Err
+        let none: Result<Vec<nix_store.named_key.NamedSecretKey>, Problem> = try { .Ok(read_keys(["$file.none"])?) } catch { e => .Err(e) }
+        assert (if none is .Err(e) { e.message } else { "" }) == "opening file \"$file.none\": No such file or directory"
+        remove_files("/tmp/bloody_nix_local_store_signed")?
+    }
+}
+
+/// What `add_root` says, or an empty text.
+priv fn root_problem(s: LocalStore, link: str) -> str needs { Disk } {
+    let done: Result<(), Problem> = try { .Ok(s.add_root(link, SRC)?) } catch { e => .Err(e) }
+    if done is .Err(e) { e.message } else { "" }
+}
+
+test "local store: links that keep a path" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live } {
+        let s = with_texts("roots")?
+        defer s.close()
+        let dir = "/tmp/bloody_nix_local_store_roots"
+        s.add_root("$dir/result", X)?
+        s.add_root("$dir/result", SRC)?
+        assert std.sys.Fs.read_link("$dir/result")? == SRC
+        let auto = std.sys.Fs.list("$dir/nix/var/nix/gcroots/auto")?
+        assert auto.len() == 1
+        assert auto[0].name == nix_util.hash.hash_str(.SHA1, "$dir/result").to_str(.Nix32, false)
+        assert std.sys.Fs.read_link("$dir/nix/var/nix/gcroots/auto/${auto[0].name}")? == "$dir/result"
+        // Something else stays as it is.
+        std.sys.Fs.symlink("/elsewhere", "$dir/other")?
+        nix_util_os.store_files.write_file("$dir/file", "x", 0o644)?
+        for name in ["other", "file", "nix"] { assert root_problem(s, "$dir/$name") == "cannot create symlink \"$dir/$name\"; already exists" }
+        assert std.sys.Fs.read_link("$dir/other")? == "/elsewhere"
+        let why = "in the Nix store is forbidden (are you running nix-build inside the store?)"
+        assert root_problem(s, "/nix/store/x") == "creating a garbage collector root (\"/nix/store/x\") $why"
+        remove_files(dir)?
+    }
+}
+
+priv fn needs(pairs: [(str, [str])]) -> std.Map<str, Vec<str>> {
+    let out: std.Map<str, Vec<str>> = std.Map.new()
+    for (name, others) in pairs { out.insert(name.clone(), others.to_vec()) }
+    out
+}
+
+test "local store: everything comes after what it needs" {
+    assert in_order(needs([]))?.is_empty()
+    assert std.text.join(in_order(needs([("a", ["b", "c"]), ("b", ["d"]), ("c", ["d"]), ("d", [])]))?, " ") == "d b c a"
+    // What is needed but not asked for is left out, and a path may refer to itself.
+    assert std.text.join(in_order(needs([("b", ["x", "a"]), ("a", ["y"])]))?, " ") == "a b"
+    // Many of them, one after the other, need no stack.
+    let long: std.Map<str, Vec<str>> = std.Map.new()
+    for i in 0..20000u64 { long.insert("${i + 100000}", ["${i + 100001}"].to_vec()) }
+    let order = in_order(long)?
+    assert order.len() == 20000
+    assert order[0] == "119999"
+    assert order[19999] == "100000"
+}
+
+test "local store: things that need each other have no order" {
+    let bad: Result<Vec<str>, Cycle> = try { .Ok(in_order(needs([("a", ["b"]), ("b", ["c"]), ("c", ["b"])]))?) } catch { e => .Err(e) }
+    assert bad is .Err(e) && e == Cycle { name: "b", from: "c" }
+}

@@ -1,0 +1,560 @@
+namespace nix_store_os.realise
+
+// Builds derivations, those first that others need, and several next to each other if the user allows it:
+// `Worker` and `DerivationBuildingGoal` in `src/libstore/build`. This thread is the only one that uses the
+// database. It gives jobs to other threads, and registers what they have made.
+
+/// What building needs: the store, the sandbox, and threads.
+pub bundle Workshop = { nix_store_os.build_job.Workshop, std.sys.Env, std.tasks.Tasks }
+
+/// Nix's settings with these names, and what comes from the machine.
+pub struct BuildSettings {
+    pub system: str
+    pub extra_platforms: Vec<str>
+    pub system_features: Vec<str>
+    /// How many processors a builder may use.
+    pub cores: u64
+    pub max_jobs: u64
+    pub sandbox_paths: Vec<str>
+    /// Whether some system calls are not for builders.
+    pub filter_syscalls: bool
+    pub shm_size: str
+    /// Files with keys that sign what is built.
+    pub secret_key_files: Vec<str>
+    pub keep_going: bool
+    /// The derivations that are there already, and that are built again to see if the same comes out.
+    pub check: Vec<str>
+    pub job: nix_store_os.build_job.JobSettings
+    /// Whether the user would allow builds without a sandbox.
+    pub relaxed: bool
+    /// The variables of this program, for fixed outputs that want some of them.
+    pub ambient: std.sys.EnvMap
+}
+
+/// What building needs again and again.
+priv struct Site {
+    settings: BuildSettings
+    tools: nix_builder.linux_sandbox.Tools
+    /// What every builder sees: where it is, and where the builder finds it.
+    paths: Vec<(str, str)>
+    keys: Vec<nix_store.named_key.NamedSecretKey>
+}
+
+/// How far the derivations of a plan are.
+priv struct Progress {
+    /// Which derivations need one, and how many others one still waits for.
+    users: std.Map<str, Vec<str>>
+    waits: std.Map<str, u64>
+    /// Those that can start, the next one at the end.
+    ready: Vec<str>
+    /// How many of the derivations that one needs have failed.
+    failed_needs: std.Map<str, u64>
+    failed: std.Set<str>
+    done: std.Set<str>
+    status: u8
+}
+
+/// What building has come to.
+pub struct Outcome {
+    /// What the program ends with. It is zero if everything is there now.
+    pub status: u8
+    /// The derivations that have been built.
+    pub done: std.Set<str>
+}
+
+priv fn problem(message: str) -> nix_store_os.local_store.Problem { nix_store_os.local_store.Problem { message: message.clone() } }
+priv fn as_failure(p: nix_store_os.local_store.Problem) -> nix_store_os.build_job.Failure { nix_store_os.build_job.failed(p.message) }
+
+pub fn show_error(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(nix_store_os.build_job.error_text(message)) }
+
+/// Builds derivations. Errors go to the user.
+pub fn build(
+    mut store: nix_store_os.local_store.LocalStore, mut derivations: nix_store_os.plan.Derivations, settings: BuildSettings, drvs: [str],
+) -> Outcome needs { Workshop } fails { nix_store_os.local_store.Problem } {
+    if drvs.is_empty() { return Outcome { status: 0, done: std.Set.new() } }
+    let tools = nix_builder.linux_sandbox.find_tools(settings.filter_syscalls) catch { e => fail problem(e.message) }
+    for w in tools.warnings { std.sys.Stdio.eprintln("warning: $w") }
+    let site = Site {
+        settings: settings.clone(), tools: tools, paths: sandbox_paths(mut store, settings)?, keys: nix_store_os.local_store.read_keys(settings.secret_key_files)?,
+    }
+    let progress = begin(mut store, mut derivations, drvs)?
+    let jobs: std.sync.Channel<nix_store_os.build_job.Job> = std.sync.Channel.unbounded()
+    let results: std.sync.Channel<nix_store_os.build_job.Made> = std.sync.Channel.unbounded()
+    let stop = std.sync.Atomic.new(false)
+    // Without a single job, there is still somebody who says so.
+    let team = std.num.clamp(settings.max_jobs, 1, drvs.len())
+    let done = scope {
+        let workers = fork { std.tasks.for_n_unordered(team, team, { _ => work_on(site, jobs, results, stop) }) }
+        let result: Result<(), nix_store_os.local_store.Problem> = try {
+            .Ok(direct(mut store, mut derivations, site, mut progress, team, jobs, results, stop)?)
+        } catch { e => .Err(e) }
+        // Whatever has happened, nobody waits for more.
+        if result is .Err(_) { stop.store(true, .Relaxed) }
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move workers)
+        result
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+    let _ = std.sync.Atomic.into_inner(move stop)
+    if done is .Err(e) { fail e }
+    Outcome { status: progress.status, done: std.mem.take(mut progress.done) }
+}
+
+/// What each thread does. Every job gets an answer, because `direct` waits for as many as it has given away.
+priv fn work_on(
+    site: Site, jobs: std.sync.Channel<nix_store_os.build_job.Job>, results: std.sync.Channel<nix_store_os.build_job.Made>,
+    stop: std.sync.Atomic<bool>,
+) needs { nix_store_os.build_job.Workshop } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let _ = results.send(job.work(site.tools, site.settings.job, stop))
+    }
+}
+
+/// Finds out which derivations can be built at once.
+priv fn begin(
+    mut store: nix_store_os.local_store.LocalStore, mut derivations: nix_store_os.plan.Derivations, drvs: [str],
+) -> Progress needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem } {
+    let p = Progress {
+        users: std.Map.new(), waits: std.Map.new(), ready: [], failed_needs: std.Map.new(), failed: std.Set.new(), done: std.Set.new(), status: 0,
+    }
+    let all: std.Set<str> = std.Set.new()
+    for d in drvs { all.insert(d.clone()) }
+    for d in drvs {
+        let n: u64 = 0
+        for input in derivations.get(store, d)?.input_drvs {
+            let path = store.cfg.print_store_path(input.path)
+            if !all.contains(path) { continue }
+            n += 1
+            let others = p.users.lookup(path) ?? []
+            others.push(d.clone())
+            p.users.insert(path, others)
+        }
+        p.waits.insert(d.clone(), n)
+        if n == 0 { get_ready(mut p, d) }
+    }
+    p
+}
+
+/// Puts a derivation where its name belongs: Nix looks at them in this order, too.
+priv fn get_ready(mut p: Progress, drv_path: str) {
+    let key = sort_key(drv_path)
+    let (low, high) = (0u64, p.ready.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if sort_key(p.ready[middle]) > key { low = middle + 1 } else { high = middle }
+    }
+    p.ready.insert(low, drv_path.clone()) catch { std.NotFound { .. } => p.ready.push(drv_path.clone()) }
+}
+
+/// The name of a store path before its hash.
+priv fn sort_key(path: str) -> str {
+    let start = (std.bytes.rfind_byte(path, '/') ?? 0) + nix_store.store_path.HASH_LEN + 1
+    "${path[std.num.min(start, path.len())..path.len()]} $path"
+}
+
+/// Hands out jobs and takes back what they have made, until there is nothing left to do.
+priv fn direct(
+    mut store: nix_store_os.local_store.LocalStore, mut derivations: nix_store_os.plan.Derivations, site: Site, mut progress: Progress,
+    team: u64, jobs: std.sync.Channel<nix_store_os.build_job.Job>, results: std.sync.Channel<nix_store_os.build_job.Made>,
+    stop: std.sync.Atomic<bool>,
+) needs { Workshop } fails { nix_store_os.local_store.Problem } {
+    let running: u64 = 0
+    loop {
+        while running < team && (progress.status == 0 || site.settings.keep_going) {
+            let drv_path = progress.ready.pop() ?? break
+            let job: Result<nix_store_os.build_job.Job, nix_store_os.build_job.Failure> = try {
+                .Ok(prepare(mut store, mut derivations, site, drv_path)?)
+            } catch { e => .Err(e) }
+            match move job {
+                .Ok(j) => {
+                    let _ = jobs.send(move j)
+                    running += 1
+                }
+                .Err(e) => fail_one(mut progress, mut store, mut derivations, site.settings.keep_going, drv_path, e)?
+            }
+        }
+        if progress.status != 0 && !site.settings.keep_going { stop.store(true, .Relaxed) }
+        if running == 0 { return }
+        let made = results.recv() catch { std.sync.ChannelClosed { .. } => return }
+        running -= 1
+        let accepted: Result<(), nix_store_os.build_job.Failure> = try {
+            let drv = derivations.get(store, made.drv_path) catch { e => fail as_failure(e) }
+            .Ok(accept(mut store, site.keys, drv, made)?)
+        } catch { e => .Err(e) }
+        match accepted {
+            .Ok(_) => finish_one(mut progress, made.drv_path)
+            .Err(e) => if progress.status == 0 || site.settings.keep_going {
+                fail_one(mut progress, mut store, mut derivations, site.settings.keep_going, made.drv_path, e)?
+            }
+        }
+    }
+}
+
+/// A derivation is there now, so others can start.
+priv fn finish_one(mut p: Progress, drv_path: str) {
+    p.done.insert(drv_path.clone())
+    for user in p.users.lookup(drv_path) ?? [] {
+        let left = (p.waits.lookup(user) ?? 1) - 1
+        p.waits.insert(user.clone(), left)
+        if left == 0 && !p.failed_needs.contains(user) { get_ready(mut p, user) }
+    }
+}
+
+/// A derivation is not going to be there, and neither is anything that needs it.
+priv fn fail_one(
+    mut p: Progress, mut store: nix_store_os.local_store.LocalStore, mut derivations: nix_store_os.plan.Derivations, keep_going: bool,
+    drv_path: str, why: nix_store_os.build_job.Failure,
+) needs { nix_store_os.local_store.Disk, std.sys.Stdio } fails { nix_store_os.local_store.Problem } {
+    show_error(why.message)
+    // Nix puts all kinds of failures into one number.
+    p.status = if p.status == 0 || p.status == 1 { why.status } else if why.status == 1 { p.status } else { p.status | why.status }
+    p.failed.insert(drv_path.clone())
+    let open: Vec<str> = [drv_path.clone()]
+    let i: u64 = 0
+    while i < open.len() {
+        let one = open[i].clone()
+        i += 1
+        for user in p.users.lookup(one) ?? [] {
+            if p.failed.contains(user) { continue }
+            let left = (p.waits.lookup(user) ?? 1) - 1
+            p.waits.insert(user.clone(), left)
+            let n = (p.failed_needs.lookup(user) ?? 0) + 1
+            p.failed_needs.insert(user.clone(), n)
+            // The others may still work, and then the message says how many did not.
+            if keep_going && left > 0 { continue }
+            p.failed.insert(user.clone())
+            let drv = derivations.get(store, user)?
+            let reason = if n == 1 { "1 dependency failed" } else { "$n dependencies failed" }
+            show_error(nix_store_os.build_job.cannot_build(user, reason, outputs_of(store, drv, user)?))
+            open.push(user.clone())
+        }
+    }
+}
+
+priv fn outputs_of(
+    store: nix_store_os.local_store.LocalStore, drv: nix_store.derivations.Derivation, drv_path: str,
+) -> Vec<(str, str)> fails { nix_store_os.local_store.Problem } {
+    [(o.name.clone(), nix_store_os.plan.output_path(store.cfg, drv, drv_path, o.name)?) for o in drv.outputs]
+}
+
+// ---- before a build ----
+
+/// Something that every builder sees.
+priv struct Shown {
+    inside: str
+    outside: str
+    /// The store path that it is a part of, or nothing.
+    path: str
+    /// Whether it may be missing.
+    is_optional: bool
+}
+
+/// Reads a word of the setting for that: `<inside>=<outside>`, or one path for both, and a question mark at the
+/// end if it may be missing.
+priv fn read_shown(word: str, store_dir: str) -> Shown {
+    let is_optional = word.ends_with("?")
+    let parts = std.text.splitn(if is_optional { word[0..word.len() - 1].clone() } else { word.clone() }, "=", 2)
+    let outside = parts[parts.len() - 1].clone()
+    let path = ""
+    if outside.starts_with("$store_dir/") {
+        path = outside[0..std.bytes.find_byte(outside, store_dir.len() + 1, outside.len(), '/')].clone()
+    }
+    Shown { inside: parts[0].clone(), outside: outside, path: path, is_optional: is_optional }
+}
+
+/// The store paths that every builder should see, but that neither the store nor this machine has.
+pub fn lacking(store: nix_store_os.local_store.LocalStore, settings: BuildSettings) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for word in settings.sandbox_paths {
+        let s = read_shown(word, store.cfg.store_dir)
+        if s.path == "" || s.is_optional || store.is_valid(s.path) { continue }
+        if !(std.sys.Fs.exists(s.outside) catch { std.sys.IoError { .. } => false }) { out.push(s.path.clone()) }
+    }
+    out
+}
+
+/// What every builder sees: where it is, and where the builder finds it.
+priv fn sandbox_paths(
+    mut store: nix_store_os.local_store.LocalStore, settings: BuildSettings,
+) -> Vec<(str, str)> needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem } {
+    let out: Vec<(str, str)> = []
+    for word in settings.sandbox_paths {
+        let s = read_shown(word, store.cfg.store_dir)
+        if s.path != "" && store.is_valid(s.path) {
+            for p in store.closure([s.path.clone()])? { out.push((store.real(p), p.clone())) }
+            out.push((store.real(s.outside), s.inside.clone()))
+            continue
+        }
+        // Something of the machine itself, for example a shell that needs nothing else.
+        let there = std.sys.Fs.exists(s.outside) catch { e => fail problem("getting status of \"${e.path}\": ${e.kind.message()}") }
+        if there {
+            if s.path != "" { out.push((s.path.clone(), s.path.clone())) }
+            out.push((s.outside.clone(), s.inside.clone()))
+        } else if !s.is_optional {
+            fail problem("\n… while setting up the build environment\n\nerror: getting attributes of path \"${s.outside}\": No such file or directory")
+        }
+    }
+    out
+}
+
+/// Collects everything that a build needs to know.
+priv fn prepare(
+    mut store: nix_store_os.local_store.LocalStore, mut derivations: nix_store_os.plan.Derivations, site: Site, drv_path: str,
+) -> nix_store_os.build_job.Job needs { nix_store_os.local_store.Disk } fails { nix_store_os.build_job.Failure } {
+    let s = site.settings
+    let drv = derivations.get(store, drv_path) catch { e => fail as_failure(e) }
+    let options = nix_store.derivation_options.parse(drv) catch { e => fail nix_store_os.build_job.failed("${e.message}\nwhile parsing derivation '$drv_path'") }
+    let outputs = outputs_of(store, drv, drv_path) catch { e => fail as_failure(e) }
+    can_build(s, drv_path, drv, options)?
+
+    let missing = [name.clone() for (name, path) in outputs if !store.is_valid(path)]
+    let check: Vec<(str, nix_util.hash.Hash)> = []
+    if s.check.contains(drv_path) {
+        if !missing.is_empty() {
+            fail nix_store_os.build_job.failed("""
+                some outputs of '$drv_path' are not valid, so checking is not possible
+                Hint: --rebuild and --check error if the derivation was not previously built and cannot be substituted.
+                      Remove it to perform a fresh build, or use --repair to rewrite missing or corrupted builds in the store.
+                """)
+        }
+        for (name, path) in outputs { check.push((name.clone(), (store.info(path) catch { e => fail as_failure(e) }).nar_hash)) }
+    }
+
+    let roots = [store.cfg.print_store_path(p) for p in drv.input_srcs]
+    for input in drv.input_drvs {
+        let path = store.cfg.print_store_path(input.path)
+        let other = derivations.get(store, path) catch { e => fail as_failure(e) }
+        for o in input.outputs { roots.push(nix_store_os.plan.output_path(store.cfg, other, path, o) catch { e => fail as_failure(e) }) }
+    }
+    for r in roots { if !store.is_valid(r) { fail nix_store_os.build_job.failed("dependency '$r' of '$drv_path' does not exist") } }
+    let inputs = store.closure(roots) catch { e => fail as_failure(e) }
+    inputs.sort()
+
+    let graphs: Vec<(str, Vec<nix_store.structured_attrs.PathFacts>)> = []
+    for (name, paths) in options.export_graph {
+        graphs.push((name.clone(), graph(mut store, mut derivations, drv_path, inputs, paths, options.structured)?))
+    }
+    let start = nix_builder.environment.prepare(drv, options, nix_builder.environment.Setting {
+        store_dir: store.cfg.store_dir.clone(), cores: s.cores, outputs: outputs.clone(), graphs: graphs, ambient: s.ambient.clone(),
+    }) catch { e => fail nix_store_os.build_job.failed("${e.message}\nwhile parsing derivation '$drv_path'") }
+
+    let paths = [(store.real(p), p.clone()) for p in inputs]
+    let inside: std.Set<str> = std.Set.new()
+    for p in inputs { inside.insert(p.clone()) }
+    for (from, to) in site.paths { if inside.insert(to.clone()) { paths.push((from.clone(), to.clone())) } }
+    nix_store_os.build_job.Job {
+        drv_path: drv_path.clone(), drv: drv, options: options, places: store.places.clone(), outputs: outputs, missing: missing, check: check,
+        inputs: inputs,
+        request: nix_builder.linux_sandbox.Request {
+            dir: "${store.real(drv_path)}.chroot", start: start, store_dir: store.cfg.store_dir.clone(), paths: paths, platform: drv.platform.clone(),
+            network: drv.is_fixed(), kvm: s.system_features.contains("kvm"),
+            shm_size: s.shm_size.clone(),
+        },
+    }
+}
+
+/// Whether this machine is good for a derivation.
+priv fn can_build(
+    s: BuildSettings, drv_path: str, drv: nix_store.derivations.Derivation, options: nix_store.derivation_options.Options,
+) fails { nix_store_os.build_job.Failure } {
+    let reasons: Vec<str> = []
+    if s.max_jobs == 0 {
+        reasons.push("local builds are disabled (max-jobs = 0)")
+        reasons.push("Hint: set 'max-jobs' to a non-zero value to enable local builds")
+    }
+    if drv.platform != s.system && !s.extra_platforms.contains(drv.platform) && !drv.is_builtin() {
+        reasons.push("platform mismatch\nRequired system: '${drv.platform}'\nCurrent system: '${s.system}'")
+    }
+    let lacks = false
+    for f in options.required_features { if !s.system_features.contains(f) { lacks = true } }
+    if lacks {
+        let have = s.system_features.clone()
+        have.sort()
+        reasons.push(
+            "missing system features\nRequired features: {${std.text.join(options.required_features, ", ")}}\nAvailable features: {${std.text.join(have, ", ")}}",
+        )
+    }
+    if !reasons.is_empty() {
+        let text = std.text.join([if r.starts_with("Hint") { "\n$r" } else { "\nReason: $r" } for r in reasons], "")
+        fail nix_store_os.build_job.Failure { message: "Cannot build '$drv_path'.$text", status: 100 }
+    }
+    if options.no_chroot {
+        let why = if s.relaxed { "builds without a sandbox are not supported here" } else { "that's not allowed when 'sandbox' is 'true'" }
+        fail nix_store_os.build_job.failed("derivation '$drv_path' has '__noChroot' set, but $why")
+    }
+}
+
+/// What `exportReferencesGraph` tells a builder about some store paths and everything that they refer to:
+/// `exportReferences` in `src/libstore/store-api.cc`.
+priv fn graph(
+    mut store: nix_store_os.local_store.LocalStore, mut derivations: nix_store_os.plan.Derivations, drv_path: str, inputs: Vec<str>,
+    paths: [str], with_sizes: bool,
+) -> Vec<nix_store.structured_attrs.PathFacts> needs { nix_store_os.local_store.Disk } fails { nix_store_os.build_job.Failure } {
+    let roots: Vec<str> = []
+    for p in paths {
+        if !p.starts_with("${store.cfg.store_dir}/") { fail nix_store_os.build_job.failed("path '$p' is not in the Nix store") }
+        let end = std.bytes.find_byte(p, store.cfg.store_dir.len() + 1, p.len(), '/')
+        let root = p[0..end].clone()
+        if !inputs.contains(root) {
+            fail nix_store_os.build_job.Failure {
+                message: "cannot export references of path '$root' because it is not in the input closure of the derivation", status: 100,
+            }
+        }
+        roots.push(root)
+    }
+    try {
+        let all = store.closure(roots)?
+        // Somebody who wants a derivation wants its outputs, too: for example to install without a network.
+        let more = all.clone()
+        for p in all {
+            if !p.ends_with(".drv") { continue }
+            let drv = derivations.get(store, p)?
+            for (_, path) in outputs_of(store, drv, p)? { more.push(path.clone()) }
+        }
+        if more.len() > all.len() { all = store.closure(more)? }
+        all.sort()
+        let out: Vec<nix_store.structured_attrs.PathFacts> = []
+        for p in all {
+            let info = store.info(p)?
+            let refs = [store.cfg.print_store_path(r) for r in info.references]
+            refs.sort()
+            out.push(nix_store.structured_attrs.PathFacts {
+                path: p.clone(), nar_hash: info.nar_hash.to_str(.Nix32, true), nar_size: info.nar_size,
+                closure_size: if with_sizes { size_of(mut store, [], store.closure([p.clone()])?)? } else { 0 }, references: refs,
+                ca: if info.ca is .Some(ca) { .Some(ca.render()) } else { .None },
+            })
+        }
+        out
+    } catch { e => fail as_failure(e) }
+}
+
+// ---- after a build ----
+
+/// Registers what a build has made, if it is what the derivation allows.
+priv fn accept(
+    mut store: nix_store_os.local_store.LocalStore, keys: [nix_store.named_key.NamedSecretKey], drv: nix_store.derivations.Derivation,
+    made: nix_store_os.build_job.Made,
+) needs { nix_store_os.local_store.Disk } fails { nix_store_os.build_job.Failure } {
+    if made.failure is .None { check_outputs(mut store, drv, made)? }
+    let new: Vec<nix_store_os.sqlite_store.Registration> = []
+    for p in made.products {
+        let path = store.cfg.print_store_path(p.info.path)
+        if p.is_old {
+            // It may come from somebody else, but now this machine knows it, too.
+            store.trust(path, keys) catch { e => fail as_failure(e) }
+            continue
+        }
+        if p.elsewhere != "" {
+            let old = if store.is_valid(path) { p.elsewhere.clone() } else { store.real(path) }
+            nix_store_os.local_store.remove_files(old) catch { e => fail as_failure(e) }
+            if store.is_valid(path) { continue }
+            nix_util_os.store_files.move_path(p.elsewhere, store.real(path)) catch { e => fail nix_store_os.build_job.failed(e.message) }
+        } else if made.failure is .Some(_) { continue }
+        let info = p.info.clone()
+        store.sign(mut info, keys) catch { e => fail as_failure(e) }
+        new.push(nix_store_os.sqlite_store.Registration { info: info, outputs: [] })
+    }
+    store.register(move new) catch { e => fail as_failure(e) }
+    if made.failure is .Some(e) { fail e.clone() }
+}
+
+/// The paths that something new refers to, directly and through others.
+priv fn new_closure(
+    mut store: nix_store_os.local_store.LocalStore, products: [nix_store_os.build_job.Product], path: str,
+) -> Vec<str> needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem } {
+    let seen: std.Set<str> = std.Set.new()
+    seen.insert(path.clone())
+    let out: Vec<str> = [path.clone()]
+    let old: Vec<str> = []
+    let i: u64 = 0
+    while i < out.len() {
+        let one = out[i].clone()
+        i += 1
+        let is_new = false
+        for p in products {
+            if store.cfg.print_store_path(p.info.path) != one { continue }
+            is_new = true
+            for r in p.info.references {
+                let to = store.cfg.print_store_path(r)
+                if seen.insert(to.clone()) { out.push(to) }
+            }
+        }
+        if !is_new { old.push(one) }
+    }
+    for p in store.closure(old)? { if seen.insert(p.clone()) { out.push(p.clone()) } }
+    out
+}
+
+priv fn size_of(
+    mut store: nix_store_os.local_store.LocalStore, products: [nix_store_os.build_job.Product], paths: [str],
+) -> u64 needs { nix_store_os.local_store.Disk } fails { nix_store_os.local_store.Problem } {
+    let sum: u64 = 0
+    for path in paths {
+        let size: Option<u64> = .None
+        for p in products { if store.cfg.print_store_path(p.info.path) == path { size = .Some(p.info.nar_size) } }
+        sum += size ?? store.info(path)?.nar_size
+    }
+    sum
+}
+
+/// Compares the outputs with the rules of the derivation: `src/libstore/build/derivation-check.cc`.
+priv fn check_outputs(
+    mut store: nix_store_os.local_store.LocalStore, drv: nix_store.derivations.Derivation, made: nix_store_os.build_job.Made,
+) needs { nix_store_os.local_store.Disk } fails { nix_store_os.build_job.Failure } {
+    let options = nix_store.derivation_options.parse(drv) catch { e => fail nix_store_os.build_job.failed(e.message) }
+    let outputs = outputs_of(store, drv, made.drv_path) catch { e => fail as_failure(e) }
+    for p in made.products {
+        check_output(mut store, made, p, options.checks_for(p.output), outputs)?
+    }
+}
+
+priv fn check_output(
+    mut store: nix_store_os.local_store.LocalStore, made: nix_store_os.build_job.Made, p: nix_store_os.build_job.Product,
+    checks: nix_store.derivation_options.Checks, outputs: [(str, str)],
+) needs { nix_store_os.local_store.Disk } fails { nix_store_os.build_job.Failure } {
+    let path = store.cfg.print_store_path(p.info.path)
+    if checks.max_size is .Some(limit) && p.info.nar_size > limit {
+        fail nix_store_os.build_job.failed("path '$path' is too large at ${p.info.nar_size} bytes; limit is $limit bytes")
+    }
+    let all: Vec<str> = []
+    if checks.max_closure_size.is_some() || checks.allowed_requisites.is_some() || !checks.disallowed_requisites.is_empty() {
+        all = new_closure(mut store, made.products, path) catch { e => fail as_failure(e) }
+        all.sort()
+    }
+    if checks.max_closure_size is .Some(limit) {
+        let size = size_of(mut store, made.products, all) catch { e => fail as_failure(e) }
+        if size > limit { fail nix_store_os.build_job.failed("closure of path '$path' is too large at $size bytes; limit is $limit bytes") }
+    }
+    let requisites = [q.clone() for q in all if !(checks.ignore_self && q == path)]
+    let direct = [store.cfg.print_store_path(r) for r in p.info.references]
+    let rules = [
+        (checks.allowed_references.clone(), true, false),
+        (checks.allowed_requisites.clone(), true, true),
+        (if checks.disallowed_references.is_empty() { .None } else { .Some(checks.disallowed_references.clone()) }, false, false),
+        (if checks.disallowed_requisites.is_empty() { .None } else { .Some(checks.disallowed_requisites.clone()) }, false, true),
+    ]
+    for (list, allowed, deep) in rules {
+        let words = if list is .Some(w) { w.clone() } else { continue }
+        let meant: std.Set<str> = std.Set.new()
+        for w in words { meant.insert(rule_path(store, made.drv_path, p.output, w, outputs)?) }
+        let bad: Vec<str> = []
+        for q in if deep { requisites[..] } else { direct[..] } { if meant.contains(q) != allowed { bad.push(q.clone()) } }
+        if bad.is_empty() { continue }
+        bad.sort()
+        fail nix_store_os.build_job.failed("output '$path' is not allowed to refer to the following paths:${std.text.join(["\n  $b" for b in bad], "")}")
+    }
+}
+
+/// What a word in a rule stands for: a store path, or an output of the same derivation.
+priv fn rule_path(
+    store: nix_store_os.local_store.LocalStore, drv_path: str, output: str, word: str, outputs: [(str, str)],
+) -> str fails { nix_store_os.build_job.Failure } {
+    if word.starts_with("${store.cfg.store_dir}/") { return word.clone() }
+    for (name, path) in outputs { if word == name || word == nix_builder.environment.placeholder(name) { return path.clone() } }
+    let names = std.text.join([name.clone() for (name, _) in outputs], ", ")
+    fail nix_store_os.build_job.failed(
+        "derivation '$drv_path' output check for '$output' contains output name '$word', but this is not a valid output of this derivation. (Valid outputs are [$names].)",
+    )
+}

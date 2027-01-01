@@ -64,6 +64,12 @@ pub fn open_rw(path: str) -> SqliteStore needs { std.sys.Fs } fails { SqliteStor
     SqliteStore { db: move db }
 }
 
+/// Keeps changes in a log next to the database, which makes most of them possible without a wait for the disk:
+/// what `LocalStore::openDB` does. A crash of the machine can take back the last ones, but breaks nothing.
+pub fn SqliteStore.use_log(mut s: SqliteStore) needs { std.sys.Fs } fails { SqliteStoreError } {
+    for sql in ["pragma synchronous = normal;", "pragma journal_mode = wal;", "pragma wal_autocheckpoint = 40000;"] { run(mut s, sql, [])? }
+}
+
 /// Opens a fresh in-memory read-write Nix SQLite database.
 pub fn open_memory_rw() -> SqliteStore needs { std.sys.Fs } fails { SqliteStoreError } {
     let db = bsqlite.Database.open_memory_rw() catch {
@@ -135,6 +141,36 @@ pub fn SqliteStore.is_valid(
     lookup_id(mut s, cfg.print_store_path(sp))?.is_some()
 }
 
+/// The columns of a row in `ValidPaths`.
+priv fn info_params(
+    cfg: nix_store.store_dir_config.StoreDirConfig,
+    info: nix_store.path_info.ValidPathInfo,
+) -> Vec<bsqlite.OwnedVal> {
+    let deriver_val = match info.deriver {
+        .Some(d) => bsqlite.OwnedVal.text(cfg.print_store_path(d))
+        .None => bsqlite.OwnedVal.Null
+    }
+    let ca_val = match info.ca {
+        .Some(c) => bsqlite.OwnedVal.text(c.render())
+        .None => bsqlite.OwnedVal.Null
+    }
+    [
+        bsqlite.OwnedVal.text(cfg.print_store_path(info.path)),
+        bsqlite.OwnedVal.text(info.nar_hash.to_str(.Base16, true)),
+        .Int(info.registration_time.to_i64()),
+        deriver_val,
+        .Int(info.nar_size.to_i64()),
+        if info.ultimate { .Int(1i64) } else { .Null },
+        sigs_value(info.sigs),
+        ca_val,
+    ]
+}
+
+priv fn sigs_value(sigs: [nix_store.path_info.NamedSignature]) -> bsqlite.OwnedVal {
+    if sigs.is_empty() { return .Null }
+    bsqlite.OwnedVal.text(std.text.join([s.format() for s in sigs], " "))
+}
+
 /// Registers (or updates) a `ValidPathInfo` row and its `Refs` edges.
 pub fn SqliteStore.register_path(
     mut s: SqliteStore,
@@ -142,34 +178,7 @@ pub fn SqliteStore.register_path(
     info: nix_store.path_info.ValidPathInfo,
 ) -> i64 needs { std.sys.Fs } fails { SqliteStoreError } {
     let p_str = cfg.print_store_path(info.path)
-    let h_str = info.nar_hash.to_str(.Base16, true)
-    let deriver_val = match info.deriver {
-        .Some(d) => bsqlite.OwnedVal.text(cfg.print_store_path(d))
-        .None => bsqlite.OwnedVal.Null
-    }
-    let sig_strs = Vec.with_capacity<str>(info.sigs.len())
-    for i in 0..info.sigs.len() {
-        sig_strs.push(info.sigs[i].format())
-    }
-    let sigs_val = if sig_strs.is_empty() {
-        bsqlite.OwnedVal.Null
-    } else {
-        bsqlite.OwnedVal.text(nix_util.strings.concat_sep(" ", sig_strs.view_of()))
-    }
-    let ca_val = match info.ca {
-        .Some(c) => bsqlite.OwnedVal.text(c.render())
-        .None => bsqlite.OwnedVal.Null
-    }
-    let params = [
-        bsqlite.OwnedVal.text(p_str),
-        bsqlite.OwnedVal.text(h_str),
-        .Int(info.registration_time.to_i64()),
-        deriver_val,
-        .Int(info.nar_size.to_i64()),
-        if info.ultimate { .Int(1i64) } else { .Null },
-        sigs_val,
-        ca_val,
-    ]
+    let params = info_params(cfg, info)
     let _ = s.db.exec_params(
         "insert or replace into ValidPaths(path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
         params,
@@ -191,6 +200,75 @@ pub fn SqliteStore.register_path(
         }
     }
     row_id
+}
+
+/// A path to register with `SqliteStore.register_paths`.
+@derive(Eq, Show)
+pub struct Registration {
+    pub info: nix_store.path_info.ValidPathInfo
+    /// For a derivation the names and store paths of its outputs.
+    pub outputs: Vec<(str, str)>
+}
+
+/// The ids of all valid paths, for `SqliteStore.register_paths`.
+pub fn SqliteStore.valid_ids(mut s: SqliteStore) -> std.Map<str, i64> needs { std.sys.Fs } fails { SqliteStoreError } {
+    let rs = s.db.query("select path, id from ValidPaths;") catch { err => { fail .Sql { op: "valid_ids", err: err } } }
+    let ids = std.Map.with_capacity<str, i64>(rs.len())
+    for i in 0..rs.len() { ids.insert(cell_str(rs, i, 0, "path")?, cell_i64(rs, i, 1, "id")?) }
+    ids
+}
+
+/// Registers new paths, all of them or none, as `LocalStore::registerValidPaths` does. They can refer
+/// to each other. `ids` has the ids of all valid paths, and gets those of the new ones.
+pub fn SqliteStore.register_paths(
+    mut s: SqliteStore,
+    cfg: nix_store.store_dir_config.StoreDirConfig,
+    paths: [Registration],
+    mut ids: std.Map<str, i64>,
+) needs { std.sys.Fs } fails { SqliteStoreError } {
+    run(mut s, "begin immediate;", [])?
+    let done: Result<(), SqliteStoreError> = try { .Ok(insert_paths(mut s, cfg, paths, mut ids)?) } catch { e => .Err(e) }
+    if done is .Err(e) {
+        // The database does not know them, so nobody else may.
+        for p in paths { ids.remove(cfg.print_store_path(p.info.path)) }
+        run(mut s, "rollback;", [])?
+        fail e
+    }
+    run(mut s, "commit;", [])?
+}
+
+priv fn run(mut s: SqliteStore, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { SqliteStoreError } {
+    let _ = s.db.exec_params(sql, params) catch { err => { fail .Sql { op: sql.clone(), err: err } } }
+}
+
+priv fn insert_paths(
+    mut s: SqliteStore,
+    cfg: nix_store.store_dir_config.StoreDirConfig,
+    paths: [Registration],
+    mut ids: std.Map<str, i64>,
+) needs { std.sys.Fs } fails { SqliteStoreError } {
+    for p in paths {
+        let path = cfg.print_store_path(p.info.path)
+        run(
+            mut s,
+            "insert into ValidPaths(path, hash, registrationTime, deriver, narSize, ultimate, sigs, ca) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+            info_params(cfg, p.info),
+        )?
+        ids.insert(path, s.db.last_insert_rowid())
+    }
+    for p in paths {
+        let path = cfg.print_store_path(p.info.path)
+        let id = ids.lookup(path) ?? fail .MissingRow { path: path.clone() }
+        for r in p.info.references {
+            let other = cfg.print_store_path(r)
+            let other_id = ids.lookup(other) ?? fail .MissingRow { path: other.clone() }
+            run(mut s, "insert or replace into Refs(referrer, reference) values (?1, ?2);", [.Int(id), .Int(other_id)])?
+        }
+        for (name, out) in p.outputs {
+            let params = [bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(out)]
+            run(mut s, "insert or replace into DerivationOutputs(drv, id, path) values (?1, ?2, ?3);", params)?
+        }
+    }
 }
 
 /// Queries full `ValidPathInfo` (including `Refs`) for `sp`, or `.None` if absent.
@@ -453,6 +531,13 @@ pub fn SqliteStore.query_drv_outputs(
         let _ = out.insert(oid, opath)
     }
     out
+}
+
+/// Marks a path as built here, with the signatures that it has now.
+pub fn SqliteStore.set_ultimate(
+    mut s: SqliteStore, path: str, sigs: [nix_store.path_info.NamedSignature],
+) needs { std.sys.Fs } fails { SqliteStoreError } {
+    run(mut s, "update ValidPaths set ultimate = 1, sigs = ?2 where path = ?1;", [bsqlite.OwnedVal.text(path), sigs_value(sigs)])?
 }
 
 /// Deletes a store path row from `ValidPaths` (exercising `DeleteSelfRefs` trigger).
