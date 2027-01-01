@@ -64,16 +64,65 @@ priv fn io_failed(doing: str, e: std.sys.IoError) -> GitProblem {
 pub fn open(path: str) -> GitSource needs { std.sys.Fs } fails { GitProblem } {
     if !(std.sys.Fs.exists(path) ?? false) { fail GitProblem { text: "Git repository \"$path\" does not exist." } }
     let doing = "opening Git repository \"$path\""
-    let bare = !(std.sys.Fs.exists("$path/.git") ?? false)
+    let is_bare = !(std.sys.Fs.exists("$path/.git") ?? false)
     try {
-        let repo = if bare { git.open_bare(path)? } else { git.open(path)? }
+        let repo = if is_bare { git.open_bare(path)? } else { repo_of(path)? }
         let store = git.object.Store.open(repo)?
+        if store.format is .Sha256 { fail libgit2(6, "unknown object format 'sha256'") }
         store.max_object_bytes = MAX_OBJECT
         GitSource { path: path.clone(), repo: repo, store: store }
     } catch {
         std.sys.IoError { kind, path: at } => fail io_failed(doing, std.sys.IoError { kind: kind, path: at })
+        GitProblem { text } => fail GitProblem { text: "$doing: $text" }
+        git.Error.NotARepo => fail GitProblem { text: "$doing: ${no_repo(path).text}" }
+        git.Error.UnsupportedFormat => fail GitProblem { text: "$doing: it has an extension that is not supported" }
         e => fail git_failed(doing, e)
     }
+}
+
+/// An error as Nix shows those of its library for Git.
+priv fn libgit2(code: u64, text: str) -> GitProblem { GitProblem { text: "$text (libgit2 error code = $code)" } }
+
+priv fn no_repo(path: str) -> GitProblem { libgit2(6, "could not find repository at '$path'") }
+
+/// The repository of the work tree `path`. `git.open` does the same, but Blood's VM, where the fuzz
+/// tests run, refuses whatever can reach the part of it that is for macOS.
+priv fn repo_of(path: str) -> git.Repo needs { std.sys.Fs } fails { GitProblem, std.sys.IoError } {
+    let root = std.path.resolve(path)?
+    let git_dir = if std.sys.Fs.stat("$root/.git")?.kind is .File {
+        // For a submodule and after `git worktree add`, a file says where the directory is.
+        let line = only_line("$root/.git")?
+        if !line.starts_with("gitdir: ") { fail malformed("$root/.git") }
+        directory(root, line["gitdir: ".len()..line.len()].clone())?
+    } else {
+        directory(root, ".git") catch { _ => fail no_repo(path) }
+    }
+    // Work trees of the same repository share all but a few files.
+    let shared = "$git_dir/commondir"
+    let common_dir = if std.sys.Fs.exists(shared)? { directory(git_dir, only_line(shared)?)? } else { git_dir.clone() }
+    if !(std.sys.Fs.exists("$git_dir/HEAD")?) || !(std.sys.Fs.exists("$common_dir/objects")?) { fail no_repo(path) }
+    git.Repo { root: root, git_dir: git_dir, common_dir: common_dir, prefix: "" }
+}
+
+priv fn malformed(file: str) -> GitProblem { libgit2(6, "the `.git` file at '$file' is malformed") }
+
+/// The directory `path`, seen from `from`.
+priv fn directory(from: str, path: str) -> str needs { std.sys.Fs } fails { GitProblem } {
+    let full = if path.starts_with("/") { path.clone() } else { "$from/$path" }
+    try {
+        let real = std.path.resolve(full)?
+        let _ = std.sys.Fs.stat(real)?
+        real
+    } catch { e => fail libgit2(2, "failed to resolve path '$full': ${e.kind.message()}") }
+}
+
+/// What a file says that should have one line.
+priv fn only_line(file: str) -> str needs { std.sys.Fs } fails { GitProblem, std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded(file, 1 << 16)?
+    let text = std.text.from_utf8_slice(data.view_of()) catch { _ => fail malformed(file) }
+    let line = std.text.trim_matches(text, "\r\n")
+    if line == "" || line.contains("\0") { fail malformed(file) }
+    line
 }
 
 /// What `HEAD` names, such as `refs/heads/main`. Nothing if it is a commit itself.
@@ -197,23 +246,25 @@ pub fn GitSource.work_tree(mut s: GitSource, export_ignore: bool) -> WorkTree ne
 }
 
 /// The tracked files that are there, the submodules with their commits, and whether anything
-/// differs from the last commit.
+/// differs from the last commit. What counts for that is what libgit2 says, the library that Nix
+/// uses, and not always what `git status` says.
 priv fn tracked(
     mut s: GitSource, export_ignore: bool, mut dirs: Vec<str>,
 ) -> (Vec<str>, Vec<(str, str)>, bool) needs { std.sys.Fs } fails { GitProblem, git.Error, std.sys.IoError } {
-    let changed = git.status.status(s.repo, git.status.Options { include_untracked: false })?
-    let gone: std.Set<str> = Set.new()
-    for e in changed {
-        if e.index is .Deleted || e.worktree is .Deleted { let _ = gone.insert(e.path.clone()) }
+    let ix = s.index("getting working directory status")?
+    let head: Option<git.Oid> = .None
+    if git.refs.resolve_head(s.repo)? is .Some(commit) { head = .Some(s.store.peel_to_tree(commit)?) }
+    let added: std.Set<str> = Set.new()
+    let dirty = false
+    for d in git.diff.diff_tree_to_index(mut s.store, head, ix, git.diff.TreeDiffOptions.default())? {
+        // Submodules never count.
+        if (d.old_mode == 0 || d.old_mode == git.index.MODE_GITLINK) && (d.new_mode == 0 || d.new_mode == git.index.MODE_GITLINK) { continue }
+        if d.kind is .Added { let _ = added.insert(d.path.clone()) } else { dirty = true }
     }
-    let dirty = !changed.is_empty()
     if !(std.sys.Fs.exists(s.repo.index_path())?) { return ([], [], dirty) }
-    let ix = git.index.read_with(s.repo.git_dir, git.index.Options.all_with_oids()) catch {
-        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path }
-        e => fail GitProblem { text: "reading the index: $e" }
-    }
     let a = nix_fetchers.git_attributes.Attributes.read(s.repo, mut s.store, ix, s.top(), .None)?
     if export_ignore && a.hides(mut s.store, "")? { fail all_hidden() }
+    let now = s.compare_with(std.sys.Fs.stat(s.repo.index_path())?)
     let hidden: std.Map<str, bool> = Map.new()
     let files: Vec<str> = []
     let links: Vec<(str, str)> = []
@@ -224,14 +275,18 @@ priv fn tracked(
         // After a conflict, there are up to three entries for a path.
         if path == last { continue }
         last = path.clone()
-        if e.mode == git.index.MODE_GITLINK && e.stage == 0 {
-            links.push((path.clone(), if ix.entry_oid(i) is .Some(oid) { oid.to_hex() } else { "" }))
-        }
-        if gone.contains(path) { continue }
-        if e.skip_worktree() && !(std.sys.Fs.exists("${s.path}/$path")?) {
-            // `git status` does not mention it, libgit2 does.
+        if e.stage != 0 {
             dirty = true
-            continue
+        } else if e.mode == git.index.MODE_GITLINK {
+            links.push((path.clone(), if ix.entry_oid(i) is .Some(oid) { oid.to_hex() } else { "" }))
+            if found("${now.root}/$path")? is .Some(st) { if !(st.kind is .Dir) { dirty = true } }
+        } else if e.flags & ASSUME_UNCHANGED == 0 {
+            if added.contains(path) { dirty = true }
+            match now.state_of(ix, i, path)? {
+                .Same => {}
+                .Changed => { dirty = true }
+                .Gone => { dirty = true; continue }
+            }
         }
         if export_ignore {
             let seen = seen_part(mut a, mut s.store, path, mut hidden)?
@@ -243,6 +298,103 @@ priv fn tracked(
         files.push(path)
     }
     (files, links, dirty)
+}
+
+/// The flag of an entry after `git update-index --assume-unchanged`.
+priv const ASSUME_UNCHANGED: u16 = 0x8000
+
+/// What became of a tracked file.
+@derive(Copy)
+priv enum State { Same, Changed, Gone }
+
+/// What has to be known to compare the work tree with the index.
+priv struct Comparison {
+    root: str
+    /// When the index was written, in seconds. Files that are not older can have changed since then.
+    index_time: i64
+    /// Whether it matters if a file can be executed, and if it is a link.
+    has_modes: bool
+    has_links: bool
+    /// The directories that are known to be there.
+    parents: std.Set<str>
+}
+
+priv fn GitSource.compare_with(s: GitSource, index: std.sys.Stat) -> Comparison needs { std.sys.Fs } {
+    let config: [u8] = std.sys.Fs.read("${s.repo.common_dir}/config") catch { std.sys.IoError { .. } => [] }
+    Comparison {
+        root: s.repo.root.clone()
+        index_time: index.modified.ns / 1_000_000_000
+        has_modes: !is_off(config_value(config, "core", "", "filemode"))
+        has_links: !is_off(config_value(config, "core", "", "symlinks"))
+        parents: Set.new()
+    }
+}
+
+priv fn is_off(value: Option<str>) -> bool {
+    match value {
+        .Some(v) => match std.text.ascii_lower_str(v) { "false" | "no" | "off" | "0" | "" => true, _ => false }
+        .None => false
+    }
+}
+
+/// Compares the file at `path` with entry `i` of the index.
+priv fn Comparison.state_of(
+    mut c: Comparison, ix: git.index.Index, i: u64, path: str,
+) -> State needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let .Some(e) = ix.entry(i) else { return .Same }
+    // What is behind a link is not in the work tree.
+    for at in 0..path.len() {
+        if path.byte(at) != '/' { continue }
+        let dir = path[0..at].clone()
+        if c.parents.contains(dir) { continue }
+        if !(found("${c.root}/$dir")? is .Some(std.sys.Stat { kind: .Dir, .. })) { return .Gone }
+        let _ = c.parents.insert(dir)
+    }
+    let file = "${c.root}/$path"
+    let .Some(st) = found(file)? else { return .Gone }
+    if st.kind is .Dir { return .Gone }
+    // Somebody does not want it there, but if something is, then it is fine.
+    if e.skip_worktree() { return .Same }
+    // With another size than after Git wrote it, nobody looks at what is in it.
+    if e.size != 0 && e.size.to_u64() != st.len & 0xffff_ffff { return .Changed }
+    let .Some(d) = git.diff.check_worktree_entry_at(file, ix, i, c.index_time)? else { return .Same }
+    let same_mode = if d.kind is .Modified { d.old_mode == d.new_mode || !c.has_modes } else { d.old_mode == MODE_LINK && !c.has_links }
+    if !same_mode { return .Changed }
+    if d.new_oid == d.old_oid { return .Same }
+    let .Some(oid) = d.old_oid else { return .Changed }
+    if d.old_mode != MODE_LINK && e.size != 0 && is_converted(file, oid)? { .Same } else { .Changed }
+}
+
+priv const MODE_LINK: u32 = 0o120000
+
+/// What is at `path`, if there is anything.
+priv fn found(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => .None
+        e => fail e
+    }
+}
+
+/// Whether a file is what Git makes of the blob `oid` when it writes it: with other line ends than
+/// in the repository, or with its name in the first `$Id$`.
+priv fn is_converted(file: str, oid: git.Oid) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(file)?
+    let text: Vec<u8> = []
+    for i in 0..data.len() {
+        if data[i] != '\r' || i + 1 == data.len() || data[i + 1] != '\n' { text.push(data[i]) }
+    }
+    is_blob(text, oid) || is_blob(without_id(text), oid) || is_blob(without_id(data), oid)
+}
+
+priv fn is_blob(text: [u8], oid: git.Oid) -> bool { git.Oid.hash_object(oid.format(), .Blob, text) == oid }
+
+priv fn without_id(text: [u8]) -> Vec<u8> {
+    let from = std.bytes.find(text, 0, text.len(), b"$Id") + 3
+    let to = if from < text.len() { std.bytes.find_byte(text, from, text.len(), '$') } else { text.len() }
+    if to == text.len() { return text.to_vec() }
+    let out = text[0..from].to_vec()
+    out.push_bytes(text[to..text.len()])
+    out
 }
 
 /// How much of a path is not left out: all of it, or the directories before the first one that is.
@@ -394,7 +546,7 @@ priv fn GitSource.origin(s: GitSource) -> str needs { std.sys.Fs } {
     "${s.path}/"
 }
 
-/// The last value of a setting such as `remote.origin.url`.
+/// The last value of a setting such as `remote.origin.url`, or `core.filemode` with an empty `name`.
 priv fn config_value(text: [u8], section: str, name: str, key: str) -> Option<str> {
     let at: u64 = 0
     let here = false
@@ -405,8 +557,8 @@ priv fn config_value(text: [u8], section: str, name: str, key: str) -> Option<st
         match next {
             .None => return out
             .Some(.Section(sec)) => {
-                here = sec.has_subsection && std.bytes.eq_ignore_ascii_case(text, sec.from, sec.to, section)
-                    && subsection(text, sec.to) == name
+                here = sec.has_subsection == (name != "") && std.bytes.eq_ignore_ascii_case(text, sec.from, sec.to, section)
+                    && (name == "" || subsection(text, sec.to) == name)
             }
             .Some(.BareKey { .. }) => {}
             .Some(.Key { from, to }) => {
@@ -456,7 +608,7 @@ pub fn GitSource.write_files(mut s: GitSource, rev: str, dir: str, options: File
         std.sys.IoError { kind, path } => fail io_failed(doing, std.sys.IoError { kind: kind, path: path })
         e => fail object_failed(rev, e)
     }
-    let ix = if options.export_ignore { s.index()? } else { git.index.Index.empty() }
+    let ix = if options.export_ignore { s.index("reading the index")? } else { git.index.Index.empty() }
     let a = nix_fetchers.git_attributes.Attributes.read(s.repo, mut s.store, ix, s.top(), .Some(tree)) catch {
         std.sys.IoError { kind, path } => fail io_failed(doing, std.sys.IoError { kind: kind, path: path })
         e => fail git_failed(doing, e)
@@ -469,10 +621,16 @@ pub fn GitSource.write_files(mut s: GitSource, rev: str, dir: str, options: File
 priv fn GitSource.top(s: GitSource) -> str { if s.repo.bare { "" } else { s.path.clone() } }
 
 /// What was added with `git add`. Empty if there never was anything.
-priv fn GitSource.index(s: GitSource) -> git.index.Index needs { std.sys.Fs } fails { GitProblem } {
+priv fn GitSource.index(s: GitSource, doing: str) -> git.index.Index needs { std.sys.Fs } fails { GitProblem } {
     git.index.read_with(s.repo.git_dir, git.index.Options.all_with_oids()) catch {
-        std.sys.IoError { kind, path } => fail io_failed("reading the index", std.sys.IoError { kind: kind, path: path })
-        e => fail GitProblem { text: "reading the index: $e" }
+        std.sys.IoError { kind, path } => fail io_failed(doing, std.sys.IoError { kind: kind, path: path })
+        git.index.Error.UnsupportedExtension { code } => {
+            let name: Vec<u8> = []
+            for shift in [24u32, 16, 8, 0] { name.push((code >> shift & 255).to_u8()) }
+            let what = libgit2(10, "unsupported mandatory extension: '${std.text.from_utf8_lossy(name)}'")
+            fail GitProblem { text: "$doing: ${what.text}" }
+        }
+        e => fail GitProblem { text: "$doing: $e" }
     }
 }
 

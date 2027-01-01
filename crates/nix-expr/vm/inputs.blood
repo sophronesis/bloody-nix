@@ -334,7 +334,9 @@ priv fn git_work_tree(
     let source = nix_fetchers.git_source.open(path) catch { e => fail git_failed(mut vm, e) }
     let found = source.work_tree(export_ignore) catch { e => fail git_failed(mut vm, e) }
     let head = source.head() catch { e => fail git_failed(mut vm, e) }
-    let tree = Tree { dir: path.clone(), shown: path.clone(), is_work_tree: true, parts: Map.new(), hash: [], at: "" }
+    // If this is a link, then the one at the store path must not be.
+    let dir = std.path.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+    let tree = Tree { dir: dir, shown: path.clone(), is_work_tree: true, parts: Map.new(), hash: [], at: "" }
     let dirty = found.dirty
     for file in found.files { add_part(mut tree.parts, file, .Whole) }
     for dir in found.dirs { if !tree.parts.contains(dir) { add_part(mut tree.parts, dir, .Dir) } }
@@ -352,7 +354,7 @@ priv fn git_work_tree(
         check_ref_attrs(vm, mut attrs, mut []) catch { e => fail as_fail(mut vm, e) }
         let (i, locked) = fetch_input(mut vm, attrs)?
         if !locked.contains("rev") { dirty = true }
-        if vm.trees[i].dir != at { fail vm.err(.Other, "Git submodule '$at' is not checked out", 0) }
+        if !vm.trees[i].is_work_tree { fail vm.err(.Other, "Git submodule '$at' is not checked out", 0) }
         add_part(mut tree.parts, sub.path, .Dir)
         for (name, part) in vm.trees[i].parts.entries() { tree.parts.insert("${sub.path}/$name", part) }
     }

@@ -116,3 +116,6 @@ And in downloads:
 - The words for damaged files in a zip file, and for damaged xz files, are different.
 - The warnings of Nix about headers in an archive that it does not understand, or that say something twice, are missing. What it makes of them is the same.
 - `core.attributesFile`, the attributes that a user has for all repositories, is not looked at.
+- Settings for Git that matter for the question if a work tree is changed are only read from the repository itself, not from `~/.gitconfig`.
+- A file with the size that it had when Git wrote it, and with line ends or an `$Id$` that Git could have written, is not a change. Nix asks `.gitattributes` and `core.autocrlf` if Git would write it like that now, so the answer can be another one if those were changed since.
+- For two odd work trees, Nix has an error when the directory is listed, and here there is none: a file in the place of a submodule, and a file with a conflict that was deleted.

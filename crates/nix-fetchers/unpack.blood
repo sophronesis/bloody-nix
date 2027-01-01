@@ -48,10 +48,8 @@ priv const BLOCK: u64 = 512
 /// is a zip file, see `zip_reader.blood`.
 pub fn unpack(file: str, dir: str, is_named_zip: bool) -> i64 needs { std.sys.Fs } fails { BadArchive } {
     std.sys.Fs.create_dir_mode(dir, 0o755) catch { e => fail not_written(e) }
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file)) catch { e => fail not_read(e) }
-    let done: Result<i64, BadArchive> = try { .Ok(unpack_data(map.view_of(), dir, is_named_zip)?) } catch { e => .Err(e) }
-    std.ReadMap.close(move map) catch { e => fail not_opened("cannot close '$file': $e") }
-    done?
+    let data = std.sys.Fs.read(file) catch { e => fail not_read(e) }
+    unpack_data(data, dir, is_named_zip)?
 }
 
 priv fn unpack_data(data: [u8], dir: str, is_named_zip: bool) -> i64 needs { std.sys.Fs } fails { BadArchive } {

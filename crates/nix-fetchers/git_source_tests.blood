@@ -4,13 +4,16 @@ namespace nix_fetchers.git_source
 
 /// A repository with packed objects, branches, tags, a merge and a submodule: a tar file, packed with zlib and in base 64.
 /// Archives cannot have `.git` in them, so it has another name.
-priv const REPO: str = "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"
+priv const REPO: str = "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"
 
-priv fn put_repo(dir: str) needs { std.sys.Fs } fails {
+/// A small one with one commit, and with more than one index.
+priv const STATES: str = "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"
+
+priv fn put_repo(packed: str, dir: str) needs { std.sys.Fs } fails {
     std.sys.IoError, nix_util.FormatError, std.compress.deflate.Error, nix_fetchers.unpack.BadArchive
 } {
     let options = std.compress.deflate.Options { max_out: 1 << 24 }
-    std.sys.Fs.write("$dir.tar", std.compress.deflate.inflate_zlib(nix_util.base64.decode(REPO)?, options)?)?
+    std.sys.Fs.write("$dir.tar", std.compress.deflate.inflate_zlib(nix_util.base64.decode(packed)?, options)?)?
     let _ = nix_fetchers.unpack.unpack("$dir.tar", dir, false)?
     std.sys.Fs.rename("$dir/dot-git", "$dir/.git")?
 }
@@ -31,7 +34,7 @@ test "git: names, times and numbers of commits" {
         let tmp = std.r#test.TempDir.with_prefix("bnix-git-names-")?
         defer tmp.close_quiet()
         let dir = "${tmp.path()}/r"
-        put_repo(dir)?
+        put_repo(REPO, dir)?
         let s = open(dir)?
         assert s.head_ref()? == .Some("refs/heads/main")
         assert s.head()? == .Some("ab497831d302f90782693f87de4e31de4fb077dd")
@@ -115,7 +118,7 @@ test "git: what belongs to a work tree" {
         let tmp = std.r#test.TempDir.with_prefix("bnix-git-tree-")?
         defer tmp.close_quiet()
         let dir = "${tmp.path()}/r"
-        put_repo(dir)?
+        put_repo(REPO, dir)?
         let all: Vec<str> = [
             ".gitattributes", ".gitmodules", "a.txt", "big.txt", "bin/run", "dir/.gitattributes",
             "dir/docs/index", "dir/keep.secret", "dir/link", "dir/sub/deep", "docs/index", "libs/one",
@@ -147,12 +150,188 @@ test "git: what belongs to a work tree" {
     }
 }
 
+/// Does something to a file: `name=text`, `name -> target` for a link, `name+x` if it can be executed then, or only
+/// `name`, which removes it. `@` stands for the directory.
+priv fn change(dir: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError, nix_util.file_system.FsError } {
+    let is_link = line.contains(" -> ")
+    let name = line.split(if is_link { " -> " } else { "=" })[0].clone()
+    let text = line[std.num.min(name.len() + (if is_link { 4 } else { 1 }), line.len())..line.len()].clone()
+    let at = "$dir/$name"
+    if line.ends_with("+x") {
+        at = at[0..at.len() - 2].clone()
+        let data = std.sys.Fs.read(at)?
+        std.sys.Fs.remove(at)?
+        write_file(at, data, true)?
+        return
+    }
+    nix_util.file_system.delete_path(at)?
+    if line == name { return }
+    std.sys.Fs.make_dir_all(std.path.parent(at) ?? dir)?
+    text = text.replace("\\n", "\n").replace("\\r", "\r").replace("@", dir)
+    if is_link { std.sys.Fs.symlink(text, at)? } else { std.sys.Fs.write(at, std.bytes.of_str(text))? }
+}
+
+/// Whether anything is changed in a work tree, and what is in it. Or what is wrong.
+priv fn about(dir: str) -> str needs { std.sys.Fs } {
+    let tree = tree_of(dir, false) catch { e => return e.text.replace(dir, "@") }
+    let files = tree.files.clone()
+    files.sort()
+    let out = if tree.dirty { "dirty:" } else { "clean:" }
+    for f in files { if std.sys.Fs.exists("$dir/$f") ?? false { out.push(" $f") } }
+    out
+}
+
+test "git: what counts as a change" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-git-states-")?
+        defer tmp.close_quiet()
+        // What it is about, which index the repository has, what happens to the files, and what Nix says then.
+        let cases: [(str, i64, str, str)] = [
+            ("nothing", -1, "", "clean: a b d/y link run"),
+            ("another text", -1, "a=changed\\n", "dirty: a b d/y link run"),
+            ("another text of the same size", -1, "a=eno\\n", "dirty: a b d/y link run"),
+            ("gone", -1, "a", "dirty: b d/y link run"),
+            ("a directory in its place", -1, "a|a/b=x", "dirty: b d/y link run"),
+            ("a link in its place", -1, "a -> b", "dirty: a b d/y link run"),
+            (
+                "a link to the same file in the place of the directory",
+                -1,
+                "e/y=y\\n|d|d -> e",
+                "dirty: a b link run",
+            ),
+            ("another link", -1, "link -> b", "dirty: a b d/y link run"),
+            ("it can be executed", -1, "a+x", "dirty: a b d/y link run"),
+            (
+                "the same, but that does not count",
+                -1,
+                "a+x|.git/config=[core]\\n repositoryformatversion = 0\\n filemode = false\\n",
+                "clean: a b d/y link run",
+            ),
+            ("a text instead of a link", -1, "link=a", "dirty: a b d/y link run"),
+            (
+                "the same for somebody without links",
+                -1,
+                "link=a|.git/config=[core]\\n repositoryformatversion = 0\\n symlinks = no\\n",
+                "clean: a b d/y link run",
+            ),
+            ("something that is not tracked", -1, "new=new", "clean: a b d/y link run"),
+            ("assumed to be unchanged", 0, "a=changed\\n", "clean: a b d/y link run"),
+            ("assumed to be unchanged and gone", 0, "a", "clean: b d/y link run"),
+            ("not wanted in the work tree", 1, "a=changed\\n", "clean: a b d/y link run"),
+            ("not wanted in the work tree and not there", 1, "a", "dirty: b d/y link run"),
+            ("added", 2, "s=s\\n", "dirty: a b d/y link run s"),
+            ("added and assumed to be unchanged", 3, "s=s\\n", "clean: a b d/y link run s"),
+            ("added without its text", 4, "s=s\\n", "dirty: a b d/y link run s"),
+            ("removed from the index", 5, "", "dirty: b d/y link run"),
+            ("another commit of a submodule", 6, "", "clean: a b d/y link run"),
+            ("no submodule any more", 7, "", "clean: a b d/y link run"),
+            ("a link in the place of a submodule", -1, "m -> a", "dirty: a b d/y link m run"),
+            (
+                "a file that Git wrote with other line ends",
+                8,
+                "a=one\\r\\n|.git/config=[core]\\n repositoryformatversion = 0\\n autocrlf = true\\n",
+                "clean: a b d/y link run",
+            ),
+            (
+                "the same with the line ends of the repository",
+                9,
+                "a=one\\n|.git/config=[core]\\n repositoryformatversion = 0\\n autocrlf = true\\n",
+                "dirty: a b d/y link run",
+            ),
+            ("other line ends than Git wrote", -1, "a=one\\r\\n", "dirty: a b d/y link run"),
+            (
+                "the name of the blob in it",
+                10,
+                "b=$$Id: 055c8729cdcc372500a08db659c045e16c4409fb $$\\n|.git/info/attributes=b ident\\n",
+                "clean: a b d/y link run",
+            ),
+            (
+                "the name of another one",
+                11,
+                "b=$$Id: 5555555555555555555555555555555555555555 $$\\n|.git/info/attributes=b ident\\n",
+                "clean: a b d/y link run",
+            ),
+            (
+                "the same and something else",
+                12,
+                "b=$$Id: 055c8729cdcc372500a08db659c045e16c4409fb $$ \\n|.git/info/attributes=b ident\\n",
+                "dirty: a b d/y link run",
+            ),
+            (
+                "a name in it that Git did not write",
+                -1,
+                "b=$$Id: 055c8729cdcc372500a08db659c045e16c4409fb $$\\n",
+                "dirty: a b d/y link run",
+            ),
+            ("a conflict", 13, "a=both\\n", "dirty: a b d/y link run"),
+            ("no index", -1, ".git/index", "dirty:"),
+        ]
+        for (what, index, changes, want) in cases {
+            let dir = "${tmp.path()}/r"
+            put_repo(STATES, dir)?
+            if index >= 0 { std.sys.Fs.rename("$dir/.git/index-$index", "$dir/.git/index")? }
+            for line in changes.split("|") { if line != "" { change(dir, line)? } }
+            let got = about(dir)
+            assert "$what: $got" == "$what: $want"
+            nix_util.file_system.delete_path(dir)?
+        }
+    }
+}
+
+test "git: where a repository can be" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bnix-git-places-")?
+        defer tmp.close_quiet()
+        // What `.git` is, how it gets there, and what Nix says then. The repository itself is in `real`.
+        let cases: [(str, str, str)] = [
+            ("a link", ".git -> real", "clean: a b d/y link run"),
+            ("a file", ".git=gitdir: real\\n", "clean: a b d/y link run"),
+            ("a file with a whole path", ".git=gitdir: @/real\\r\\n", "clean: a b d/y link run"),
+            (
+                "one of several work trees",
+                ".git=gitdir: real/worktrees/x\\n|real/worktrees/x/HEAD=ref: refs/heads/main\\n|real/worktrees/x/commondir=../..\\n",
+                "clean: a b d/y link run",
+            ),
+            (
+                "no address in the file",
+                ".git=real\\n",
+                "opening Git repository \"@\": the `.git` file at '@/.git' is malformed (libgit2 error code = 6)",
+            ),
+            (
+                "an address of nothing",
+                ".git=gitdir: nope\\n",
+                "opening Git repository \"@\": failed to resolve path '@/nope': No such file or directory (libgit2 error code = 2)",
+            ),
+            (
+                "a link to nothing",
+                ".git -> nope",
+                "opening Git repository \"@\": could not find repository at '@' (libgit2 error code = 6)",
+            ),
+            (
+                "an empty directory",
+                ".git/x=x|.git/x",
+                "opening Git repository \"@\": could not find repository at '@' (libgit2 error code = 6)",
+            ),
+        ]
+        for (what, changes, want) in cases {
+            let dir = "${tmp.path()}/r"
+            put_repo(STATES, dir)?
+            std.sys.Fs.rename("$dir/.git", "$dir/real")?
+            for line in changes.split("|") { change(dir, line)? }
+            if changes.contains("worktrees") { std.sys.Fs.rename("$dir/real/index", "$dir/real/worktrees/x/index")? }
+            let got = about(dir)
+            assert "$what: $got" == "$what: $want"
+            nix_util.file_system.delete_path(dir)?
+        }
+    }
+}
+
 test "git: submodules" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("bnix-git-modules-")?
         defer tmp.close_quiet()
         let dir = "${tmp.path()}/r"
-        put_repo(dir)?
+        put_repo(REPO, dir)?
         let s = open(dir)?
         // Only those that the commit has.
         assert s.submodules_of("ab497831d302f90782693f87de4e31de4fb077dd")? ==
